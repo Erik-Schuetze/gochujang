@@ -435,7 +435,8 @@ class SnapshotTests(unittest.TestCase):
         # Punctuation that is not URL text may separate a URL from a real host
         # path.  The URL span must not swallow the path across the delimiter.
         delimiters = (")", ",", ";", "|", "]", "}", '"', "'", ">",
-                      "\xa0", "\u2003", "%29", "%C2%A0", "%20")
+                      "\xa0", "\u2003", "%29", "%C2%A0", "%A0", "%85",
+                      "%20")
         paths = ("/home/alice/private", "/Users/alice/secret", "/etc/passwd")
         for delimiter in delimiters:
             for path in paths:
@@ -469,6 +470,17 @@ class SnapshotTests(unittest.TestCase):
                     "https://example.com/a[b]",
                     "https://example.com/a{b}",
                     "see https://en.wikipedia.org/wiki/Foo_(bar) for details"):
+            with self.subTest(url=url):
+                self.assertFalse(scan_manifest({"value": url}),
+                                 msg=f"false positive: {url}")
+
+    def test_unicode_url_paths_still_publish(self) -> None:
+        # A non-ASCII path must not be mistaken for a span-ending whitespace
+        # byte; otherwise a query value after it would be flagged.
+        for url in ("https://example.com/café/naïve?file=/tmp/x",
+                    "https://example.com/†?file=/tmp/x",
+                    "https://example.com/日本語?file=/tmp/x",
+                    "https://example.com/русский?file=/tmp/x"):
             with self.subTest(url=url):
                 self.assertFalse(scan_manifest({"value": url}),
                                  msg=f"false positive: {url}")

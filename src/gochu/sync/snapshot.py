@@ -176,6 +176,26 @@ _URL_UNICODE_WHITESPACE = (
     b"\xe2\x81\x9f",      # U+205F MEDIUM MATHEMATICAL SPACE
     b"\xe3\x80\x80",      # U+3000 IDEOGRAPHIC SPACE
 )
+# Latin-1 whitespace bytes can appear alone after percent-decoding (``%85``,
+# ``%A0``).  They terminate a span only when they are not a UTF-8 continuation
+# byte, so a legitimate non-ASCII URL path is not truncated mid-character.
+_URL_LATIN1_WHITESPACE = frozenset((0x85, 0xA0))
+
+
+def _is_utf8_continuation(text: bytes, index: int) -> bool:
+    previous = text[index - 1] if index else 0
+    if 0xC2 <= previous <= 0xF4:
+        return True  # directly follows a multi-byte lead byte
+    if not 0x80 <= previous <= 0xBF:
+        return False
+    start = index - 1
+    while start > 0 and 0x80 <= text[start] <= 0xBF and index - start < 3:
+        start -= 1
+    lead = text[start]
+    length = (2 if 0xC2 <= lead <= 0xDF else
+              3 if 0xE0 <= lead <= 0xEF else
+              4 if 0xF0 <= lead <= 0xF4 else 0)
+    return bool(length) and 0 < index - start < length
 
 
 def _url_span_end(match: re.Match[bytes]) -> int:
@@ -200,6 +220,9 @@ def _url_span_end(match: re.Match[bytes]) -> int:
             for sequence in _URL_UNICODE_WHITESPACE:
                 if text.startswith(sequence, index):
                     return match.start() + index
+            if (byte in _URL_LATIN1_WHITESPACE
+                    and not _is_utf8_continuation(text, index)):
+                return match.start() + index
         index += 1
     if stack:
         # An unclosed opener makes the boundary ambiguous; end at the first
