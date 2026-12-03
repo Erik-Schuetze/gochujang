@@ -8,8 +8,10 @@ records observations, scores predictions, freezes experiments, and writes memory
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
 import shutil
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +20,34 @@ from .sandbox import SandboxError, run as sandbox_run
 from .worlds import WorldError, WorldRegistry
 
 
+# Directories under /lab whose files are durable research output.  Writes here
+# are auto-registered as artifacts so useful work survives a session without a
+# remembered admin call.  Scratch space (/lab/out, /lab/in, ...) is excluded.
+DURABLE_ARTIFACT_DIRS: tuple[str, ...] = ("artifacts",)
+
+# Backward-compatible per-session cap on bytes created through tools.  Older
+# configs do not have this key; the code default applies and a config value
+# overrides it without requiring a schema change.
+DEFAULT_WRITTEN_BYTES_BUDGET = 32 * 1024 * 1024
+
+
 class ToolError(ValueError):
     pass
+
+
+def _content_type(path: Path) -> str:
+    guessed, _encoding = mimetypes.guess_type(str(path))
+    if guessed:
+        return guessed
+    if path.suffix == ".py":
+        return "text/x-python"
+    return "application/octet-stream"
+
+
+def _durable_artifact_rel(rel: str) -> bool:
+    """True when a lab-relative path lives in a durable artifact directory."""
+    parts = Path(rel).parts
+    return bool(parts) and parts[0] in DURABLE_ARTIFACT_DIRS
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -110,6 +138,33 @@ def tool_schemas() -> list[dict[str, Any]]:
                "parent_id": {"type": "string"},
                "predicted_learning_progress": {"type": "number"}},
               ["text"]),
+        _tool("question_park",
+              "Park an open question without concluding it. The note and transition "
+              "are appended to the question's history; nothing is overwritten.",
+              {"question_id": {"type": "string"},
+               "note": {"type": "string"}},
+              ["question_id"]),
+        _tool("question_conclude",
+              "Conclude an open or parked question with an explicit model-written "
+              "note and optional linked episode/experiment/observation ids. The "
+              "conclusion is model-authored and append-only; reopen with "
+              "question_reopen instead of editing it.",
+              {"question_id": {"type": "string"},
+               "note": {"type": "string"},
+               "episode_ids": {"type": "array", "items": {"type": "string"}},
+               "experiment_ids": {"type": "array", "items": {"type": "string"}},
+               "observation_ids": {"type": "array", "items": {"type": "string"}}},
+              ["question_id", "note"]),
+        _tool("question_reopen",
+              "Reopen a concluded question. The earlier conclusion remains in "
+              "history; reopening is always an explicit model action.",
+              {"question_id": {"type": "string"},
+               "note": {"type": "string"}},
+              ["question_id"]),
+        _tool("question_history",
+              "Read a question's current status and append-only lifecycle history.",
+              {"question_id": {"type": "string"}},
+              ["question_id"]),
         _tool("research_theory",
               "State a theory/hypothesis/model and pre-register predictions. Each "
               "prediction needs a computable target and expected value. Numeric target "
@@ -154,8 +209,11 @@ def tool_schemas() -> list[dict[str, Any]]:
               "Freeze an experiment before running it. The code is copied outside the "
               "mutable lab, hashed, and run from that frozen copy. Pass code_path to "
               "use a file already written in /lab (safer for long code). "
-              "mode=confirmatory requires a pre-registered prediction_id; exploratory "
-              "tinkering does not.",
+              "mode=confirmatory atomically creates the experiment and its "
+              "pre-registered prediction; pass prediction={target:{kind:'experiment',"
+              "metric:'mae'},expected:{kind:'numeric',value:...},tolerance:...} and do "
+              "not supply a circular experiment_id. Exploratory tinkering needs no "
+              "prediction.",
               {"title": {"type": "string"},
                "code": {"type": "string", "description": "Python source (or shell if entrypoint ends .sh)"},
                "code_path": {"type": "string", "description": "lab path to source code"},
@@ -165,7 +223,12 @@ def tool_schemas() -> list[dict[str, Any]]:
                "mode": {"type": "string", "enum": ["exploratory", "confirmatory"]},
                "question_id": {"type": "string"},
                "theory_id": {"type": "string"},
-               "prediction_id": {"type": "string"},
+               "prediction": {"type": "object",
+                              "description": "confirmatory only: target, expected, and "
+                                             "optional probability/tolerance/is_heldout"},
+               "prediction_id": {"type": "string",
+                                 "description": "deprecated compatibility path for an "
+                                                "already-registered prediction"},
                "seed": {"type": "integer"},
                "timeout_s": {"type": "number"}},
               ["title"]),
@@ -182,12 +245,37 @@ def tool_schemas() -> list[dict[str, Any]]:
               {"experiment_id": {"type": "string"},
                "conclusion": {"type": "string"}},
               ["experiment_id", "conclusion"]),
+        _tool("prediction_resolve",
+              "Resolve an unresolved prediction, including one registered by an "
+              "earlier session, against explicit evidence. Exactly one of "
+              "observation_id or experiment_run_id is required. Resolution is "
+              "immutable and evidence must not predate the prediction; the tool "
+              "reports provenance and surfaces those integrity errors clearly.",
+              {"prediction_id": {"type": "string"},
+               "observation_id": {"type": "string"},
+               "experiment_run_id": {"type": "string"},
+               "note": {"type": "string"}},
+              ["prediction_id"]),
         _tool("artifact_register",
-              "Register a file in the lab as an inspectable artifact.",
+              "Register a file in the lab as an inspectable artifact. Optional "
+              "title/description/purpose are stored in the artifact manifest. "
+              "Files written under /lab/artifacts are already auto-registered by "
+              "fs_write; use this for explicit explanation or other durable files.",
               {"path": {"type": "string"},
                "name": {"type": "string"},
-               "kind": {"type": "string"}},
+               "kind": {"type": "string"},
+               "title": {"type": "string"},
+               "description": {"type": "string"},
+               "purpose": {"type": "string"},
+               "content_type": {"type": "string"}},
               ["path"]),
+        _tool("artifact_inventory",
+              "List files in durable /lab/artifacts directories: unregistered files "
+              "with size/type/mtime and already-registered lab paths, so a later "
+              "session can discover earlier scripts. Inventory is not publication "
+              "and only inspects the lab artifact tree.",
+              {"limit": {"type": "integer"}},
+              []),
         _tool("fs_read", "Read a UTF-8 file under /lab.",
               {"path": {"type": "string"}, "max_bytes": {"type": "integer"}},
               ["path"]),
@@ -247,12 +335,56 @@ class SessionTools:
         self.registry = registry
         self.session_id = session_id
         self.budgets = budgets
-        self.counters = {"tool_calls": 0, "experiments": 0}
+        self.counters = {"tool_calls": 0, "experiments": 0, "written_bytes": 0}
         self.finished = False
         self.finish_reason = ""
         self.checkpointed = False
         self.last_observation_id: str | None = None
         self.last_artifact_id: str | None = None
+        self._session_written_paths: set[str] = set()
+
+    # ----------------------------------------------------------- bookkeeping
+    def _current_step_id(self) -> int | None:
+        """Best-effort step number for the action that is about to be recorded.
+
+        The loop records the step immediately after dispatch, so the session's
+        last_step is the previous step.  Outside the loop this still yields a
+        stable positive id rather than failing artifact registration.
+        """
+        try:
+            session = self.store.get_session(self.session_id)
+        except Exception:  # noqa: BLE001 - bookkeeping must not break a write
+            return None
+        if not isinstance(session, dict):
+            return None
+        last = session.get("last_step")
+        try:
+            return int(last or 0) + 1
+        except (TypeError, ValueError):
+            return None
+
+    def written_bytes_budget(self) -> int:
+        """Per-session tool-written byte cap with a backward-compatible lookup."""
+        raw = self.cfg.get("session.written_bytes_hard", None)
+        if raw is None:
+            return DEFAULT_WRITTEN_BYTES_BUDGET
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return DEFAULT_WRITTEN_BYTES_BUDGET
+        return max(0, value)
+
+    def _charge_written_bytes(self, n: int) -> None:
+        budget = self.written_bytes_budget()
+        used = int(self.counters.get("written_bytes", 0))
+        amount = max(0, int(n))
+        if used + amount > budget:
+            raise ToolError(
+                f"session write budget exceeded: {used} bytes already written, "
+                f"{amount} more would exceed the {budget}-byte limit. Write a "
+                "smaller artifact, append less, or record a pointer instead of "
+                "embedding the data.")
+        self.counters["written_bytes"] = used + amount
 
     # ------------------------------------------------------------ dispatch
     def dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -347,6 +479,72 @@ class SessionTools:
             predicted_lp=util.coerce_float(args.get("predicted_learning_progress")),
         )
         return {"question_id": qid, "kind": kind}
+
+    # -------------------------------------------------------- questions
+    def _question_view(self, qid: str, *, event: dict | None = None) -> dict:
+        q = self.store.get_question(qid)
+        if q is None:
+            raise ToolError(f"unknown question_id {qid!r}")
+        history = self.store.question_status_history(qid)
+        for item in history:
+            # Every lifecycle event reachable through these tools carries a
+            # model-written note/decision; mark it rather than implying the
+            # harness concluded anything on its own.
+            item["authored_by"] = "model"
+        conclusion = q.get("latest_conclusion")
+        if isinstance(conclusion, dict):
+            conclusion = {**conclusion, "authored_by": "model"}
+        view = {
+            "question_id": qid,
+            "status": q["status"],
+            "kind": q.get("kind"),
+            "text": q.get("text"),
+            "latest_conclusion": conclusion,
+            "history": history,
+            "history_length": len(history),
+            "authored_by": "model",
+            "history_append_only": True,
+        }
+        if event is not None:
+            view["event"] = {**event, "authored_by": "model"}
+        return view
+
+    def _t_question_park(self, args: dict) -> dict:
+        qid = str(args.get("question_id", "")).strip()
+        if not qid:
+            raise ToolError("question_id is required")
+        note = str(args.get("note") or "").strip() or None
+        event = self.store.park_question(qid, note=note)
+        return self._question_view(qid, event=event)
+
+    def _t_question_conclude(self, args: dict) -> dict:
+        qid = str(args.get("question_id", "")).strip()
+        if not qid:
+            raise ToolError("question_id is required")
+        note = str(args.get("note") or "").strip()
+        if not note:
+            raise ToolError("concluding a question requires an explicit note")
+        event = self.store.conclude_question(
+            qid, note=note,
+            episode_ids=_as_list(args.get("episode_ids")) or None,
+            experiment_ids=_as_list(args.get("experiment_ids")) or None,
+            observation_ids=_as_list(args.get("observation_ids")) or None,
+        )
+        return self._question_view(qid, event=event)
+
+    def _t_question_reopen(self, args: dict) -> dict:
+        qid = str(args.get("question_id", "")).strip()
+        if not qid:
+            raise ToolError("question_id is required")
+        note = str(args.get("note") or "").strip() or None
+        event = self.store.reopen_question(qid, note=note)
+        return self._question_view(qid, event=event)
+
+    def _t_question_history(self, args: dict) -> dict:
+        qid = str(args.get("question_id", "")).strip()
+        if not qid:
+            raise ToolError("question_id is required")
+        return self._question_view(qid)
 
     def _t_research_theory(self, args: dict) -> dict:
         statement = str(args.get("statement", "")).strip()
@@ -457,6 +655,32 @@ class SessionTools:
         return {"note_id": nid}
 
     # ---------------------------------------------------------- experiments
+    def _confirmatory_prediction_spec(self, args: dict) -> dict[str, Any]:
+        """Validate the prediction spec that is registered atomically."""
+        spec = _as_dict(args.get("prediction"))
+        target = spec.get("target")
+        expected = spec.get("expected")
+        if not isinstance(target, dict) or not isinstance(expected, dict):
+            raise ToolError(
+                "confirmatory experiments require prediction={target:{kind:"
+                "'experiment',metric:'<name>'},expected:{...},tolerance:...}; the "
+                "experiment and prediction are created atomically")
+        if target.get("kind") not in (None, "experiment"):
+            raise ToolError("confirmatory prediction target.kind must be 'experiment'")
+        if target.get("experiment_id"):
+            raise ToolError(
+                "do not set prediction.target.experiment_id; the id is assigned "
+                "atomically by the harness, not by the model")
+        if not target.get("metric"):
+            raise ToolError("confirmatory prediction target requires a metric name")
+        return {
+            "target": {**target, "kind": "experiment"},
+            "expected": expected,
+            "probability": util.coerce_float(spec.get("probability")),
+            "tolerance": util.coerce_float(spec.get("tolerance")),
+            "is_heldout": bool(spec.get("is_heldout", False)),
+        }
+
     def _t_experiment_propose(self, args: dict) -> dict:
         if self.counters["experiments"] >= int(self.budgets.get("experiments_hard", 2)):
             raise ToolError("experiment budget exhausted for this session")
@@ -471,8 +695,25 @@ class SessionTools:
         if not title or not code.strip():
             raise ToolError("title and code (or code_path) are required")
         mode = str(args.get("mode", "exploratory"))
-        if mode == "confirmatory" and not args.get("prediction_id"):
-            raise ToolError("confirmatory experiments require a pre-registered prediction_id")
+        if mode not in ("exploratory", "confirmatory"):
+            raise ToolError("mode must be exploratory or confirmatory")
+        legacy_prediction_id = str(args.get("prediction_id") or "").strip() or None
+        prediction_spec: dict[str, Any] | None = None
+        if mode == "confirmatory":
+            if legacy_prediction_id and _as_dict(args.get("prediction")):
+                raise ToolError(
+                    "pass either prediction (atomic creation) or prediction_id "
+                    "(link an existing prediction), not both")
+            if legacy_prediction_id:
+                # Backward-compatible path: link an existing prediction.  The
+                # preferred path below creates both rows in one transaction.
+                if self.store.one(
+                        "SELECT id FROM predictions WHERE id=?",
+                        (legacy_prediction_id,)) is None:
+                    raise ToolError(
+                        f"unknown prediction_id {legacy_prediction_id!r}")
+            else:
+                prediction_spec = self._confirmatory_prediction_spec(args)
         entrypoint = str(args.get("entrypoint") or "run.py")
         if "/" in entrypoint or ".." in entrypoint:
             raise ToolError("entrypoint must be a bare filename")
@@ -496,15 +737,37 @@ class SessionTools:
         lab_copy.mkdir(parents=True, exist_ok=True)
         (lab_copy / entrypoint).write_text(code)
         (lab_copy / "protocol.md").write_text(str(args.get("protocol") or ""))
-        self.store.add_experiment(
-            session_id=self.session_id, title=title, entrypoint=entrypoint,
-            frozen_dir=str(frozen.relative_to(self.paths.root)), code_hash=code_hash,
-            protocol=args.get("protocol"), criteria=criteria, mode=mode,
-            question_id=args.get("question_id"), theory_id=args.get("theory_id"),
-            prediction_id=args.get("prediction_id"), experiment_id=eid,
-        )
+        frozen_dir = str(frozen.relative_to(self.paths.root))
+        prediction_id: str | None = legacy_prediction_id
+        prediction_atomic = False
+        if mode == "confirmatory" and prediction_spec is not None:
+            created = self.store.create_confirmatory_experiment(
+                session_id=self.session_id, title=title, entrypoint=entrypoint,
+                frozen_dir=frozen_dir, code_hash=code_hash,
+                target=prediction_spec["target"],
+                expected=prediction_spec["expected"],
+                protocol=args.get("protocol"), criteria=criteria, mode="confirmatory",
+                question_id=args.get("question_id"), theory_id=args.get("theory_id"),
+                probability=prediction_spec["probability"],
+                tolerance=prediction_spec["tolerance"],
+                is_heldout=prediction_spec["is_heldout"], experiment_id=eid,
+            )
+            prediction_id = created["prediction_id"]
+            prediction_atomic = True
+        else:
+            self.store.add_experiment(
+                session_id=self.session_id, title=title, entrypoint=entrypoint,
+                frozen_dir=frozen_dir, code_hash=code_hash,
+                protocol=args.get("protocol"), criteria=criteria, mode=mode,
+                question_id=args.get("question_id"), theory_id=args.get("theory_id"),
+                prediction_id=legacy_prediction_id, experiment_id=eid,
+            )
+            if mode == "confirmatory" and legacy_prediction_id:
+                self.store.link_prediction_to_experiment(legacy_prediction_id, eid)
         self.counters["experiments"] += 1
         return {"experiment_id": eid, "code_hash": code_hash, "mode": mode,
+                "prediction_id": prediction_id,
+                "prediction_created_atomically": prediction_atomic,
                 "frozen_dir": f"state/experiments/{eid}",
                 "lab_copy": f"lab/experiments/{eid}"}
 
@@ -643,6 +906,105 @@ class SessionTools:
         self.store.update_experiment(eid, conclusion=str(args.get("conclusion", "")))
         return {"experiment_id": eid, "conclusion_recorded": True}
 
+    # ------------------------------------------------------- predictions
+    def _evidence_view(self, observation_id: str | None,
+                       experiment_run_id: str | None) -> dict[str, Any]:
+        if observation_id is not None:
+            row = self.store.get_observation_serialized(observation_id)
+            if row is None:
+                raise ToolError(f"unknown observation_id {observation_id!r}")
+            return {
+                "kind": "observation",
+                "observation_id": observation_id,
+                "world": row.get("world"),
+                "action": row.get("action"),
+                "source": row.get("source"),
+                "trust": row.get("trust"),
+                "requested_url": row.get("requested_url"),
+                "final_url": row.get("final_url"),
+                "retrieved_at": row.get("retrieved_at"),
+                "http_status": row.get("http_status"),
+                "content_type": row.get("content_type"),
+                "raw_sha256": row.get("raw_sha256"),
+                "content_hash": row.get("content_hash"),
+                "provenance": row.get("provenance", {}),
+                "sources": self.store.list_observation_sources(observation_id),
+                "created_at": row.get("created_at"),
+            }
+        run = self.store.one(
+            "SELECT * FROM experiment_runs WHERE id=?", (experiment_run_id,))
+        if run is None:
+            raise ToolError(f"unknown experiment_run_id {experiment_run_id!r}")
+        experiment = self.store.get_experiment(run.get("experiment_id"))
+        return {
+            "kind": "experiment_run",
+            "experiment_run_id": experiment_run_id,
+            "experiment_id": run.get("experiment_id"),
+            "seed": run.get("seed"),
+            "status": run.get("status"),
+            "metrics": util.loads(run.get("metrics_json"), {}),
+            "started_at": run.get("started_at"),
+            "ended_at": run.get("ended_at"),
+            "code_hash": (experiment or {}).get("code_hash"),
+            "frozen_dir": (experiment or {}).get("frozen_dir"),
+        }
+
+    def _t_prediction_resolve(self, args: dict) -> dict:
+        pid = str(args.get("prediction_id", "")).strip()
+        if not pid:
+            raise ToolError("prediction_id is required")
+        observation_id = str(args.get("observation_id") or "").strip() or None
+        experiment_run_id = str(args.get("experiment_run_id") or "").strip() or None
+        if (observation_id is None) == (experiment_run_id is None):
+            raise ToolError(
+                "provide exactly one of observation_id or experiment_run_id")
+        pred = self.store.one("SELECT * FROM predictions WHERE id=?", (pid,))
+        if pred is None:
+            raise ToolError(f"unknown prediction_id {pid!r}")
+        if pred.get("resolved"):
+            raise ToolError(
+                f"prediction {pid!r} is already resolved at "
+                f"{pred.get('resolved_at')}; resolution is immutable")
+        note = str(args.get("note") or "").strip() or None
+        try:
+            resolution = self.store.match_prediction(
+                pid, observation_id=observation_id,
+                experiment_run_id=experiment_run_id,
+                resolved_by_session_id=self.session_id, note=note)
+        except KeyError as exc:
+            raise ToolError(str(exc)) from exc
+        except ValueError as exc:
+            # Includes earlier-evidence and context-mismatch refusals from db.
+            raise ToolError(str(exc)) from exc
+        evidence = self._evidence_view(observation_id, experiment_run_id)
+        updated = self.store.one("SELECT * FROM predictions WHERE id=?", (pid,)) or {}
+        return {
+            "prediction_id": pid,
+            "resolution": resolution,
+            "evidence": evidence,
+            "resolved_in_session": self.session_id,
+            "prediction": {
+                "session_id": updated.get("session_id"),
+                "target": util.loads(updated.get("target_json"), {}),
+                "expected": util.loads(updated.get("expected_json"), {}),
+                "resolved_at": updated.get("resolved_at"),
+                "resolution_note": updated.get("resolution_note"),
+            },
+        }
+
+    # ----------------------------------------------------------- artifacts
+    def _register_fs_write_artifact(self, path: Path) -> str:
+        rel = path.relative_to(self.paths.lab).as_posix()
+        aid = self.store.add_artifact(
+            session_id=self.session_id, name=path.name, path=f"lab/{rel}",
+            hash=util.sha256_file(path), size=path.stat().st_size, kind="file",
+            manifest={"written_by": "fs_write"},
+            content_type=_content_type(path), step_id=self._current_step_id(),
+            source="fs_write",
+        )
+        self.last_artifact_id = aid
+        return aid
+
     def _t_artifact_register(self, args: dict) -> dict:
         rel = _lab_rel(args.get("path"))
         path = util.safe_child(self.paths.lab, rel)
@@ -651,15 +1013,73 @@ class SessionTools:
         size = path.stat().st_size
         if size > 200 * 1024 * 1024:
             raise ToolError("artifact exceeds 200 MiB")
+        logical = f"lab/{path.relative_to(self.paths.lab)}"
+        if str(path) not in self._session_written_paths:
+            self._charge_written_bytes(size)
         h = util.sha256_file(path)
+        content_type = str(args.get("content_type") or "") or _content_type(path)
+        manifest: dict[str, Any] = {"registered_via": "artifact_register"}
+        for key in ("title", "description", "purpose"):
+            value = str(args.get(key) or "").strip()
+            if value:
+                manifest[key] = util.truncate(value, 4000)
         aid = self.store.add_artifact(
             session_id=self.session_id, name=str(args.get("name") or path.name),
-            path=str(path.relative_to(self.paths.root)), hash=h, size=size,
-            kind=str(args.get("kind", "file")),
+            path=logical, hash=h, size=size, kind=str(args.get("kind") or "file"),
+            manifest=manifest, content_type=content_type,
+            step_id=self._current_step_id(), source="artifact_register",
         )
         self.last_artifact_id = aid
-        return {"artifact_id": aid, "path": f"lab/{path.relative_to(self.paths.lab)}",
-                "hash": h, "size": size}
+        return {"artifact_id": aid, "path": logical, "hash": h, "size": size,
+                "content_type": content_type,
+                "manifest": manifest}
+
+    def _t_artifact_inventory(self, args: dict) -> dict:
+        limit = max(1, min(500, int(args.get("limit", 200) or 200)))
+        registered = self.store.registered_artifact_paths()
+        unregistered: list[dict[str, Any]] = []
+        durable_dirs: list[str] = []
+        for dirname in DURABLE_ARTIFACT_DIRS:
+            base = util.safe_child(self.paths.lab, dirname)
+            durable_dirs.append(f"lab/{dirname}")
+            if not base.is_dir():
+                continue
+            for path in sorted(base.rglob("*")):
+                if len(unregistered) >= limit:
+                    break
+                try:
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    if not util.is_within(path, self.paths.lab):
+                        continue
+                    logical = f"lab/{path.relative_to(self.paths.lab).as_posix()}"
+                    stat = path.stat()
+                except OSError:
+                    continue
+                if logical in registered:
+                    continue
+                unregistered.append({
+                    "path": logical,
+                    "size": stat.st_size,
+                    "content_type": _content_type(path),
+                    "mtime": datetime.fromtimestamp(
+                        stat.st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
+                    "registered": False,
+                })
+        prefixes = tuple(f"lab/{d}" for d in DURABLE_ARTIFACT_DIRS)
+        registered_paths = sorted(
+            p for p in registered
+            if isinstance(p, str) and (p in prefixes
+                                       or p.startswith(tuple(x + "/" for x in prefixes))))
+        return {
+            "durable_dirs": durable_dirs,
+            "unregistered": unregistered,
+            "unregistered_count": len(unregistered),
+            "registered": registered_paths[:limit],
+            "registered_count": len(registered_paths),
+            "note": ("Inventory is not publication. Paths are lab-relative; "
+                     "arbitrary sandbox or host files are never scanned."),
+        }
 
     # ------------------------------------------------------------- files
     def _t_fs_read(self, args: dict) -> dict:
@@ -671,7 +1091,8 @@ class SessionTools:
                 "content": util.truncate(text, cap), "truncated": len(text) > cap}
 
     def _t_fs_write(self, args: dict) -> dict:
-        path = util.safe_child(self.paths.lab, _lab_rel(args.get("path")))
+        rel = _lab_rel(args.get("path"))
+        path = util.safe_child(self.paths.lab, rel)
         content = str(args.get("content", ""))
         payload = content.encode()
         if len(payload) > 5 * 1024 * 1024:
@@ -679,6 +1100,7 @@ class SessionTools:
         existing = path.stat().st_size if path.exists() else 0
         if existing + len(payload) > 5 * 1024 * 1024:
             raise ToolError("append would exceed 5 MiB")
+        self._charge_written_bytes(len(payload))
         if args.get("append"):
             path.parent.mkdir(parents=True, exist_ok=True)
             with open(path, "ab") as fh:
@@ -688,8 +1110,17 @@ class SessionTools:
         else:
             util.atomic_write(path, content, mode=0o644)
         total = path.stat().st_size
-        return {"path": f"lab/{path.relative_to(self.paths.lab)}", "bytes": len(payload),
-                "total_bytes": total, "append": bool(args.get("append"))}
+        self._session_written_paths.add(str(path))
+        logical = f"lab/{path.relative_to(self.paths.lab).as_posix()}"
+        artifact_id = None
+        if _durable_artifact_rel(rel):
+            artifact_id = self._register_fs_write_artifact(path)
+        return {"path": logical, "bytes": len(payload), "total_bytes": total,
+                "append": bool(args.get("append")),
+                "artifact_id": artifact_id,
+                "artifact_auto_registered": artifact_id is not None,
+                "session_written_bytes": self.counters["written_bytes"],
+                "session_written_bytes_budget": self.written_bytes_budget()}
 
     def _t_fs_list(self, args: dict) -> dict:
         base = util.safe_child(self.paths.lab, _lab_rel(args.get("path", ".")))
@@ -762,17 +1193,100 @@ class SessionTools:
                                  util.coerce_float(args.get("timeout_s")))
 
     # ------------------------------------------------------------------ web
+    @staticmethod
+    def _normalize_sources(raw: Any) -> list[dict[str, Any]]:
+        """Convert optional Observation.sources into DB-ready dicts.
+
+        The parallel worlds stream may attach dicts or small dataclasses.  We
+        copy only the known, evidence-bearing fields and never import or execute
+        anything from the content itself.
+        """
+        if not isinstance(raw, (list, tuple)):
+            return []
+        sources: list[dict[str, Any]] = []
+        for item in raw[:50]:
+            if isinstance(item, dict):
+                data = item
+            else:
+                data = {key: getattr(item, key, None) for key in (
+                    "rank", "url", "title", "snippet", "engine", "retrieved_at")}
+            cleaned = {key: data.get(key) for key in (
+                "rank", "url", "title", "snippet", "engine", "retrieved_at")
+                if data.get(key) is not None}
+            if cleaned:
+                sources.append(cleaned)
+        return sources
+
     def _external_observe(self, world: str, action: str, params: dict) -> dict:
         obs = self.registry.observe(world, action, params)
+
+        # The worlds stream adds these optional fields.  Read them defensively
+        # so this stream works whether or not that branch has landed; fall back
+        # only to values the harness can observe for itself.
+        requested_url = getattr(obs, "requested_url", None)
+        if requested_url is None and action == "fetch" and params.get("url"):
+            requested_url = str(params.get("url"))
+        final_url = getattr(obs, "final_url", None)
+        if final_url is None:
+            source = getattr(obs, "source", None)
+            if isinstance(source, str) and source.startswith(("http://", "https://")):
+                final_url = source
+        retrieved_at = getattr(obs, "retrieved_at", None) or util.now_iso()
+        http_status = getattr(obs, "http_status", None)
+        content_type = getattr(obs, "content_type", None)
+        raw_sha256 = getattr(obs, "raw_sha256", None)
+        sources = self._normalize_sources(getattr(obs, "sources", None))
+
+        provenance_attr = getattr(obs, "provenance", None)
+        provenance = dict(provenance_attr) if isinstance(provenance_attr, dict) else {}
+        for key, value in {
+            "world": obs.world,
+            "action": obs.action,
+            "source": getattr(obs, "source", None),
+            "trust": getattr(obs, "trust", None),
+            "requested_url": requested_url,
+            "final_url": final_url,
+            "retrieved_at": retrieved_at,
+            "http_status": http_status,
+            "content_type": content_type,
+            "raw_sha256": raw_sha256,
+        }.items():
+            if value is not None:
+                provenance.setdefault(key, value)
+        if sources:
+            provenance.setdefault("sources", sources)
+
         oid = self.store.add_observation(
             session_id=self.session_id, world=obs.world, action=obs.action,
             action_json=obs.action_params, content=obs.content, features=obs.features,
             noise_estimate=None, is_heldout=False, source=obs.source, trust=obs.trust,
+            requested_url=requested_url, final_url=final_url,
+            retrieved_at=retrieved_at, http_status=http_status,
+            content_type=content_type, raw_sha256=raw_sha256,
+            provenance=provenance,
         )
-        return {"observation_id": oid, "world": obs.world, "action": obs.action,
-                "features": obs.features,
-                "content": util.truncate(obs.content, 12000), "trust": obs.trust,
-                "source": obs.source}
+        if sources:
+            self.store.add_observation_sources(oid, sources)
+        content = obs.content
+        return {
+            "observation_id": oid,
+            "world": obs.world,
+            "action": obs.action,
+            "features": obs.features,
+            "content": util.truncate(content, 12000),
+            "trust": obs.trust,
+            "content_is_untrusted_data": True,
+            "source": obs.source,
+            "requested_url": requested_url,
+            "final_url": final_url,
+            "retrieved_at": retrieved_at,
+            "http_status": http_status,
+            "content_type": content_type,
+            "raw_sha256": raw_sha256,
+            "content_sha256": util.sha256_text(content),
+            "provenance": provenance,
+            "sources": sources,
+        }
 
     def _web_observe(self, action: str, params: dict) -> dict:
         return self._external_observe("web", action, params)
