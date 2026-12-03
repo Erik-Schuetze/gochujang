@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import os
 import re
@@ -22,7 +23,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .. import util
-from ..db import SYNTHETIC_WORLDS, _legacy_mock_sql
+from ..db import SYNTHETIC_WORLDS, _json_extract_available
 from ..paths import Paths
 from . import SANITIZATION_RULES, SANITIZATION_VERSION
 from .canonical import canonical_bytes, rfc3339, rfc3339_now
@@ -130,6 +131,22 @@ _HOST_PREFIXES = ("/home/", "/Users/", "/root/", "/tmp/", "/var/", "/opt/",
                   "/srv/", "/mnt/", "/data/", "/etc/", "/usr/", "/proc/",
                   "/run/", "/sbin/", "/bin/")
 _WINDOWS_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_HTTP_URL_RE = re.compile(r"(?i)^\s*https?://")
+# Host-path patterns are only meaningful for prose and path fields.  In a
+# legitimate search-result URL a path or query component can look exactly like
+# an absolute host path (``?file=/tmp/x``, ``/Users/alice``), which must not
+# abort publication.  Credential patterns above stay active inside URLs.
+_URL_SCOPED_PATTERNS = frozenset({
+    "absolute-home-path", "absolute-user-path", "absolute-host-path",
+    "absolute-windows-path",
+})
+# Extract complete http(s) URL spans.  NUL/control bytes terminate the span so a
+# URL stored in a SQLite page cannot swallow unrelated bytes (and a real host
+# path elsewhere in that page) into a false URL span.  Backslashes also end the
+# span so a JSON-escaped delimiter (``\n``, ``\u0020``) cannot extend a URL over
+# a following real host path; a decoded Windows path such as ``C:\Users`` still
+# has its drive letter inside the (truncated) URL span.
+_URL_SPAN_RE = re.compile(rb"(?i)https?://[^\x00-\x20\"'<>`\\]+")
 
 # Bounded decoding before pattern matching: secrets are frequently
 # percent-encoded in URLs or base64-encoded in headers and payloads.  Decoding
@@ -228,8 +245,11 @@ def _repo_relative(value: str, root: Path) -> str:
 
     Relative paths containing ``..`` or a leading ``~`` are never written back
     verbatim: they could escape the repository or resolve to a home directory
-    on the reader's machine.
+    on the reader's machine.  HTTP(S) URLs are left intact: normalising them
+    would corrupt the URL and could turn a query value into a host-path match.
     """
+    if _HTTP_URL_RE.match(value):
+        return value
     if _WINDOWS_ABS_RE.match(value):
         return Path(value.replace("\\", "/")).name
     text = os.path.normpath(value.replace("\\", "/"))
@@ -432,6 +452,12 @@ def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
 # unbounded read; oversized artifacts are omitted rather than uploaded.
 MAX_ARTIFACT_BYTES = 100 * 1024 * 1024
 MAX_ARTIFACT_TOTAL_BYTES = 1024 * 1024 * 1024
+# Artifacts are hashed and scanned as a stream, so memory stays bounded even at
+# the aggregate 1 GiB publication budget.  The overlap keeps a pattern or a
+# bounded percent/base64 blob that straddles a chunk boundary visible.
+_ARTIFACT_CHUNK_BYTES = 1024 * 1024
+_SCAN_OVERLAP_BYTES = 8192
+_MAX_ARTIFACT_SCAN_HITS = 50
 
 
 @dataclass
@@ -569,11 +595,49 @@ def _collect_artifacts(conn: sqlite3.Connection, root: Path,
                 continue
             assert resolved.path is not None
             # The lstat checks in resolve_artifact are advisory only.  Open the
-            # file once with O_NOFOLLOW and hash/scan the bytes from that same
-            # descriptor so a symlink or content swap cannot redirect the read.
+            # file once with O_NOFOLLOW/O_NONBLOCK and hash/scan the bytes from
+            # that same descriptor so a symlink or content swap cannot redirect
+            # the read.  Read in bounded chunks: a single artifact may be up to
+            # 100 MiB and the aggregate budget is 1 GiB, which must not be held
+            # in memory at once.
             try:
-                data = util.safe_read_bytes(resolved.path,
-                                            max_bytes=MAX_ARTIFACT_BYTES)
+                with util.safe_open_regular(
+                        resolved.path, max_bytes=MAX_ARTIFACT_BYTES) as (
+                            fd, _opened_size):
+                    hasher = hashlib.sha256()
+                    artifact_total = 0
+                    artifact_hits: list[dict[str, Any]] = []
+                    carry = b""
+                    while True:
+                        chunk = os.read(fd, _ARTIFACT_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        artifact_total += len(chunk)
+                        if artifact_total > MAX_ARTIFACT_BYTES:
+                            raise util.PathTooLargeError(
+                                "file exceeds size limit "
+                                f"({MAX_ARTIFACT_BYTES}): {resolved.path}")
+                        hasher.update(chunk)
+                        if (total_bytes + artifact_total
+                                > MAX_ARTIFACT_TOTAL_BYTES):
+                            raise SnapshotError(
+                                "artifact payload exceeds the publication byte "
+                                f"budget ({MAX_ARTIFACT_TOTAL_BYTES} bytes)")
+                        if hits is None or len(artifact_hits) >= (
+                                _MAX_ARTIFACT_SCAN_HITS):
+                            continue
+                        window = carry + chunk
+                        remaining = (_MAX_ARTIFACT_SCAN_HITS
+                                     - len(artifact_hits))
+                        for name_, candidate, offset in _pattern_hits(
+                                window, limit=remaining):
+                            artifact_hits.append({
+                                "pattern": name_,
+                                "excerpt": _excerpt(candidate, offset),
+                            })
+                        carry = window[-_SCAN_OVERLAP_BYTES:]
+                    digest = hasher.hexdigest()
+                    size = artifact_total
             except FileNotFoundError:
                 conn.execute(
                     "UPDATE artifacts SET path=?, hash=NULL, size=NULL WHERE id=?",
@@ -591,18 +655,15 @@ def _collect_artifacts(conn: sqlite3.Connection, root: Path,
                 # being a regular file) after resolution: never read it.
                 _omit_artifact(conn, row, name, safe_recorded)
                 continue
-            total_bytes += len(data)
-            if total_bytes > MAX_ARTIFACT_TOTAL_BYTES:
-                raise SnapshotError(
-                    "artifact payload exceeds the publication byte budget "
-                    f"({MAX_ARTIFACT_TOTAL_BYTES} bytes)")
-            digest = util.sha256_bytes(data)
-            size = len(data)
+            total_bytes += artifact_total
             conn.execute(
                 "UPDATE artifacts SET path=?, hash=?, size=? WHERE id=?",
                 (safe_recorded, digest, size, row[0]))
             if hits is not None:
-                _scan_bytes(data, f"artifact:{row[0]} sha256={digest}", hits)
+                location = f"artifact:{row[0]} sha256={digest}"
+                for hit in artifact_hits:
+                    hit["location"] = location
+                hits.extend(artifact_hits)
             entries.append(ArtifactEntry(
                 id=str(row[0]), name=name, kind=kind,
                 recorded_path=safe_recorded, sha256=digest, size=size,
@@ -616,13 +677,24 @@ def _collect_artifacts(conn: sqlite3.Connection, root: Path,
 
 # ------------------------------------------------------------------- status
 # A session is outside the research scope when it is scripted (trigger or
-# model_meta kind is ``mock``) or a synthetic-world run.  Use the same
-# JSON1-with-LIKE-fallback predicate as ``db.research_session_sql`` so the
-# derived fallback cannot disagree with the live store about noncanonical but
-# valid JSON such as ``{ "kind" : "mock" }``.
+# model_meta kind is ``mock``) or a synthetic-world run.  The predicate must be
+# three-valued-logic safe: it is evaluated directly per row by
+# ``_research_counts``/``_derive_status``, so a NULL result would exclude a
+# normal session from the WHERE clause.  ``json_extract`` returns NULL for
+# valid JSON without a ``kind`` key (``{}``, ``null``) and ``json_valid`` is
+# false for malformed metadata, so ``COALESCE`` keeps both cases in scope while
+# noncanonical-but-valid mock JSON such as ``{ "kind" : "mock" }`` is excluded.
+def _mock_meta_sql() -> str:
+    if _json_extract_available():
+        return ("(model_meta_json IS NOT NULL AND json_valid(model_meta_json) "
+                "AND COALESCE(json_extract(model_meta_json,'$.kind'),'')='mock')")
+    return ("(COALESCE(model_meta_json,'') LIKE '%\"kind\":\"mock\"%' "
+            "OR COALESCE(model_meta_json,'') LIKE '%\"kind\": \"mock\"%')")
+
+
 _EXCLUDED_SESSION_SQL = (
     "COALESCE(trigger,'') = 'mock' "
-    f"OR ({_legacy_mock_sql()}) "
+    f"OR ({_mock_meta_sql()}) "
     "OR COALESCE(mode,'') = 'synthetic'"
 )
 _RESEARCH_SESSION_SQL = f"NOT ({_EXCLUDED_SESSION_SQL})"
@@ -782,12 +854,35 @@ def _decoded_candidates(data: bytes) -> list[bytes]:
     return candidates
 
 
-def _pattern_hits(data: bytes) -> list[tuple[str, bytes, int]]:
+def _url_spans(candidate: bytes) -> list[tuple[int, int]]:
+    return [(match.start(), match.end())
+            for match in _URL_SPAN_RE.finditer(candidate)]
+
+
+def _inside_spans(position: int, spans: Iterable[tuple[int, int]]) -> bool:
+    return any(start <= position < end for start, end in spans)
+
+
+def _pattern_hits(data: bytes, *,
+                  limit: int | None = None) -> list[tuple[str, bytes, int]]:
     hits: list[tuple[str, bytes, int]] = []
     for candidate in _decoded_candidates(data):
+        if limit is not None and len(hits) >= limit:
+            break
+        spans: list[tuple[int, int]] | None = None
         for name, pattern in _DENY_PATTERNS:
             for match in pattern.finditer(candidate):
+                if name in _URL_SCOPED_PATTERNS:
+                    if spans is None:
+                        spans = _url_spans(candidate)
+                    if _inside_spans(match.start(), spans):
+                        # A host-looking component of a legitimate URL (path
+                        # or query) is not a host-path leak.  Credentials are
+                        # still matched by the non-scoped patterns.
+                        continue
                 hits.append((name, candidate, match.start()))
+                if limit is not None and len(hits) >= limit:
+                    return hits
     return hits
 
 

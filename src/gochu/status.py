@@ -203,6 +203,11 @@ def write_journal(paths: Paths, store, session_id: str | None = None) -> None:
     util.atomic_write(paths.state / "journal.md", text, mode=0o600)
 
 
+# lab/out/feed.md is model-writable.  Keep a bound on the history we read and
+# rewrite so a runaway feed cannot turn a status append into an unbounded read.
+MAX_FEED_BYTES = 8 * 1024 * 1024
+
+
 def append_feed(paths: Paths, line: str) -> None:
     util.safe_mkdir(paths.lab_out)
     p = paths.lab_out / "feed.md"
@@ -211,9 +216,13 @@ def append_feed(paths: Paths, line: str) -> None:
     # (for example /proc/self/environ) can never be copied into the export.
     existing = ""
     try:
-        existing = util.safe_read_text(p)
+        existing = util.safe_read_text(p, max_bytes=MAX_FEED_BYTES)
     except FileNotFoundError:
         pass
+    except util.PathTooLargeError:
+        # Discard an oversized model-written feed rather than reading it into
+        # memory; the next line restarts a bounded feed.
+        existing = ""
     lines = existing.splitlines()
     lines.append(line)
     util.safe_write_atomic(p, "\n".join(lines[-400:]) + "\n", mode=0o644)
