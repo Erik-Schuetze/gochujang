@@ -426,9 +426,25 @@ def record_missing_checkpoint(store, paths, session_id: str, state: str,
     else:
         title = "Recovered checkpoint (budget exhausted)" if attempt else \
             "Session without accepted checkpoint"
+    observation_count = counts["observations"]
+    observations_text = f"Recorded {observation_count} observations"
+    if not include_synthetic and observation_count:
+        # The digest below excludes synthetic-world rows, so report that scope
+        # in the count too instead of pairing "Recorded 16" with "none".
+        marks = ",".join("?" for _ in SYNTHETIC_WORLDS)
+        included = int(store.one(
+            f"SELECT COUNT(*) AS n FROM observations WHERE session_id=? "
+            f"AND (world IS NULL OR world NOT IN ({marks}))",
+            (session_id, *SYNTHETIC_WORLDS))["n"])
+        if included != observation_count:
+            observations_text = (
+                f"Recorded {observation_count} observations "
+                f"({included} included in this record; "
+                f"{observation_count - included} synthetic-world "
+                "observation(s) excluded)")
     parts = [
         f"Harness-generated record. End state: {state}. "
-        f"Recorded {counts['observations']} observations, {counts['questions']} questions, "
+        f"{observations_text}, {counts['questions']} questions, "
         f"{counts['theories']} theories, {counts['predictions']} predictions, "
         f"{counts['experiments']} experiments, {counts['artifacts']} artifacts.",
     ]
@@ -909,8 +925,11 @@ class SessionRunner:
             "observations": records,
         }
         path = self.paths.lab_in / "observations.json"
-        util.atomic_write(path, json.dumps(payload, indent=2, sort_keys=True,
-                                           ensure_ascii=False), mode=0o644)
+        # lab/in is model-writable; reject a symlinked directory or file so the
+        # harness export can never overwrite a host path.
+        util.safe_mkdir(self.paths.lab_in)
+        util.safe_write_atomic(path, json.dumps(payload, indent=2, sort_keys=True,
+                                                ensure_ascii=False), mode=0o644)
         return "lab/in/observations.json"
 
     def _messages(self) -> list[dict[str, Any]]:

@@ -142,10 +142,13 @@ def write_status(paths: Paths, store, *, state: str, session_id: str | None = No
         include_mock=include_mock, include_synthetic=include_synthetic,
         exclude_worlds=exclude_worlds)
     text = json.dumps(status, indent=2, sort_keys=True, ensure_ascii=False)
-    util.atomic_write(paths.status_json, text, mode=0o600)
-    paths.lab_out.mkdir(parents=True, exist_ok=True)
-    util.atomic_write(paths.lab_out / "status.json", text, mode=0o644)
-    util.atomic_write(paths.lab_out / "status.md", _markdown(status), mode=0o644)
+    # Validate the model-writable output directory before writing anything so a
+    # symlinked lab/out fails closed instead of redirecting the harness export.
+    util.safe_mkdir(paths.lab_out)
+    util.safe_write_atomic(paths.status_json, text, mode=0o600)
+    util.safe_write_atomic(paths.lab_out / "status.json", text, mode=0o644)
+    util.safe_write_atomic(paths.lab_out / "status.md", _markdown(status),
+                           mode=0o644)
     return status
 
 
@@ -201,17 +204,19 @@ def write_journal(paths: Paths, store, session_id: str | None = None) -> None:
 
 
 def append_feed(paths: Paths, line: str) -> None:
-    paths.lab_out.mkdir(parents=True, exist_ok=True)
+    util.safe_mkdir(paths.lab_out)
     p = paths.lab_out / "feed.md"
-    # atomic append: read+write keeps the file single-writer and consistent
+    # atomic append: read+write keeps the file single-writer and consistent.
+    # A missing feed is normal; a symlinked feed fails closed so host content
+    # (for example /proc/self/environ) can never be copied into the export.
     existing = ""
     try:
-        existing = p.read_text()
-    except OSError:
+        existing = util.safe_read_text(p)
+    except FileNotFoundError:
         pass
     lines = existing.splitlines()
     lines.append(line)
-    util.atomic_write(p, "\n".join(lines[-400:]) + "\n", mode=0o644)
+    util.safe_write_atomic(p, "\n".join(lines[-400:]) + "\n", mode=0o644)
 
 
 def _markdown(s: dict[str, Any]) -> str:

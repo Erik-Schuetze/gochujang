@@ -20,6 +20,7 @@ from helpers import REPO, make_paths
 from gochu import util
 from gochu.config import load as load_config
 from gochu.db import Store
+from gochu.status import append_feed, write_status
 from gochu.sync import PROTOCOL_VERSION
 from gochu.sync.canonical import (canonical_bytes, canonical_text,
                                   generation_id, seal, verify)
@@ -387,13 +388,28 @@ class SnapshotTests(unittest.TestCase):
                 self.assertTrue(scan_manifest({"value": blob}))
 
     def test_host_path_prefixes_are_detected(self) -> None:
+        # Every prefix documented in docs/SYNC.md must be enforced by the
+        # denylist, not just the scrubber.
         paths = ("/etc/passwd", "/usr/local/lib", "/root/.ssh/id_rsa",
                  "/proc/self/cmdline", "/run/secrets/token",
-                 r"C:\Users\alice\secret.txt")
+                 "/tmp/alice-private/run42", "/var/lib/gochu/secret-state",
+                 "/opt/private/weights.gguf", "/srv/gochu/state.db",
+                 "/mnt/scratch/evidence.txt", "/data/private/notes",
+                 r"C:\Users\alice\secret.txt",
+                 r"D:\Research\private\notes.txt",
+                 r"E:/work/private/data.bin")
         for path in paths:
             with self.subTest(path=path):
                 self.assertTrue(scan_manifest({"value": path}),
                                 msg=f"not detected: {path}")
+
+    def test_host_prefix_denylist_ignores_url_paths(self) -> None:
+        for url in ("https://example.com/tmp/results",
+                    "https://example.com/data/paper.pdf",
+                    "https://example.com/opt/lookalike"):
+            with self.subTest(url=url):
+                self.assertFalse(scan_manifest({"value": url}),
+                                 msg=f"false positive: {url}")
 
     def test_ordinary_research_prose_still_publishes(self) -> None:
         store = Store(self.paths)
@@ -586,6 +602,135 @@ class SnapshotTests(unittest.TestCase):
         result = self._build("derived")
         self.assertEqual(result.status_doc["state"], "finished")
         self.assertEqual(result.status_doc.get("source"), "derived-from-snapshot")
+
+    def test_status_write_refuses_symlinked_lab_out(self) -> None:
+        store = Store(self.paths)
+        store.migrate()
+        host = Path(self.tmp.name) / "host-out"
+        host.mkdir()
+        shutil.rmtree(self.paths.lab_out)
+        self.paths.lab_out.symlink_to(host, target_is_directory=True)
+        try:
+            with self.assertRaises(util.UnsafePathError):
+                write_status(self.paths, store, state="finished")
+        finally:
+            store.close()
+        self.assertFalse((host / "status.json").exists())
+        self.assertFalse((host / "status.md").exists())
+
+    def test_feed_never_reads_or_copies_through_a_symlink(self) -> None:
+        host = Path(self.tmp.name) / "host-secret.txt"
+        host.write_text("HOST-ONLY-SECRET")
+        feed = self.paths.lab_out / "feed.md"
+        feed.symlink_to(host)
+        with self.assertRaises(util.UnsafePathError):
+            append_feed(self.paths, "harness line")
+        # The host file must be untouched: no copy, no append.
+        self.assertEqual(host.read_text(), "HOST-ONLY-SECRET")
+        self.assertEqual(feed.read_text(), "HOST-ONLY-SECRET")
+
+    def test_snapshot_refuses_symlinked_status_file(self) -> None:
+        self.paths.status_json.unlink()
+        host = Path(self.tmp.name) / "host-status.json"
+        host.write_text(json.dumps({"state": "host-only-state",
+                                    "generated_at": util.now_iso()}))
+        link = self.paths.lab_out / "status.json"
+        link.unlink(missing_ok=True)
+        link.symlink_to(host)
+        with self.assertRaises(SnapshotError) as caught:
+            self._build("symlink-status-file")
+        self.assertIn("unsafe", str(caught.exception))
+        self.assertNotIn("host-only-state", str(caught.exception))
+
+    def test_snapshot_refuses_symlinked_lab_out_directory(self) -> None:
+        self.paths.status_json.unlink()
+        host = Path(self.tmp.name) / "host-out-dir"
+        host.mkdir()
+        (host / "status.json").write_text(json.dumps({
+            "state": "host-only-state", "generated_at": util.now_iso()}))
+        shutil.rmtree(self.paths.lab_out)
+        self.paths.lab_out.symlink_to(host, target_is_directory=True)
+        with self.assertRaises(SnapshotError) as caught:
+            self._build("symlink-out-dir")
+        self.assertIn("unsafe", str(caught.exception))
+
+    def test_fallback_research_scope_uses_json1_mock_predicate(self) -> None:
+        self.paths.status_json.unlink()
+        (self.paths.lab_out / "status.json").unlink(missing_ok=True)
+        store = Store(self.paths)
+        store.migrate()
+        # Canonical and whitespace variants of valid model_meta JSON must both
+        # count as mock, exactly like db.research_session_sql.
+        canonical = store.create_session(
+            mode="open", trigger="cli", config_json="{}",
+            model_meta_json='{"kind":"mock"}', budget_json="{}")
+        spaced = store.create_session(
+            mode="open", trigger="cli", config_json="{}",
+            model_meta_json='{ "kind" : "mock" }', budget_json="{}")
+        live = store.create_session(
+            mode="open", trigger="cli", config_json="{}",
+            model_meta_json='{ "kind" : "llama" }', budget_json="{}")
+        for sid in (canonical, spaced, live):
+            store.update_session(sid, started_at="2999-01-01T00:00:00Z")
+        store.close()
+
+        result = self._build("json1-mock")
+        doc = result.status_doc
+        self.assertEqual(doc["source"], "derived-from-snapshot")
+        # The fixture's research session plus the non-mock "live" session.
+        self.assertEqual(doc["counts"]["sessions"], 2)
+        self.assertEqual(result.research_counts["sessions"], 2)
+        self.assertEqual(result.excluded_counts["sessions"], 2)
+
+    def test_artifact_symlink_swap_is_rejected(self) -> None:
+        from gochu.sync import snapshot as snapshot_mod
+
+        real_resolve = snapshot_mod.resolve_artifact
+        target = self.paths.lab_artifacts / "EXP-test" / "result.json"
+        host = Path(self.tmp.name) / "host-secret.txt"
+        host.write_text("sk-proj-SwappedSecret1234567890")
+
+        def swapping_resolve(raw, root, allowed):
+            resolved = real_resolve(raw, root, allowed)
+            if resolved.status == "ok" and resolved.path == target:
+                # Simulate the TOCTOU window: replace the vetted file with a
+                # symlink after resolve_artifact returned but before the read.
+                target.unlink()
+                target.symlink_to(host)
+            return resolved
+
+        with mock.patch.object(snapshot_mod, "resolve_artifact",
+                               side_effect=swapping_resolve):
+            result = self._build("toctou")
+        by_id = {entry.id: entry for entry in result.artifacts}
+        self.assertNotIn(self.ids["artifact"], by_id)
+        conn = sqlite3.connect(f"file:{result.db_path}?mode=ro", uri=True)
+        try:
+            digest = conn.execute("SELECT hash FROM artifacts WHERE id=?",
+                                  (self.ids["artifact"],)).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertIsNone(digest)
+        self.assertNotIn(b"SwappedSecret", result.db_path.read_bytes())
+
+    def test_artifact_size_caps_are_enforced(self) -> None:
+        from gochu.sync import snapshot as snapshot_mod
+
+        with mock.patch.object(snapshot_mod, "MAX_ARTIFACT_BYTES", 4):
+            result = self._build("artifact-cap")
+        by_id = {entry.id: entry for entry in result.artifacts}
+        self.assertNotIn(self.ids["artifact"], by_id)
+        conn = sqlite3.connect(f"file:{result.db_path}?mode=ro", uri=True)
+        try:
+            digest = conn.execute("SELECT hash FROM artifacts WHERE id=?",
+                                  (self.ids["artifact"],)).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertIsNone(digest)
+
+        with mock.patch.object(snapshot_mod, "MAX_ARTIFACT_TOTAL_BYTES", 4):
+            with self.assertRaises(SnapshotError):
+                self._build("artifact-total-cap")
 
     @unittest.skipUnless((REPO / "state" / "gochu.db").exists(),
                          "canonical real database is not present")

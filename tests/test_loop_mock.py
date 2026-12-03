@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -323,6 +324,39 @@ class TextOnlyTests(unittest.TestCase):
         self.assertIn(oid, [row["id"] for row in data["observations"]])
         brief = backend.calls[0]["messages"][1]["content"]
         self.assertIn("/lab/in/observations.json", brief)
+
+    def test_observation_export_refuses_symlinked_lab_in_directory(self):
+        sid = self.store.create_session(
+            mode="open", trigger="test", config_json="{}", model_meta_json="{}",
+            budget_json="{}")
+        self.store.add_observation(
+            session_id=sid, world="local", action="observe",
+            action_json={}, content="an observation", features={},
+            source="test", trust="harness")
+        runner, _ = self._runner([])
+        host = Path(self.tmp.name) / "host-in"
+        host.mkdir()
+        shutil.rmtree(self.paths.lab_in)
+        self.paths.lab_in.symlink_to(host, target_is_directory=True)
+        with self.assertRaises(util.UnsafePathError):
+            runner._write_observation_export()
+        self.assertFalse((host / "observations.json").exists())
+
+    def test_observation_export_refuses_symlinked_export_file(self):
+        sid = self.store.create_session(
+            mode="open", trigger="test", config_json="{}", model_meta_json="{}",
+            budget_json="{}")
+        self.store.add_observation(
+            session_id=sid, world="local", action="observe",
+            action_json={}, content="an observation", features={},
+            source="test", trust="harness")
+        runner, _ = self._runner([])
+        host = Path(self.tmp.name) / "host-observations.json"
+        host.write_text('{"host": "untouched"}')
+        (self.paths.lab_in / "observations.json").symlink_to(host)
+        with self.assertRaises(util.UnsafePathError):
+            runner._write_observation_export()
+        self.assertEqual(host.read_text(), '{"host": "untouched"}')
 
     def test_model_text_digest_skips_chat_errors(self):
         sid = self.store.create_session(
@@ -974,6 +1008,31 @@ class SyntheticDemotionTests(unittest.TestCase):
         episode = self.store.one("SELECT * FROM episodes WHERE id=?", (eid,))
         self.assertNotIn("calibration draw beta", episode["summary"])
         self.assertNotIn("synthetic.probe", episode["summary"])
+
+    def test_fallback_episode_count_matches_digest_scope(self):
+        sid = self.store.create_session(
+            mode="open", trigger="test", config_json="{}", model_meta_json="{}",
+            budget_json="{}")
+        for index in range(2):
+            self.store.add_observation(
+                session_id=sid, world="synthetic", action="probe",
+                action_json={"x": 0.1}, content=f"calibration draw {index}",
+                features={"y1": 0.3}, source="test", trust="harness")
+        self.store.add_observation(
+            session_id=sid, world="local", action="observe",
+            action_json={}, content="included field note", features={},
+            source="test", trust="harness")
+        eid = record_missing_checkpoint(self.store, self.paths, sid, "timeout",
+                                        include_synthetic=False)
+        summary = self.store.one(
+            "SELECT summary FROM episodes WHERE id=?", (eid,))["summary"]
+        # The headline count must not claim all 3 observations while the
+        # digest excludes the 2 synthetic-world rows.
+        self.assertIn("Recorded 3 observations (1 included in this record; "
+                      "2 synthetic-world observation(s) excluded)", summary)
+        self.assertIn("included field note", summary)
+        self.assertNotIn("calibration draw", summary)
+        self.assertNotIn("synthetic.probe", summary)
 
 
 class SessionProvenanceTests(unittest.TestCase):
