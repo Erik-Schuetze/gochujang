@@ -122,6 +122,57 @@ Notes:
 - `state/` is `0700`; it is never mounted into the sandbox.
 - If `doctor` fails the sandbox canary, do not run code; fix `bwrap` first.
 
+## Sandbox resource limits
+
+Every command executed through `sandbox.run` (Python, shell, and frozen
+experiments) is constrained. Limits come from `[sandbox]` in
+`config/gochu.toml`:
+
+| Setting | Enforcement |
+|---|---|
+| `memory_mib` | `RLIMIT_AS` on every process, and (with cgroup delegation) `MemoryMax` + `MemorySwapMax=0` on the whole tree |
+| `cpus` | `CPUQuota=<cpus*100>%` on the scope; `RLIMIT_CPU` backstop is `ceil(cpus * timeout_s) + 5`s (override with optional `cpu_hard_s`) |
+| `tasks` | `RLIMIT_NPROC`, and (with cgroup delegation) `TasksMax` |
+| `fsize_mib` | `RLIMIT_FSIZE` per file |
+| `dir_mib` | Cumulative *growth* budget for the run's lab directory, polled while the run is live (0 disables) |
+| wall clock | The existing `timeout_s`/`wall_s` kill |
+
+The in-sandbox trampoline applies `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`,
+`RLIMIT_FSIZE` and disables core dumps before exec'ing the command, so every
+descendant inherits them. `RLIMIT_NPROC` is set *after* bubblewrap creates the
+user namespace; it is counted against that namespace rather than the host UID's
+process count.
+
+When cgroup v2 user delegation is available, the entire bubblewrap tree is run
+in a transient `systemd-run --user --scope` unit with `MemoryMax`,
+`MemorySwapMax=0`, `CPUQuota`, `TasksMax` and `KillMode=control-group`. That
+scope is authoritative for subprocesses and is killed as a unit on timeout.
+`systemd-run` must be able to reach the user bus (`DBUS_SESSION_BUS_ADDRESS` /
+`XDG_RUNTIME_DIR`). If delegation is unavailable the inherited RLIMITs are the
+deliberate fallback; memory, CPU, task and file limits still apply, but there is
+no whole-tree CPU quota. If the RLIMITs cannot be installed the run fails with
+`SandboxError` instead of proceeding unlimited.
+
+Failures are observable:
+
+- `RunResult.limit_hit` is one of `memory`, `cpu`, `tasks`, `wall_timeout` or
+  `disk`; `RunResult.limit_hit`/`RunResult.limits` (and `as_dict()`) record the
+  effective values.
+- A hit is logged as `gochu sandbox: run terminated by ... limit ...`
+  (stderr) and appended to the run's captured stderr.
+- `gochu doctor` canary output reports the installed limits (`limits`) and
+  exercises memory exhaustion (directly and from a forked child), a process
+  explosion, and an actual CPU burn (a child lowers its own CPU limit and must
+  die by `SIGXCPU`). `limits_ok` must be `ok`; the canary also fails if memory,
+  process or CPU limits are not enforced.
+
+Termination kills the scope's cgroup (all descendants) and then the process
+group; `bwrap --unshare-pid --die-with-parent` guarantees the PID-namespace
+teardown. Unrelated processes, including an externally managed model server, are
+in different cgroups/sessions and are never signalled. `disk_usage_bytes(path)`
+is available to harness code that needs a cheap recursive size (symlinks are not
+followed); only the sandbox's mounted lab path is measured.
+
 ## Recovery
 
 A session killed with SIGKILL leaves `sessions.status=running`. The next run
