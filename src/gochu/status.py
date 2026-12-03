@@ -7,12 +7,15 @@ from pathlib import Path
 from typing import Any
 
 from . import util
-from .db import SYNTHETIC_WORLDS, real_session_sql
+from .db import SYNTHETIC_WORLDS, research_session_sql
 from .paths import Paths
 
 
-def _session_clause(*, include_mock: bool, column: str = "session_id") -> str:
-    return real_session_sql(column, include_mock=include_mock)
+def _session_clause(*, include_mock: bool, include_synthetic: bool,
+                    column: str = "session_id") -> str:
+    return research_session_sql(
+        column, include_mock=include_mock,
+        include_synthetic_sessions=include_synthetic)
 
 
 def _scope_clauses(*, include_mock: bool, include_synthetic: bool,
@@ -20,8 +23,10 @@ def _scope_clauses(*, include_mock: bool, include_synthetic: bool,
     """SQL predicate fragment for the research / raw scope choice."""
     clauses: list[str] = []
     params: list[Any] = []
-    if not include_mock:
-        clauses.append(_session_clause(include_mock=False))
+    session_clause = _session_clause(
+        include_mock=include_mock, include_synthetic=include_synthetic)
+    if session_clause != "1=1":
+        clauses.append(session_clause)
     worlds = tuple(exclude_worlds)
     if include_synthetic:
         # Explicit inclusion wins over the default synthetic-world exclusion,
@@ -42,16 +47,20 @@ def build_status(paths: Paths, store, *, state: str, session_id: str | None = No
                  exclude_worlds: tuple[str, ...] = SYNTHETIC_WORLDS) -> dict[str, Any]:
     """Build the machine-readable status export.
 
-    Research-facing by default: mock sessions and synthetic-world observations
-    are omitted from counts, evidence and recent activity.  Pass
-    ``include_mock=True`` / ``include_synthetic=True`` for raw views.
+    Research-facing by default: mock sessions (including legacy
+    ``model_meta.kind='mock'`` rows) and synthetic-mode or synthetic-world
+    records are omitted from counts, evidence, last action and recent activity.
+    ``include_synthetic=True`` restores both synthetic modes (world and
+    session) consistently; pass ``include_mock=True`` for raw mock views.
     ``research_scope`` always reports the breakdown of what was hidden.
     """
     session = store.get_session(session_id) if session_id else None
     stats = store.stats(include_mock=include_mock,
                         include_synthetic=include_synthetic)
-    last_step = store.one("SELECT * FROM steps ORDER BY id DESC LIMIT 1")
-    session_clause = _session_clause(include_mock=include_mock)
+    session_clause = _session_clause(
+        include_mock=include_mock, include_synthetic=include_synthetic)
+    last_step = store.one(
+        f"SELECT * FROM steps WHERE {session_clause} ORDER BY id DESC LIMIT 1")
     open_questions = store.all(
         "SELECT id,text,kind,status,created_at FROM questions WHERE status='open' "
         f"AND {session_clause} ORDER BY created_at DESC LIMIT 8")
@@ -107,7 +116,8 @@ def build_status(paths: Paths, store, *, state: str, session_id: str | None = No
             "excluded": stats.get("excluded", {}),
             "sources": store.source_breakdown(
                 exclude_mock=not include_mock,
-                exclude_worlds=() if include_synthetic else tuple(exclude_worlds)),
+                exclude_worlds=() if include_synthetic else tuple(exclude_worlds),
+                include_synthetic_sessions=include_synthetic),
         },
         "model": {
             "owned": bool(model_meta and model_meta.get("owned")),

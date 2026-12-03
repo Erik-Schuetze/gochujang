@@ -8,9 +8,10 @@ from pathlib import Path
 import _bootstrap  # noqa: F401
 from helpers import make_paths
 
+from gochu import db as db_module
 from gochu import util
 from gochu.db import (SCHEMA_VERSION, SYNTHETIC_WORLDS, Store,
-                      serialize_observation)
+                      research_session_sql, serialize_observation)
 from gochu.paths import find_root
 from gochu.status import build_status
 
@@ -451,6 +452,271 @@ class DbTests(unittest.TestCase):
         self.assertEqual({q["id"] for q in included["open_questions"]},
                          {real_q, mock_q})
         self.assertIsNotNone(included["last_artifact"])
+
+    # ------------------------------------ synthetic session-mode containment
+    def test_research_scope_excludes_synthetic_mode_sessions(self):
+        real = self.store.create_session(
+            mode="open", trigger="cli", config_json="{}",
+            model_meta_json=util.dumps({"kind": "llama"}), budget_json="{}")
+        synth = self.store.create_session(
+            mode="synthetic", trigger="cli", config_json="{}",
+            model_meta_json=util.dumps({"kind": "llama"}), budget_json="{}")
+        mock = self.store.create_session(
+            mode="open", trigger="mock", config_json="{}",
+            model_meta_json=util.dumps({"kind": "mock"}), budget_json="{}")
+        real_web = self.store.add_observation(
+            session_id=real, world="web", action="fetch", action_json={},
+            content="real web evidence", features={},
+            source="https://real.example/a", trust="external")
+        synth_web = self.store.add_observation(
+            session_id=synth, world="web", action="fetch", action_json={},
+            content="synthetic-mode web evidence", features={},
+            source="https://synthmode.example/a", trust="harness")
+        synth_local = self.store.add_observation(
+            session_id=synth, world="local", action="cpu_freq", action_json={},
+            content="synthetic-mode local evidence", features={},
+            source="local:synthmode", trust="harness")
+        synth_world = self.store.add_observation(
+            session_id=synth, world="synthetic", action="probe", action_json={},
+            content="synthetic-mode calibration", features={},
+            source="synthetic:synthmode", trust="harness")
+        mock_web = self.store.add_observation(
+            session_id=mock, world="web", action="fetch", action_json={},
+            content="mock web evidence", features={},
+            source="https://mock.example/a", trust="external")
+
+        # Default research reads drop the synthetic-mode session even though
+        # its observation worlds are local/compute/web rather than synthetic.
+        self.assertEqual(
+            [r["id"] for r in self.store.recent_observations(
+                20, exclude_worlds=SYNTHETIC_WORLDS)],
+            [real_web])
+        included_rows = self.store.recent_observations(
+            20, exclude_worlds=SYNTHETIC_WORLDS,
+            include_synthetic_sessions=True)
+        self.assertEqual({r["id"] for r in included_rows},
+                         {real_web, synth_web, synth_local})
+        all_rows = self.store.recent_observations(
+            20, exclude_mock=False, exclude_worlds=(),
+            include_synthetic_sessions=True)
+        self.assertEqual({r["id"] for r in all_rows},
+                         {real_web, synth_web, synth_local, synth_world, mock_web})
+        self.assertEqual(
+            [(r["world"], r["action"], r["n"]) for r in
+             self.store.recent_activity(5, exclude_worlds=SYNTHETIC_WORLDS)],
+            [("web", "fetch", 1)])
+        breakdown = self.store.source_breakdown(
+            exclude_worlds=SYNTHETIC_WORLDS)
+        self.assertEqual({item["domain"] for item in breakdown["domains"]},
+                         {"real.example"})
+        wider = self.store.source_breakdown(
+            exclude_worlds=SYNTHETIC_WORLDS,
+            include_synthetic_sessions=True)
+        self.assertEqual({item["domain"] for item in wider["domains"]},
+                         {"real.example", "synthmode.example"})
+
+        # Stats: include_synthetic restores both synthetic worlds and sessions;
+        # raw restores everything.
+        default = self.store.stats()
+        self.assertEqual(default["sessions"], 1)
+        self.assertEqual(default["observations"], 1)
+        self.assertEqual(default["excluded"]["synthetic_sessions"], 1)
+        self.assertEqual(default["excluded"]["synthetic_session_observations"], 3)
+        synthetic = self.store.stats(include_synthetic=True)
+        self.assertEqual(synthetic["sessions"], 2)
+        self.assertEqual(synthetic["observations"], 4)
+        raw = self.store.stats(raw=True)
+        self.assertEqual(raw["sessions"], 3)
+        self.assertEqual(raw["observations"], 5)
+
+        # Notes/questions/episodes/artifacts/predictions from the synthetic
+        # session are hidden from default research reads and search.
+        real_note = self.store.add_note(
+            session_id=real, text="real frequency note")
+        synth_note = self.store.add_note(
+            session_id=synth, text="synthetic frequency note")
+        real_q = self.store.add_question(session_id=real, text="real question")
+        synth_q = self.store.add_question(
+            session_id=synth, text="synthetic question")
+        real_art = self.store.add_artifact(
+            session_id=real, name="real.txt", path="lab/real.txt", hash="h",
+            size=1)
+        synth_art = self.store.add_artifact(
+            session_id=synth, name="synth.txt", path="lab/synth.txt", hash="h",
+            size=1)
+        real_ep = self.store.add_episode(
+            session_id=real, title="Real episode", summary="real")
+        synth_ep = self.store.add_episode(
+            session_id=synth, title="Synthetic episode", summary="synthetic")
+        self.assertEqual(
+            [r["id"] for r in self.store.search("frequency")], [real_note])
+        hits = self.store.search("frequency", include_synthetic=True,
+                                 include_mock=True)
+        self.assertEqual({r["id"] for r in hits}, {real_note, synth_note})
+        self.assertEqual(
+            [r["id"] for r in self.store.recent_episodes(10)], [real_ep])
+        self.assertEqual(
+            {r["id"] for r in self.store.recent_episodes(
+                10, include_synthetic_sessions=True)},
+            {real_ep, synth_ep})
+        self.assertEqual(
+            [r["id"] for r in self.store.list_artifacts(10)], [real_art])
+        self.assertEqual(
+            {r["id"] for r in self.store.list_artifacts(
+                10, include_synthetic_sessions=True)},
+            {real_art, synth_art})
+        self.assertEqual(
+            [r["id"] for r in self.store.recent_artifacts(10)], [real_art])
+        self.assertEqual(
+            {r["id"] for r in self.store.recent_artifacts(
+                10, include_synthetic_sessions=True)},
+            {real_art, synth_art})
+        self.assertEqual(
+            self.store.registered_artifact_paths(), {"lab/real.txt"})
+        self.assertEqual(
+            self.store.registered_artifact_paths(
+                include_synthetic_sessions=True),
+            {"lab/real.txt", "lab/synth.txt"})
+        synth_pred = self.store.add_prediction(
+            session_id=synth, target={"kind": "experiment"},
+            expected={"kind": "numeric", "value": 1.0}, tolerance=0.1)
+        self.assertEqual(self.store.unresolved_predictions(), [])
+        self.assertEqual(
+            [p["id"] for p in self.store.unresolved_predictions(
+                include_synthetic=True)], [synth_pred])
+
+        # Status: evidence, questions and last_action are all research-scoped.
+        self.store.next_step(real, "model", "real_turn", "completed")
+        self.store.next_step(synth, "model", "synthetic_turn", "completed")
+        self.store.next_step(mock, "model", "mock_turn", "completed")
+        status = build_status(self.paths, self.store, state="idle")
+        self.assertEqual(status["last_action"]["kind"], "real_turn")
+        self.assertEqual([q["id"] for q in status["open_questions"]], [real_q])
+        self.assertEqual(status["evidence_balance"], {"external": 1})
+        self.assertEqual(status["counts"]["observations"], 1)
+        self.assertEqual(
+            status["research_scope"]["excluded"]["synthetic_sessions"], 1)
+        synthetic_status = build_status(
+            self.paths, self.store, state="idle", include_synthetic=True)
+        self.assertEqual(synthetic_status["last_action"]["kind"],
+                         "synthetic_turn")
+        self.assertEqual({q["id"] for q in synthetic_status["open_questions"]},
+                         {real_q, synth_q})
+        self.assertEqual(synthetic_status["evidence_balance"],
+                         {"external": 1, "harness": 3})
+        self.assertEqual(synthetic_status["counts"]["observations"], 4)
+        raw_status = build_status(
+            self.paths, self.store, state="idle", include_mock=True)
+        self.assertEqual(raw_status["last_action"]["kind"], "mock_turn")
+
+    def test_legacy_model_meta_mock_is_research_excluded(self):
+        real = self.store.create_session(
+            mode="open", trigger="cli", config_json="{}",
+            model_meta_json=util.dumps({"kind": "llama"}), budget_json="{}")
+        # Legacy scripted session: trigger is not 'mock', only model_meta says
+        # mock, exactly what the provenance classifier labels mock.
+        legacy = self.store.create_session(
+            mode="open", trigger="cli", config_json="{}",
+            model_meta_json=util.dumps({"kind": "mock", "model": "scripted"}),
+            budget_json="{}")
+        real_obs = self.store.add_observation(
+            session_id=real, world="web", action="fetch", action_json={},
+            content="real legacy evidence", features={},
+            source="https://real.example/legacy", trust="external")
+        legacy_obs = self.store.add_observation(
+            session_id=legacy, world="web", action="fetch", action_json={},
+            content="legacy mock evidence", features={},
+            source="https://legacy.example/legacy", trust="external")
+        real_note = self.store.add_note(session_id=real, text="real needle")
+        legacy_note = self.store.add_note(
+            session_id=legacy, text="legacy needle")
+        real_q = self.store.add_question(session_id=real, text="real question")
+        legacy_q = self.store.add_question(
+            session_id=legacy, text="legacy question")
+        real_art = self.store.add_artifact(
+            session_id=real, name="real.txt", path="lab/real-legacy.txt",
+            hash="h", size=1)
+        legacy_art = self.store.add_artifact(
+            session_id=legacy, name="legacy.txt", path="lab/legacy.txt",
+            hash="h", size=1)
+        legacy_pred = self.store.add_prediction(
+            session_id=legacy, target={"kind": "experiment"},
+            expected={"kind": "numeric", "value": 1.0}, tolerance=0.1)
+        self.store.next_step(real, "model", "real_turn", "completed")
+        self.store.next_step(legacy, "model", "legacy_turn", "completed")
+
+        self.assertEqual(
+            [r["id"] for r in self.store.recent_observations(20)],
+            [real_obs])
+        self.assertEqual(
+            {r["id"] for r in self.store.recent_observations(
+                20, exclude_mock=False)},
+            {real_obs, legacy_obs})
+        self.assertEqual(
+            [r["id"] for r in self.store.search("needle")], [real_note])
+        self.assertEqual(
+            {r["id"] for r in self.store.search("needle", include_mock=True)},
+            {real_note, legacy_note})
+        default = self.store.stats()
+        self.assertEqual(default["sessions"], 1)
+        self.assertEqual(default["observations"], 1)
+        self.assertEqual(default["excluded"]["mock_sessions"], 1)
+        self.assertEqual(default["excluded"]["mock_observations"], 1)
+        included = self.store.stats(include_mock=True)
+        self.assertEqual(included["sessions"], 2)
+        self.assertEqual(included["observations"], 2)
+        self.assertEqual(
+            [r["id"] for r in self.store.list_artifacts(10)], [real_art])
+        self.assertEqual(
+            {r["id"] for r in self.store.list_artifacts(10, exclude_mock=False)},
+            {real_art, legacy_art})
+        self.assertEqual(self.store.unresolved_predictions(), [])
+        self.assertEqual(
+            [p["id"] for p in self.store.unresolved_predictions(
+                include_mock=True)], [legacy_pred])
+
+        status = build_status(self.paths, self.store, state="idle")
+        self.assertEqual(status["last_action"]["kind"], "real_turn")
+        self.assertEqual([q["id"] for q in status["open_questions"]], [real_q])
+        self.assertEqual(status["counts"]["sessions"], 1)
+        raw_status = build_status(
+            self.paths, self.store, state="idle", include_mock=True)
+        self.assertEqual(raw_status["last_action"]["kind"], "legacy_turn")
+        self.assertEqual({q["id"] for q in raw_status["open_questions"]},
+                         {real_q, legacy_q})
+
+        # json_extract is preferred when available; the LIKE fallback matches
+        # both compact and spaced serialisations.
+        old = db_module._JSON_EXTRACT_AVAILABLE
+        try:
+            db_module._JSON_EXTRACT_AVAILABLE = True
+            self.assertIn("json_extract", db_module._legacy_mock_sql())
+            db_module._JSON_EXTRACT_AVAILABLE = False
+            fallback = db_module._legacy_mock_sql()
+            self.assertIn("LIKE", fallback)
+            spaced = self.store.create_session(
+                mode="open", trigger="cli", config_json="{}",
+                model_meta_json='{"kind": "mock"}', budget_json="{}")
+            matched = {
+                row["id"] for row in self.store.all(
+                    "SELECT id FROM sessions WHERE "
+                    + db_module._legacy_mock_sql())}
+            self.assertEqual(matched, {legacy, spaced})
+        finally:
+            db_module._JSON_EXTRACT_AVAILABLE = old
+
+        # Evidence-id helpers for the tools stream's validation.
+        experiment = self.store.add_experiment(
+            session_id=real, title="legacy check", entrypoint="main.py",
+            frozen_dir="lab/experiments/legacy-check", code_hash="deadbeef")
+        episode = self.store.add_episode(
+            session_id=real, title="Real episode", summary="real")
+        self.assertTrue(self.store.observation_exists(real_obs))
+        self.assertTrue(self.store.episode_exists(episode))
+        self.assertTrue(self.store.experiment_exists(experiment))
+        self.assertFalse(self.store.observation_exists("OBS-missing"))
+        self.assertFalse(self.store.episode_exists("EP-missing"))
+        self.assertFalse(self.store.experiment_exists("EXP-missing"))
 
     # --------------------------------------------------------- addendum items
     def test_unresolved_predictions_cross_session_and_resolution(self):
