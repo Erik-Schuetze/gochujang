@@ -69,6 +69,8 @@ searxng = "http://192.0.2.22:8080"
 # Read-only public web.  Both toggles fail closed: false refuses the tool call.
 search_enabled = true
 fetch_enabled = true
+# SearXNG safe-search level: 0 off, 1 moderate, 2 strict.
+safesearch = 1
 timeout_s = 15
 max_redirects = 3
 max_raw_bytes = 2097152

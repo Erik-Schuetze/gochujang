@@ -28,6 +28,7 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import _bootstrap  # noqa: F401
+from helpers import make_paths
 
 from gochu import net
 
@@ -294,6 +295,25 @@ class SearchParsingTests(_NetTestCase):
         self.assertEqual(query["engines"], ["google"])
         net.search("other", policy)
         self.assertEqual(len(server.requests), 3)
+
+    def test_search_sends_safesearch(self):
+        server = self.start_server(
+            lambda _request: _search_response({"results": []}))
+        policy = self.policy(server, searxng=True, safesearch=2)
+        net.search("q", policy)
+        query = parse_qs(urlsplit(server.requests[0][1].path).query)
+        self.assertEqual(query["safesearch"], ["2"])
+
+    def test_search_cache_key_separates_safesearch(self):
+        server = self.start_server(
+            lambda _request: _search_response({"results": []}))
+        net.search("q", self.policy(server, searxng=True, cache_ttl_s=60,
+                                    safesearch=1))
+        net.search("q", self.policy(server, searxng=True, cache_ttl_s=60,
+                                    safesearch=0))
+        self.assertEqual(len(server.requests), 2)
+        query = parse_qs(urlsplit(server.requests[1][1].path).query)
+        self.assertEqual(query["safesearch"], ["0"])
 
     def test_search_rejects_bad_engine_filter(self):
         server = self.start_server(
@@ -1094,6 +1114,78 @@ class SecurityTests(_NetTestCase):
         self.assertEqual(policy.max_redirects, 2)
         self.assertEqual(policy.max_raw_bytes, 1234)
         self.assertEqual(policy.max_search_results, 4)
+
+
+class SafesearchPolicyTests(_NetTestCase):
+    def test_default_safesearch_is_moderate(self):
+        self.assertEqual(net.HttpPolicy().safesearch, 1)
+        self.assertEqual(net.HttpPolicy.from_config({}).safesearch, 1)
+
+    def test_safesearch_rejects_out_of_range_values(self):
+        for value in (-1, 3, 10):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    net.HttpPolicy(safesearch=value)
+
+    def test_from_config_clamps_safesearch(self):
+        cases = (
+            (9, 2),
+            (-3, 0),
+            ("2", 2),
+            ("not-a-number", 1),
+        )
+        for value, expected in cases:
+            with self.subTest(value=value):
+                policy = net.HttpPolicy.from_config({"safesearch": value})
+                self.assertEqual(policy.safesearch, expected)
+
+    def test_config_loader_clamps_safesearch(self):
+        from gochu.config import load as load_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(tmp)
+            cfg_path = paths.config / "gochu.toml"
+            text = cfg_path.read_text(encoding="utf-8").replace(
+                "safesearch = 1", "safesearch = 9")
+            cfg_path.write_text(text, encoding="utf-8")
+            self.assertEqual(load_config(paths).get("web.safesearch"), 2)
+
+
+class DoctorWebSearchTests(unittest.TestCase):
+    def _checks(self, search):
+        from gochu import doctor
+        from gochu.config import load as load_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(tmp)
+            cfg = load_config(paths)
+            with mock.patch.object(
+                    net, "fetch",
+                    side_effect=AssertionError("doctor must use search()")), \
+                 mock.patch.object(net, "search", search):
+                report = doctor.run_doctor(
+                    paths, cfg, include_sandbox=False)
+        return {check["name"]: check for check in report["checks"]}
+
+    def test_web_search_uses_search_and_reports_result_count(self):
+        result = net.SearchResult(
+            url="https://example.com/", title="t", snippet="s",
+            engines=(), rank=1)
+        search = mock.Mock(
+            return_value=net.SearchResponse(results=(result, result)))
+        check = self._checks(search)["web_search"]
+        self.assertTrue(check["ok"])
+        self.assertFalse(check["required"])
+        self.assertEqual(check["detail"]["results"], 2)
+        search.assert_called_once()
+        self.assertEqual(search.call_args.args[0], "gochu connectivity check")
+
+    def test_web_search_failure_is_reported_without_breaking_doctor(self):
+        check = self._checks(
+            mock.Mock(side_effect=net.HttpError(503)))["web_search"]
+        self.assertFalse(check["ok"])
+        self.assertFalse(check["required"])
+        self.assertIn("HttpError", check["detail"])
 
 
 if __name__ == "__main__":

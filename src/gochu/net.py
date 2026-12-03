@@ -147,6 +147,8 @@ class HttpPolicy:
     per_domain_min_interval_s: float = 1.0
     max_query_chars: int = 400
     max_search_results: int = 10
+    # SearXNG safe-search level: 0 off, 1 moderate, 2 strict.
+    safesearch: int = 1
     max_retry_after_s: float = 5.0
     pdf_timeout_s: float = 10.0
     max_pdf_bytes: int = 5_000_000
@@ -168,6 +170,8 @@ class HttpPolicy:
         ua = self.user_agent
         if not ua or any(ord(ch) < 32 for ch in ua):
             raise ValueError("user_agent must be non-empty and control-free")
+        if self.safesearch not in (0, 1, 2):
+            raise ValueError("safesearch must be 0, 1, or 2")
         object.__setattr__(
             self, "allowed_content_types",
             frozenset(str(t).split(";")[0].strip().lower()
@@ -183,6 +187,10 @@ class HttpPolicy:
     def from_config(cls, cfg: Mapping[str, Any], **overrides: Any) -> "HttpPolicy":
         """Build a policy from a ``[web]``-style config mapping."""
         timeout = float(cfg.get("timeout_s", 15))
+        try:
+            safesearch = int(cfg.get("safesearch", 1))
+        except (TypeError, ValueError):
+            safesearch = 1
         values: dict[str, Any] = {
             "connect_timeout": float(cfg.get("connect_timeout_s", timeout)),
             "read_timeout": float(cfg.get("read_timeout_s", timeout)),
@@ -198,6 +206,7 @@ class HttpPolicy:
                 cfg.get("per_domain_min_interval_s", 1.0)),
             "max_query_chars": int(cfg.get("max_query_chars", 400)),
             "max_search_results": int(cfg.get("search_results", 10)),
+            "safesearch": max(0, min(2, safesearch)),
             "max_retry_after_s": float(cfg.get("max_retry_after_s", 5.0)),
             "pdf_timeout_s": float(cfg.get("pdf_timeout_s", 10.0)),
             "max_pdf_bytes": int(cfg.get("max_pdf_bytes", 5_000_000)),
@@ -1314,13 +1323,17 @@ def search(query: str, policy: HttpPolicy, *,
         if _contains_secret(engine_filter):
             raise BlockedInput("engines contains credential-like material")
 
-    params: dict[str, str] = {"q": cleaned, "format": "json"}
+    params: dict[str, str] = {
+        "q": cleaned,
+        "format": "json",
+        "safesearch": str(policy.safesearch),
+    }
     if engine_filter:
         params["engines"] = engine_filter
     url = f"{policy.searxng_origin}/search?{urllib.parse.urlencode(params)}"
 
     key = ("search", policy.searxng_origin, cleaned, engine_filter or "",
-           policy.max_search_results)
+           policy.max_search_results, policy.safesearch)
     entry = _CACHE.get(key)
     now = time.monotonic()
     if entry is not None and entry.expires_at > now:
