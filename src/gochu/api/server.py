@@ -243,8 +243,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._only(params, set())
             return self._capabilities()
         if resource == "status" and not rest:
-            self._only(params, set())
-            return self._status()
+            return self._status(params)
         if resource == "current" and not rest:
             return self._current(params)
         if resource == "sync" and not rest:
@@ -260,8 +259,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._threads(params)
         if resource == "memory":
             if not rest:
-                self._only(params, set())
-                return self._memory()
+                return self._memory(params)
             if rest == ["search"]:
                 return self._memory_search(params)
             raise ApiError(404, "not_found", "unknown memory endpoint")
@@ -275,8 +273,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._only(params, set())
             return self._openapi()
         if resource == "questions" and len(rest) == 2 and rest[1] == "thread":
-            self._only(params, set())
-            return self._thread(rest[0])
+            return self._thread(rest[0], params)
         if resource == "artifacts" and len(rest) == 2 and rest[1] == "content":
             self._only(params, set())
             return self._artifact_content(rest[0], method)
@@ -755,8 +752,13 @@ class ApiHandler(BaseHTTPRequestHandler):
                                   "and provenance_json",
                         "filters": ["include_mock", "include_synthetic", "raw"]},
             "research_graph": {"available": db_ok, "derived": True,
-                               "source": "recorded foreign keys and cited ids"},
-            "memory_search": {"available": db_ok, "engine": "SQLite FTS5"},
+                               "source": "recorded foreign keys and cited ids",
+                               "provenance": True,
+                               "filters": ["include_mock", "include_synthetic",
+                                           "raw"]},
+            "memory_search": {"available": db_ok, "engine": "SQLite FTS5",
+                              "filters": ["include_mock", "include_synthetic",
+                                          "raw"]},
             "skills": {"available": skills["available"], "mode": "directory listing",
                        "execution": False, **({"count": skills["count"]}
                                               if skills["available"] else {})},
@@ -811,8 +813,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             ],
         })
 
-    def _status(self) -> None:
+    def _status(self, params: dict[str, str]) -> None:
         replica = self.settings.mode == "replica"
+        include_mock, include_synthetic, raw = self._research_scope(params)
         export = self._status_export()
         body: dict[str, Any] = {
             "object": "status",
@@ -827,10 +830,18 @@ class ApiHandler(BaseHTTPRequestHandler):
         if not export["available"]:
             try:
                 with self._open_store() as store:
-                    body["derived"] = store.status_derived()
+                    # The derived fallback is synthesized from research rows
+                    # (titles, summaries, artifacts); it gets the same egress
+                    # sanitization as a normal status export.
+                    body["derived"] = sanitize_public(store.status_derived(
+                        include_mock=include_mock,
+                        include_synthetic=include_synthetic))
             except DatabaseUnavailable as exc:
                 body["derived"] = None
                 body["reason"] = f"{body.get('reason')}; database: {exc}"
+        body["scope"] = {"include_mock": include_mock,
+                         "include_synthetic": include_synthetic,
+                         "raw": raw}
         body["operational"] = {
             "pause_requested": self.app.pause_flag(),
             "stop_requested": self.app.stop_flag(),
@@ -860,11 +871,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         include_mock, include_synthetic, raw = self._research_scope(params)
         with self._open_store() as store:
             export = self._status_export()
-            session = store.latest_session()
+            session = store.latest_session(include_mock=include_mock,
+                                           include_synthetic=include_synthetic)
             status_doc = (export.get("status") if export["available"]
-                          else store.status_derived(
+                          else sanitize_public(store.status_derived(
                               include_mock=include_mock,
-                              include_synthetic=include_synthetic))
+                              include_synthetic=include_synthetic)))
             counts = store.stats(include_mock=include_mock,
                                  include_synthetic=include_synthetic, raw=raw)
             body = {
@@ -878,18 +890,32 @@ class ApiHandler(BaseHTTPRequestHandler):
                 "status": status_doc,
                 "session": session,
                 "active_question": store.active_question(
-                    include_mock=include_mock),
-                "open_questions": store.open_questions(8,
-                                                       include_mock=include_mock),
+                    include_mock=include_mock,
+                    include_synthetic=include_synthetic),
+                "open_questions": store.open_questions(
+                    8, include_mock=include_mock,
+                    include_synthetic=include_synthetic),
                 "unresolved_predictions": store.unresolved_predictions(
-                    8, include_mock=include_mock),
+                    8, include_mock=include_mock,
+                    include_synthetic=include_synthetic),
                 "recent_activity": store.recent_activity(
-                    15, include_mock=include_mock),
-                "latest_episode": store.latest_episode(),
-                "latest_theory": store.latest_theory(),
-                "latest_experiment": store.latest_experiment(),
-                "last_surprise": store.latest_surprise(),
-                "last_artifact": store.latest_artifact(),
+                    15, include_mock=include_mock,
+                    include_synthetic=include_synthetic),
+                "latest_episode": store.latest_episode(
+                    include_mock=include_mock,
+                    include_synthetic=include_synthetic),
+                "latest_theory": store.latest_theory(
+                    include_mock=include_mock,
+                    include_synthetic=include_synthetic),
+                "latest_experiment": store.latest_experiment(
+                    include_mock=include_mock,
+                    include_synthetic=include_synthetic),
+                "last_surprise": store.latest_surprise(
+                    include_mock=include_mock,
+                    include_synthetic=include_synthetic),
+                "last_artifact": store.latest_artifact(
+                    include_mock=include_mock,
+                    include_synthetic=include_synthetic),
                 "evidence_balance": store.evidence_balance(
                     include_mock=include_mock,
                     include_synthetic=include_synthetic),
@@ -984,6 +1010,9 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def _threads(self, params: dict[str, str]) -> None:
         settings = self.settings
+        include_mock, include_synthetic, raw = self._research_scope(
+            params, allowed={"limit", "offset", "order", "since", "until",
+                             "session_id", "kind", "status", "q"})
         with self._open_store() as store:
             items, total, page = store.threads(
                 params, default_page_size=settings.default_page_size,
@@ -991,47 +1020,68 @@ class ApiHandler(BaseHTTPRequestHandler):
         body = list_body("threads", items, total=total, limit=page.limit,
                          offset=page.offset, order=page.order,
                          api_version=API_VERSION,
-                         extra={"note": "Derived from questions.parent_id. Root "
+                         extra={"scope": {"include_mock": include_mock,
+                                          "include_synthetic": include_synthetic,
+                                          "raw": raw},
+                                "note": "Derived from questions.parent_id. Root "
                                         "questions are listed; use "
                                         "/v1/questions/{id}/thread for one thread."})
         self._send_json(200, body)
 
-    def _thread(self, question_id: str) -> None:
+    def _thread(self, question_id: str, params: dict[str, str]) -> None:
+        include_mock, include_synthetic, raw = self._research_scope(params)
         with self._open_store() as store:
-            thread = store.thread(question_id)
+            thread = store.thread(question_id, include_mock=include_mock,
+                                  include_synthetic=include_synthetic)
         if thread is None:
             raise ApiError(404, "not_found", "question record not found")
+        thread["scope"] = {"include_mock": include_mock,
+                           "include_synthetic": include_synthetic,
+                           "raw": raw}
         thread["api_version"] = API_VERSION
         thread["generated_at"] = util.now_iso()
         self._send_json(200, thread)
 
     def _graph(self, params: dict[str, str]) -> None:
-        self._only(params, {"session_id", "include_observations", "limit"})
+        include_mock, include_synthetic, raw = self._research_scope(
+            params, allowed={"session_id", "include_observations", "limit"})
         session_id = params.get("session_id") or None
         include_observations = self._bool_param(params, "include_observations", True)
         limit = self._int_param(params, "limit", 5000, 1, 20000)
         with self._open_store() as store:
             graph = store.graph(session_id=session_id,
                                 include_observations=include_observations,
-                                limit=limit)
+                                limit=limit, include_mock=include_mock,
+                                include_synthetic=include_synthetic)
+        graph["scope"] = {"include_mock": include_mock,
+                          "include_synthetic": include_synthetic,
+                          "raw": raw}
         graph["api_version"] = API_VERSION
         graph["generated_at"] = util.now_iso()
         self._send_json(200, graph)
 
-    def _memory(self) -> None:
+    def _memory(self, params: dict[str, str]) -> None:
+        include_mock, include_synthetic, raw = self._research_scope(params)
         with self._open_store() as store:
-            memory = store.memory_overview()
-            memory["evidence_balance"] = store.evidence_balance()
+            memory = store.memory_overview(include_mock=include_mock,
+                                           include_synthetic=include_synthetic)
+            memory["evidence_balance"] = store.evidence_balance(
+                include_mock=include_mock,
+                include_synthetic=include_synthetic)
         memory["skills"] = self.app.skills_summary()
         memory["self_model"] = {"available": False,
                                 "reason": "not implemented in M1"}
+        memory["scope"] = {"include_mock": include_mock,
+                           "include_synthetic": include_synthetic,
+                           "raw": raw}
         memory["object"] = "memory"
         memory["api_version"] = API_VERSION
         memory["generated_at"] = util.now_iso()
         self._send_json(200, memory)
 
     def _memory_search(self, params: dict[str, str]) -> None:
-        self._only(params, {"q", "kinds", "limit"})
+        include_mock, include_synthetic, raw = self._research_scope(
+            params, allowed={"q", "kinds", "limit"})
         query = params.get("q", "").strip()
         if not query:
             raise ApiError(400, "missing_query", "q is required")
@@ -1043,10 +1093,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                 raise ApiError(400, "invalid_query", "kinds must not be empty")
         limit = self._int_param(params, "limit", 20, 1, 100)
         with self._open_store() as store:
-            result = store.search(query, kinds=kinds, limit=limit)
+            result = store.search(query, kinds=kinds, limit=limit,
+                                  include_mock=include_mock,
+                                  include_synthetic=include_synthetic)
         if not result.get("terms"):
             raise ApiError(400, "invalid_query",
                            "q has no searchable terms (2+ alphanumeric characters)")
+        result["scope"] = {"include_mock": include_mock,
+                           "include_synthetic": include_synthetic,
+                           "raw": raw}
         result["object"] = "memory_search"
         result["api_version"] = API_VERSION
         result["generated_at"] = util.now_iso()
@@ -1123,12 +1178,19 @@ class ApiHandler(BaseHTTPRequestHandler):
             counts = store.stats(include_mock=include_mock,
                                  include_synthetic=include_synthetic, raw=raw)
             raw_counts = store.counts()
-            session = store.latest_session()
+            session = store.latest_session(include_mock=include_mock,
+                                           include_synthetic=include_synthetic)
             usage = store.step_usage(session["id"]) if session else None
-            tool_counts = store.tool_counts(None)
-            latest_tool_counts = (store.tool_counts(session["id"])
-                                  if session else {})
-            experiment_metrics = store.experiment_metrics()
+            tool_counts = store.tool_counts(
+                None, include_mock=include_mock,
+                include_synthetic=include_synthetic)
+            latest_tool_counts = (
+                store.tool_counts(session["id"], include_mock=include_mock,
+                                  include_synthetic=include_synthetic)
+                if session else {})
+            experiment_metrics = store.experiment_metrics(
+                include_mock=include_mock,
+                include_synthetic=include_synthetic)
             evidence = store.evidence_balance(
                 include_mock=include_mock,
                 include_synthetic=include_synthetic)
@@ -1153,6 +1215,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             "object": "metrics",
             "api_version": API_VERSION,
             "generated_at": util.now_iso(),
+            "scope": {"include_mock": include_mock,
+                      "include_synthetic": include_synthetic,
+                      "raw": raw},
             "api": {
                 "uptime_seconds": self.app.uptime_seconds(),
                 "started_at": self.app.started_at,
