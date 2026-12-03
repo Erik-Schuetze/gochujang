@@ -36,11 +36,13 @@ DURABLE_ARTIFACT_DIRS: tuple[str, ...] = ("artifacts",)
 # overrides it without requiring a schema change.
 DEFAULT_WRITTEN_BYTES_BUDGET = 32 * 1024 * 1024
 
-# Backward-compatible per-session cap on the number of regular files created
-# under the lab (including zero-byte files).  A byte budget alone does not
-# bound inode use or the cost of repeated accounting scans: 20,000 empty files
-# cost nothing in bytes but still exhaust a filesystem.  Older configs get
-# this portable default; ``session.max_files_hard`` overrides it.
+# Backward-compatible per-session cap on the number of filesystem entries
+# created under the lab: regular files (including zero-byte files),
+# directories and symlinks.  A byte budget alone does not bound inode use or
+# the cost of repeated accounting scans: 20,000 empty files -- or empty
+# directories, or symlinks -- cost nothing in regular-file bytes but still
+# exhaust a filesystem.  Older configs get this portable default;
+# ``session.max_files_hard`` overrides it.
 DEFAULT_MAX_FILES_BUDGET = 5000
 
 
@@ -388,6 +390,91 @@ def _iter_regular_files(root: Path, *, strict: bool = True,
                 raise DiskAuditError(
                     f"special file {entry.path!r} cannot be accounted for "
                     f"(mode {stat.S_IFMT(info.st_mode):#o})")
+
+
+def _iter_accountable_entries(
+        root: Path, *, skip_dirs: frozenset[str] = frozenset()
+        ) -> Iterator[tuple[Path, os.stat_result]]:
+    """Yield ``(path, lstat)`` for every retained lab entry, fail closed.
+
+    Unlike :func:`_iter_regular_files` (used where only copyable files are
+    relevant), this walk also yields directories and symlinks.  The file-count
+    budget must bound *entries*: a run that creates only directories or
+    symlinks still consumes inodes and scan time without writing a byte to any
+    regular file.
+
+    Symlinks are yielded but never followed; recursion only descends into real
+    directories.  ``skip_dirs`` suppresses matching directory subtrees (the
+    experiment runner's harness-owned ``runs/`` output).  An unreadable
+    directory, unstatable entry or special file raises
+    :class:`DiskAuditError`; a raced ``FileNotFoundError`` retained nothing and
+    is skipped.
+    """
+    root = root.resolve()
+    stack: list[Path] = [root]
+    while stack:
+        directory = stack.pop()
+        try:
+            entries = list(os.scandir(directory))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise DiskAuditError(
+                f"cannot read directory {os.fspath(directory)!r}: {exc}"
+            ) from exc
+        for entry in entries:
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise DiskAuditError(
+                    f"cannot stat {entry.path!r}: {exc}") from exc
+            if stat.S_ISLNK(info.st_mode):
+                yield Path(entry.path), info
+            elif stat.S_ISDIR(info.st_mode):
+                if entry.name in skip_dirs:
+                    continue
+                yield Path(entry.path), info
+                stack.append(Path(entry.path))
+            elif stat.S_ISREG(info.st_mode):
+                yield Path(entry.path), info
+            else:
+                raise DiskAuditError(
+                    f"special file {entry.path!r} cannot be accounted for "
+                    f"(mode {stat.S_IFMT(info.st_mode):#o})")
+
+
+def _missing_dir_paths(base: Path, parts: list[str], *,
+                       label: str = "directory") -> list[Path]:
+    """Return directory components ``_ensure_dir`` would create.
+
+    Inspected with ``lstat`` and never followed: a symlinked/non-directory
+    component raises the same fail-closed error as :func:`_ensure_dir` instead
+    of being treated as a normal missing directory.
+    """
+    current = base.resolve()
+    missing: list[Path] = []
+    absent_parent = False
+    for part in parts:
+        current = current / part
+        if absent_parent:
+            missing.append(current)
+            continue
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            absent_parent = True
+            missing.append(current)
+        except OSError as exc:
+            raise ToolError(f"cannot inspect {label}: {exc}") from exc
+        else:
+            if stat.S_ISLNK(info.st_mode):
+                raise ToolError(f"refusing to use a symlink as {label}")
+            if not stat.S_ISDIR(info.st_mode):
+                raise ToolError(
+                    f"{label} path contains a non-directory component")
+    return missing
 
 
 def _tool(name: str, description: str, properties: dict[str, Any],
@@ -887,7 +974,7 @@ class SessionTools:
         return max(0, value)
 
     def written_files_budget(self) -> int:
-        """Per-session cap on new lab files, with a backward-compatible lookup."""
+        """Per-session cap on new lab entries (files, dirs, symlinks)."""
         raw = self.cfg.get("session.max_files_hard", None)
         if raw is None:
             return DEFAULT_MAX_FILES_BUDGET
@@ -909,7 +996,7 @@ class SessionTools:
                    - int(self.counters.get("written_bytes", 0)))
 
     def remaining_file_budget(self) -> int:
-        """New files this session may still create before its cap is reached."""
+        """New entries (files, dirs, symlinks) this session may still create."""
         if self.quota_exceeded:
             return 0
         return max(0, self.written_files_budget()
@@ -926,9 +1013,10 @@ class SessionTools:
         if byte_excess:
             parts.append(f"{byte_excess} bytes over")
         parts.append(
-            f"{files_used} files created against the {file_budget}-file limit")
+            f"{files_used} entries created against the {file_budget}-entry "
+            "limit")
         if file_excess:
-            parts.append(f"{file_excess} files over")
+            parts.append(f"{file_excess} entries over")
         detail = ""
         if self.audit_failure:
             detail += (" Disk accounting also failed closed: "
@@ -985,8 +1073,9 @@ class SessionTools:
         Used where the size of a lab write is known up front (model code,
         protocol text).  It is advisory: the post-hoc delta scan still records
         the real bytes, including a small encoding/overwrite difference.
-        ``new_files`` counts regular files the write will create so the file
-        budget is pre-flighted too; reaching either cap exactly is accepted.
+        ``new_files`` counts filesystem entries (regular files, directories,
+        symlinks) the write will create so the entry budget is pre-flighted
+        too; reaching either cap exactly is accepted.
         """
         self._reject_if_quota_exceeded()
         budget = self.written_bytes_budget()
@@ -1003,17 +1092,18 @@ class SessionTools:
         return amount
 
     def _check_file_headroom(self, n: int) -> int:
-        """Reject a planned new-file write before any file is created."""
+        """Reject planned new entries before any filesystem object is created."""
         self._reject_if_quota_exceeded()
         budget = self.written_files_budget()
         used = int(self.counters.get("written_files", 0))
         amount = max(0, int(n))
         if used + amount > budget:
             raise ToolError(
-                f"session file-count budget exceeded: {used} files already "
-                f"created, {amount} more would exceed the {budget}-file "
-                "limit. Reuse or overwrite existing files, write fewer files, "
-                "or record a pointer instead of creating more.")
+                f"session entry-count budget exceeded: {used} entries already "
+                f"created, {amount} more would exceed the {budget}-entry "
+                "limit. Reuse or overwrite existing files, create fewer "
+                "files/directories/symlinks, or record a pointer instead of "
+                "creating more.")
         return amount
 
     def _charge_written_bytes(self, n: int) -> None:
@@ -1066,10 +1156,11 @@ class SessionTools:
         return total > budget
 
     def _account_written_files(self, n: int) -> bool:
-        """Post-hoc accounting for files already created, never refusing.
+        """Post-hoc accounting for entries already created, never refusing.
 
-        Zero-byte files count: the budget bounds inode use and scan cost, not
-        bytes.  Returns ``True`` only when strictly over the file budget.
+        Zero-byte files, directories and symlinks count: the budget bounds
+        inode use and scan cost, not bytes.  Returns ``True`` only when
+        strictly over the entry budget.
         """
         amount = max(0, int(n))
         if amount == 0:
@@ -1121,7 +1212,11 @@ class SessionTools:
     def _lab_snapshot(self, root: Path | None = None, *,
                       skip_dirs: frozenset[str] = frozenset()
                       ) -> dict[str, tuple[int, int, int]]:
-        """Symlink-safe, fail-closed signature of files under ``root``.
+        """Symlink-safe, fail-closed signature of entries under ``root``.
+
+        Regular files, directories and symlinks are included: the file-count
+        budget must bound every new inode, and directory/symlink ``st_size``
+        metadata is charged to the byte budget.  Symlinks are never followed.
 
         Any unreadable directory, unstatable entry, or special file makes the
         snapshot untrustworthy: the audit is marked failed and the session is
@@ -1132,29 +1227,14 @@ class SessionTools:
         base = (root or self.paths.lab).resolve()
         snapshot: dict[str, tuple[int, int, int]] = {}
         try:
-            paths = list(_iter_regular_files(base, strict=True,
-                                             skip_dirs=skip_dirs))
+            entries = list(_iter_accountable_entries(base,
+                                                     skip_dirs=skip_dirs))
         except DiskAuditError as exc:
             self._mark_audit_failure(exc)
             raise self._quota_exceeded_error() from exc
-        for path in paths:
-            try:
-                info = os.lstat(path)
-            except FileNotFoundError:
-                continue  # vanished after scandir: retained nothing
-            except OSError as exc:
-                self._mark_audit_failure(
-                    f"cannot stat {os.fspath(path)!r}: {exc}")
-                raise self._quota_exceeded_error() from exc
-            if stat.S_ISREG(info.st_mode):
-                snapshot[str(path)] = (info.st_ino, info.st_size,
-                                       info.st_mtime_ns)
-            elif stat.S_ISLNK(info.st_mode):
-                continue
-            else:
-                self._mark_audit_failure(
-                    f"special file {os.fspath(path)!r} cannot be accounted for")
-                raise self._quota_exceeded_error()
+        for path, info in entries:
+            snapshot[str(path)] = (info.st_ino, info.st_size,
+                                   info.st_mtime_ns)
         return snapshot
 
     def _charge_lab_delta(self, before: dict[str, tuple[int, int, int]],
@@ -1166,8 +1246,10 @@ class SessionTools:
 
         Uses a post-operation, symlink-safe walk.  Charge decisions are based
         on inode/size/mtime so overwrites and appends are accounted for.  Every
-        regular file absent from ``before`` counts toward the file budget,
-        including zero-byte files.  The caller is expected to invoke this
+        entry absent from ``before`` counts toward the file budget, including
+        zero-byte files, directories and symlinks, and each new entry's
+        ``st_size`` (including directory metadata) counts as bytes.  The
+        caller is expected to invoke this
         exactly once, from a ``finally`` block, so growth from failed runs is
         still charged.  Returns ``(written_bytes, over_budget)`` where
         ``over_budget`` means *strictly* over a capability (reaching a cap
@@ -1559,6 +1641,19 @@ class SessionTools:
         if not statement:
             raise ToolError("empty theory statement")
         qid = args.get("question_id") or None
+        code = args.get("model_code")
+        if code:
+            # Pre-flight the *entry* footprint before inserting the theory row.
+            # A new theory directory plus model.py are the only writes, and a
+            # refusal here must not leave a theories row with model_path NULL.
+            # The placeholder name is never created; it only counts how many
+            # directory components the real id will add.
+            new_dirs = _missing_dir_paths(
+                self.paths.lab, ["theories", "preflight"],
+                label="theory directory")
+            self._check_write_headroom(
+                len(str(code).encode("utf-8", "replace")),
+                new_files=len(new_dirs) + 1)
         tid = self.store.add_theory(
             session_id=self.session_id, statement=util.truncate(statement, 20000),
             question_id=qid, mechanism=args.get("mechanism"), scope=args.get("scope"),
@@ -1568,32 +1663,44 @@ class SessionTools:
         )
         model_path = None
         model_hash = None
-        code = args.get("model_code")
         if code:
-            # Pre-flight the estimated lab write before touching the lab, so a
-            # session near either cap is refused instead of writing first and
-            # only then discovering the overrun.  A new theory id means
-            # model.py is always a new file.
-            self._check_write_headroom(
-                len(str(code).encode("utf-8", "replace")), new_files=1)
-            before = self._lab_snapshot()
-            # Verify (and repair only harness-created) directory components;
-            # fail closed if the model redirected lab/theories at a host path.
-            d = _ensure_dir(self.paths.lab, f"theories/{tid}",
-                            label="theory directory")
-            p = d / "model.py"
-            _write_text_checked(p, str(code), mode=0o600)
-            _written, over = self._charge_lab_delta(before, label="theory")
-            if over:
-                raise self._quota_exceeded_error()
-            model_path = f"lab/theories/{tid}/model.py"
-            model_hash = util.sha256_text(str(code))
-            with self.store.tx() as c:
-                c.execute("UPDATE theories SET model_kind='executable',model_path=?,model_hash=? WHERE id=?",
-                          (model_path, model_hash, tid))
+            try:
+                before = self._lab_snapshot()
+                # Verify (and repair only harness-created) directory components;
+                # fail closed if the model redirected lab/theories at a host
+                # path.
+                d = _ensure_dir(self.paths.lab, f"theories/{tid}",
+                                label="theory directory")
+                p = d / "model.py"
+                _write_text_checked(p, str(code), mode=0o600)
+                _written, over = self._charge_lab_delta(before, label="theory")
+                if over:
+                    raise self._quota_exceeded_error()
+                model_path = f"lab/theories/{tid}/model.py"
+                model_hash = util.sha256_text(str(code))
+                with self.store.tx() as c:
+                    c.execute("UPDATE theories SET model_kind='executable',model_path=?,model_hash=? WHERE id=?",
+                              (model_path, model_hash, tid))
+            except BaseException:
+                # The row was inserted before the model file existed.  Remove
+                # it on any failure after that point so it cannot masquerade as
+                # an executable theory with no model (or an orphan row).
+                self._discard_theory_row(tid)
+                raise
         pred_ids = self._register_predictions(_as_list(args.get("predictions")), tid, qid)
         return {"theory_id": tid, "prediction_ids": pred_ids,
                 "model_path": model_path, "model_hash": model_hash}
+
+    def _discard_theory_row(self, tid: str) -> None:
+        """Best-effort rollback of a theory row inserted just before a failure."""
+        try:
+            with self.store.tx() as c:
+                c.execute("DELETE FROM theories_fts WHERE t_id=?", (tid,))
+                c.execute("DELETE FROM theories WHERE id=?", (tid,))
+        except Exception:
+            # Never mask the original failure; the audit/quota path is already
+            # fail-closed.  A retry uses a fresh id, so no model file is reused.
+            pass
 
     def _register_predictions(self, preds: list[Any], theory_id: str | None,
                               question_id: str | None) -> list[str]:
@@ -1746,9 +1853,10 @@ class SessionTools:
         # any state/ or lab/ artifacts: an exhausted session must be refused
         # without writing more.  The frozen copy is not charged, but refusing
         # before it exists avoids leaving a half-proposed experiment row.
-        # The lab copy creates two regular files, or one when the entrypoint
-        # itself is protocol.md (the second write overwrites the first).
-        lab_files = 1 if entrypoint == "protocol.md" else 2
+        # The lab copy creates one experiment directory plus two regular
+        # files, or one when the entrypoint itself is protocol.md (the second
+        # write overwrites the first).  Entries, not just files, are budgeted.
+        lab_files = (1 if entrypoint == "protocol.md" else 2) + 1
         self._check_write_headroom(
             len(code.encode("utf-8", "replace"))
             + len(protocol.encode("utf-8", "replace")),
@@ -2272,7 +2380,11 @@ class SessionTools:
         if not parts:
             raise ToolError("cannot write to the lab root")
         parent_rel = Path(*parts[:-1]).as_posix() if len(parts) > 1 else "."
-        _ensure_dir(self.paths.lab, parent_rel, label="output directory")
+        # Count directory components this write would create.  Entry-count
+        # headroom is checked before any of them exist; symlinked or
+        # non-directory components fail closed here as well.
+        new_dirs = _missing_dir_paths(
+            self.paths.lab, list(parts[:-1]), label="output directory")
         path = _checked_path(self.paths.lab, rel, label="output file")
         content = str(args.get("content", ""))
         payload = content.encode()
@@ -2293,17 +2405,30 @@ class SessionTools:
         if existing + len(payload) > 5 * 1024 * 1024:
             raise ToolError("append would exceed 5 MiB")
         # A new path (including an append that creates the file) consumes one
-        # file-budget slot; refuse before either budget is charged or written.
+        # entry-budget slot; each missing parent directory consumes one more.
+        # Refuse before either budget is charged or any entry is created.
         new_files = 0 if info is not None else 1
-        if new_files:
-            self._check_file_headroom(new_files)
+        new_entries = len(new_dirs) + new_files
+        if new_entries:
+            self._check_file_headroom(new_entries)
+        _ensure_dir(self.paths.lab, parent_rel, label="output directory")
         self._charge_written_bytes(len(payload))
         if args.get("append"):
             _append_nofollow(path, payload)
         else:
             _write_text_checked(path, content, mode=0o644)
-        if new_files:
-            self._account_written_files(new_files)
+        if new_dirs:
+            # Charge the metadata blocks of directories created by this write.
+            metadata = 0
+            for directory in new_dirs:
+                try:
+                    metadata += os.lstat(directory).st_size
+                except OSError:
+                    pass
+            if self._account_written_bytes(metadata):
+                raise self._quota_exceeded_error()
+        if new_entries:
+            self._account_written_files(new_entries)
         total = os.lstat(path).st_size
         self._session_written_paths.add(str(path))
         logical = f"lab/{Path(rel).as_posix()}"

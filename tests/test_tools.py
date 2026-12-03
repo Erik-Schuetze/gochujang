@@ -1192,7 +1192,19 @@ class WriteBudgetAuditToolTests(ToolTestBase):
         snapshot = self.tools._lab_snapshot()
         self.assertTrue(any(path.endswith("nested/dir/file.txt")
                             for path in snapshot))
-        self.assertEqual(sum(sig[1] for sig in snapshot.values()), 5)
+        # Directories are entries too: "nested" and "nested/dir" plus the file.
+        self.assertEqual(self.tools.counters["written_files"], 3)
+        self.assertFalse(self.tools.quota_exceeded)
+        regular_bytes = sum(
+            sig[1] for path, sig in snapshot.items() if os.path.isfile(path))
+        self.assertEqual(regular_bytes, 5)
+        self.assertTrue(any(path.endswith("nested/dir")
+                            for path in snapshot), "directories are counted")
+        # Directory metadata is charged as bytes on top of file content.
+        self.assertGreater(
+            sum(sig[1] for sig in snapshot.values()), regular_bytes)
+        self.assertGreater(self.tools.counters["written_bytes"], regular_bytes,
+                           "directory metadata must be charged")
 
 
 class FileCountBudgetToolTests(ToolTestBase):
@@ -1215,8 +1227,8 @@ class FileCountBudgetToolTests(ToolTestBase):
             out = self.tools.dispatch("python_run", {"code": "print(1)"})
 
         self.assertIn("error", out)
-        self.assertIn("files created against the 50-file limit", out["error"])
-        self.assertIn("150 files over", out["error"])
+        self.assertIn("entries created against the 50-entry limit", out["error"])
+        self.assertIn("150 entries over", out["error"])
         self.assertEqual(self.tools.counters["written_bytes"], 0,
                          "zero-byte files must not be charged as bytes")
         self.assertEqual(self.tools.counters["written_files"], 200)
@@ -1245,14 +1257,16 @@ class FileCountBudgetToolTests(ToolTestBase):
             out = self.tools.dispatch("python_run", {"code": "print(1)"})
 
         self.assertNotIn("error", out)
-        self.assertEqual(self.tools.counters["written_files"], 50)
+        # 50 regular files plus the 5 "nestedN" and 5 "nestedN/deeper"
+        # directories the run created: every entry consumes budget.
+        self.assertEqual(self.tools.counters["written_files"], 60)
         self.assertFalse(self.tools.quota_exceeded)
         self.assertIsNone(self.tools.audit_failure)
 
         wrote = self.tools.dispatch("fs_write", {
             "path": "/lab/one_more.txt", "content": "x"})
         self.assertNotIn("error", wrote)
-        self.assertEqual(wrote["session_written_files"], 51)
+        self.assertEqual(wrote["session_written_files"], 61)
 
     def test_fs_write_exact_file_budget_is_accepted_then_exhausts(self):
         self.cfg.data["session"]["max_files_hard"] = 2
@@ -1276,7 +1290,7 @@ class FileCountBudgetToolTests(ToolTestBase):
         self.cfg.data["session"]["max_files_hard"] = 1
         out = self.tools.dispatch("experiment_propose", {
             "title": "file heavy", "code": "print(1)\n"})
-        self.assertIn("file-count budget exceeded", out["error"])
+        self.assertIn("entry-count budget exceeded", out["error"])
         self.assertEqual(self.store.all("SELECT id FROM experiments"), [])
         lab_experiments = self.paths.lab / "experiments"
         self.assertFalse(
@@ -1286,20 +1300,55 @@ class FileCountBudgetToolTests(ToolTestBase):
         self.assertFalse(frozen.exists() and any(frozen.iterdir()))
 
     def test_experiment_exact_file_fill_records_a_coherent_row(self):
-        self.cfg.data["session"]["max_files_hard"] = 2
+        # One experiment directory plus two regular files is the full entry
+        # footprint of a default proposal.
+        self.cfg.data["session"]["max_files_hard"] = 3
         out = self.tools.dispatch("experiment_propose", {
             "title": "exact files", "code": "print(1)\n"})
         self.assertNotIn("error", out)
         exp = self.store.get_experiment(out["experiment_id"])
         self.assertIsNotNone(exp, "exact-fill proposal must record its row")
-        self.assertEqual(self.tools.counters["written_files"], 2)
+        self.assertEqual(self.tools.counters["written_files"], 3)
         self.assertTrue(self.tools.quota_exceeded)
         self.assertEqual(self.tools.quota_excess_files, 0)
         self.assertTrue((self.paths.root / out["lab_copy"] / "run.py").exists())
 
+    @staticmethod
+    def _snapshot_delta_bytes(before, after) -> int:
+        written = 0
+        for path, signature in after.items():
+            previous = before.get(path)
+            if previous is None:
+                written += int(signature[1])
+            elif previous[0] == signature[0]:
+                written += max(0, int(signature[1]) - int(previous[1]))
+            else:
+                written += int(signature[1])
+        return written
+
+    def _theory_metadata_bytes(self, code: str) -> int:
+        """Measure the directory-metadata charge of one theory write.
+
+        Directory ``st_size`` is filesystem-specific, so the exact-fill test
+        measures the metadata component with a throwaway directory instead of
+        hardcoding an inode/block size.
+        """
+        probe = self.paths.lab_theories / "__metadata_probe__"
+        before = self.tools._lab_snapshot()
+        probe.mkdir()
+        try:
+            (probe / "model.py").write_text(code)
+            after = self.tools._lab_snapshot()
+            return (self._snapshot_delta_bytes(before, after)
+                    - len(code.encode()))
+        finally:
+            shutil.rmtree(probe, ignore_errors=True)
+
     def test_theory_exact_byte_fill_records_model_path(self):
         code = "x = 1\n"
-        self.cfg.data["session"]["written_bytes_hard"] = len(code.encode())
+        metadata = self._theory_metadata_bytes(code)
+        self.cfg.data["session"]["written_bytes_hard"] = (
+            len(code.encode()) + metadata)
         out = self.tools.dispatch("research_theory", {
             "statement": "exact fill", "model_code": code})
         self.assertNotIn("error", out)
@@ -1318,6 +1367,73 @@ class FileCountBudgetToolTests(ToolTestBase):
             "statement": "too big", "model_code": code})
         self.assertIn("write budget exceeded", out["error"])
         self.assertFalse(list((self.paths.lab / "theories").rglob("model.py")))
+
+    def test_theory_byte_preflight_refusal_leaves_no_orphan_row(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 10
+        out = self.tools.dispatch("research_theory", {
+            "statement": "no orphan", "model_code": "x" * 50})
+        self.assertIn("write budget exceeded", out["error"])
+        self.assertEqual(self.store.all("SELECT id FROM theories"), [],
+                         "pre-flight refusal must not insert an orphan row")
+        self.assertEqual(self.store.all("SELECT t_id FROM theories_fts"), [],
+                         "the rollback must also clean the full-text row")
+
+    def test_theory_entry_preflight_refusal_leaves_no_orphan_row(self):
+        # A theory with model code needs two entries: theories/<id>/ and
+        # model.py.  One entry of headroom cannot cover it.
+        self.cfg.data["session"]["max_files_hard"] = 1
+        out = self.tools.dispatch("research_theory", {
+            "statement": "no orphan files", "model_code": "x = 1\n"})
+        self.assertIn("entry-count budget exceeded", out["error"])
+        self.assertEqual(self.store.all("SELECT id FROM theories"), [])
+        self.assertEqual(self.store.all("SELECT t_id FROM theories_fts"), [])
+        self.assertFalse(list((self.paths.lab / "theories").rglob("model.py")))
+
+    def test_directory_and_symlink_entries_are_charged(self):
+        self.cfg.data["session"]["max_files_hard"] = 50
+
+        def fake(command, **kwargs):
+            for i in range(200):
+                (self.paths.lab / f"dir_{i:03d}").mkdir()
+                os.symlink("/tmp/does-not-matter",
+                           self.paths.lab / f"link_{i:03d}")
+            return self._result()
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("python_run", {"code": "print(1)"})
+
+        self.assertIn("error", out)
+        self.assertIn("400 entries created against the 50-entry limit",
+                      out["error"])
+        self.assertIn("350 entries over", out["error"])
+        self.assertEqual(self.tools.counters["written_files"], 400)
+        self.assertEqual(self.tools.quota_excess_files, 350)
+        self.assertTrue(self.tools.quota_exceeded)
+        self.assertFalse(self.tools.audit_failure)
+        # Over-budget outputs are recorded, never deleted.
+        self.assertTrue((self.paths.lab / "dir_000").is_dir())
+        self.assertTrue(os.path.islink(self.paths.lab / "link_000"))
+
+    def test_create_then_delete_entries_are_not_charged(self):
+        def fake(command, **kwargs):
+            for i in range(100):
+                directory = self.paths.lab / f"ephemeral_{i:03d}"
+                directory.mkdir()
+                (directory / "scratch.bin").write_bytes(b"x" * 16)
+                os.symlink("/tmp/target", self.paths.lab / f"gone_{i:03d}")
+            for i in range(100):
+                shutil.rmtree(self.paths.lab / f"ephemeral_{i:03d}")
+                os.unlink(self.paths.lab / f"gone_{i:03d}")
+            return self._result()
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("python_run", {"code": "print(1)"})
+
+        self.assertNotIn("error", out)
+        self.assertEqual(self.tools.counters["written_files"], 0,
+                         "only retained entries are charged")
+        self.assertEqual(self.tools.counters["written_bytes"], 0)
+        self.assertFalse(self.tools.quota_exceeded)
 
     def test_budget_state_is_private_and_restores_file_count(self):
         self.cfg.data["session"]["max_files_hard"] = 100

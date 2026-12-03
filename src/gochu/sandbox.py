@@ -435,32 +435,52 @@ def _release_scope(unit: str | None) -> None:
 
 # ---------------------------------------------------------------------- disk
 
-def disk_usage(path: Path) -> tuple[int, int]:
-    """Recursive ``(bytes, regular_file_count)`` that fails closed.
+def disk_usage(path: Path, *, entry_limit: int | None = None
+               ) -> tuple[int, int]:
+    """Recursive ``(retained_bytes, entry_count)`` that fails closed.
 
-    Symlinks are never followed (they cannot retain bytes inside the lab).
+    Every retained filesystem entry is counted: regular files, directories and
+    symlinks.  Counting only regular files would leave an inode bypass -- a run
+    can create tens of thousands of directories or symlinks without writing a
+    single file.  Symlinks are counted but never followed: their target lies
+    outside the scan root and must not contribute target bytes.
+
+    Byte accounting includes each entry's own ``st_size``, so directory
+    metadata (typically one filesystem block per directory) and symlink target
+    strings are charged too.  ``st_size`` for a directory is metadata, not
+    recursive content; recursive content is charged separately as the walk
+    descends into it.
+
     Any *unreadable* directory or entry that cannot be classified raises
     :class:`DiskAuditError`: silently skipping it would let a model hide
     retained data from the write budget.  Entries that vanish mid-scan
     (``FileNotFoundError``) are normal races and are ignored -- they retained
     nothing.  ``PermissionError`` and every other ``OSError`` are failures.
 
-    The file count includes zero-byte files: a run can exhaust inodes (and
-    make accounting scans slow) without growing the byte total at all.
+    The entry count includes zero-byte files, directories and symlinks: a run
+    can exhaust inodes (and make accounting scans slow) without growing the
+    regular-file byte total at all.
+
+    ``entry_limit`` lets the live poller stop a scan as soon as the entry
+    budget is already exceeded.  The returned byte total is then *partial*, but
+    the caller is about to terminate the run anyway; continuing to stat tens of
+    thousands of newly created entries would only let the writer add more
+    before the kill.  Omitting it (the baseline and post-run scans) walks the
+    whole tree.
     """
     total = 0
-    files = 0
+    entries = 0
     stack = [os.fspath(path)]
     while stack:
         current = stack.pop()
         try:
-            entries = list(os.scandir(current))
+            scanned = list(os.scandir(current))
         except FileNotFoundError:
             continue
         except OSError as exc:
             raise DiskAuditError(
                 f"cannot read directory {current!r}: {exc}") from exc
-        for entry in entries:
+        for entry in scanned:
             try:
                 info = entry.stat(follow_symlinks=False)
             except FileNotFoundError:
@@ -469,18 +489,25 @@ def disk_usage(path: Path) -> tuple[int, int]:
                 raise DiskAuditError(
                     f"cannot stat {entry.path!r}: {exc}") from exc
             if stat.S_ISLNK(info.st_mode):
-                continue  # never follow; the target is outside the scan root
-            if stat.S_ISDIR(info.st_mode):
+                # Never follow; charge only the link's own metadata.
+                total += info.st_size
+                entries += 1
+            elif stat.S_ISDIR(info.st_mode):
+                total += info.st_size
+                entries += 1
                 stack.append(entry.path)
             elif stat.S_ISREG(info.st_mode):
                 total += info.st_size
-                files += 1
+                entries += 1
             else:
                 # FIFO/socket/device/etc: unaccountable and not allowed.
                 raise DiskAuditError(
                     f"special file {entry.path!r} cannot be accounted for "
                     f"(mode {stat.S_IFMT(info.st_mode):#o})")
-    return total, files
+            if entry_limit is not None and entries > entry_limit:
+                # Already over budget; the poller will kill the writer.
+                return total, entries
+    return total, entries
 
 
 def disk_usage_bytes(path: Path) -> int:
@@ -494,10 +521,11 @@ def disk_usage_bytes(path: Path) -> int:
 # still write.  ``None`` means "no override"; ``0`` means "no growth allowed".
 _RUN_GROWTH_CAP: contextvars.ContextVar[int | None] = contextvars.ContextVar(
     "gochu_sandbox_run_growth_cap", default=None)
-# Per-run override for the number of *new* regular files.  Zero-byte files
-# consume inodes and make repeated accounting scans expensive even though they
-# add no bytes, so the tool layer passes the session's remaining file budget
-# here alongside the byte cap.
+# Per-run override for the number of *new* filesystem entries.  Every entry
+# (regular file, directory, symlink) consumes an inode and makes repeated
+# accounting scans expensive even when it adds no regular-file bytes, so the
+# tool layer passes the session's remaining file budget here alongside the
+# byte cap.  Symlinks are never followed.
 _RUN_FILE_CAP: contextvars.ContextVar[int | None] = contextvars.ContextVar(
     "gochu_sandbox_run_file_cap", default=None)
 
@@ -512,8 +540,9 @@ def growth_cap(limit_bytes: int | None,
     the static ``dir_mib`` setting when it is smaller.  A zero cap still
     enforces "no growth"; only ``None`` disables the override.
 
-    ``limit_files`` bounds the number of new regular files (including
-    zero-byte files) and otherwise follows the same precedence rules as
+    ``limit_files`` bounds the number of new filesystem entries (regular
+    files, directories and symlinks, including zero-byte files and empty
+    directories) and otherwise follows the same precedence rules as
     ``limit_bytes``.
     """
     token = _RUN_GROWTH_CAP.set(
@@ -540,7 +569,11 @@ def _disk_budget_bytes(cfg: dict[str, Any]) -> int | None:
 
 
 def _file_budget_count(cfg: dict[str, Any]) -> int | None:
-    """Resolve the new-file count budget (``None`` disables the check)."""
+    """Resolve the new-entry count budget (``None`` disables the check).
+
+    "Entry" means regular file, directory or symlink; the count exists to
+    bound inode use and scan cost, not byte growth.
+    """
     value = util.coerce_int(cfg.get("max_files"), 0)
     static = max(0, value or 0)
     cap = _RUN_FILE_CAP.get()
@@ -716,7 +749,13 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
             if disk_budget is not None or file_budget is not None:
                 # One scan serves both budgets: walking the lab twice at a
                 # 10 ms cadence is measurably expensive for large file counts.
-                bytes_now, files_now = disk_usage(lab)
+                # Once the entry cap is exceeded the scan stops early: a
+                # burst writer adds entries throughout the scan, so finishing
+                # an unnecessary full walk only widens the overshoot.
+                entry_limit = (None if file_budget is None
+                               else file_baseline + file_budget)
+                bytes_now, files_now = disk_usage(lab,
+                                                  entry_limit=entry_limit)
                 if (disk_budget is not None
                         and bytes_now - disk_baseline > disk_budget):
                     disk_exceeded = True
@@ -861,8 +900,8 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
             detail = ("disk accounting failed closed (unreadable directory or "
                       f"special file): {audit_failure}")
         elif file_count_exceeded:
-            detail = (f"file-count growth budget {file_budget} files "
-                      "exceeded")
+            detail = (f"entry-count growth budget {file_budget} entries "
+                      "exceeded (files, directories and symlinks)")
         else:
             detail = {
                 "wall_timeout": f"wall-clock timeout after {limit:g}s",
