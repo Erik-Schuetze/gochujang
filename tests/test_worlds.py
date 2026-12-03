@@ -381,6 +381,31 @@ class ComputeWorldTests(unittest.TestCase):
                          "harness scratch directory must be removed")
         self.assertIn("fake ok", obs.content)
 
+    def test_non_finite_and_non_positive_timeouts_are_rejected(self):
+        for bad in (float("nan"), float("inf"), float("-inf"), 0, -1, "nope"):
+            with self.subTest(timeout_s=bad):
+                with self.assertRaises(WorldError):
+                    self.world.observe(
+                        "run", {"language": "python", "code": "print(1)",
+                                "timeout_s": bad})
+
+    def test_huge_timeout_is_clamped_to_configured_wall(self):
+        recorded: list[float] = []
+
+        def fake(command, *, lab, cfg, timeout_s=None, **kwargs):
+            recorded.append(timeout_s)
+            return RunResult(
+                exit_code=0, stdout="ok", stderr="", wall_time=0.01,
+                timed_out=False, truncated=False, argv=list(command))
+
+        world = ComputeWorld(self.paths.lab, {"wall_s": 7})
+        with mock.patch("gochu.worlds.sandbox_run", fake):
+            obs = world.observe(
+                "run", {"language": "python", "code": "print(1)",
+                        "timeout_s": 10 ** 9})
+        self.assertEqual(recorded, [7.0])
+        self.assertEqual(obs.features["wall_s"], 0.01)
+
     def test_two_probes_use_distinct_random_names(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -956,6 +981,16 @@ class DiscoveryWorldTests(_NetWorldTestCase):
         self.assertEqual(obs.http_status, 200)
         self.assertEqual(obs.content_type, "application/json")
         self.assertEqual(obs.raw_sha256, hashlib.sha256(body).hexdigest())
+        # A structured citation row must survive for the sampled article; its
+        # URL is the article, never the API response actually fetched.
+        self.assertEqual(len(obs.sources), 1)
+        source = obs.sources[0]
+        self.assertEqual(source["rank"], 1)
+        self.assertEqual(source["url"], article_url)
+        self.assertEqual(source["title"], "Mudskipper")
+        self.assertEqual(source["engine"], "Wikipedia")
+        self.assertEqual(source["retrieved_at"], obs.retrieved_at)
+        self.assertNotEqual(source["url"], obs.final_url)
 
         self.assertEqual(obs.features["title"], "Mudskipper")
         self.assertEqual(obs.features["category_count"], 2)
@@ -997,6 +1032,11 @@ class DiscoveryWorldTests(_NetWorldTestCase):
         self.assertTrue(obs.retrieved_at)
         self.assertEqual(obs.http_status, 200)
         self.assertIn("OpenAlex", obs.provenance["attribution"])
+        self.assertEqual(len(obs.sources), 1)
+        self.assertEqual(obs.sources[0]["url"], "https://example.org/mudskipper")
+        self.assertEqual(obs.sources[0]["engine"], "OpenAlex")
+        self.assertEqual(obs.sources[0]["title"], "Mudskipper locomotion")
+        self.assertNotEqual(obs.sources[0]["url"], obs.final_url)
 
         query = parse_qs(urlsplit(server.requests[0].path).query)
         self.assertEqual(query["sample"], ["10"])

@@ -19,7 +19,8 @@ from types import SimpleNamespace
 from typing import Any, Iterator
 
 from . import util
-from .sandbox import SandboxError, run as sandbox_run
+from .sandbox import (SandboxError, resolve_timeout as sandbox_resolve_timeout,
+                      run as sandbox_run)
 from .worlds import Observation, WorldError, WorldRegistry
 
 
@@ -695,15 +696,10 @@ class SessionTools:
         model cannot extend the wall/CPU limits by asking for a huge timeout.
         """
         limit = self.sandbox_wall_limit()
-        if raw is None:
-            return min(default, limit)
         try:
-            value = float(raw)
-        except (TypeError, ValueError):
-            raise ToolError("timeout_s must be a positive number") from None
-        if not math.isfinite(value) or value <= 0:
-            raise ToolError("timeout_s must be a positive finite number")
-        return min(value, limit)
+            return sandbox_resolve_timeout(raw, default=default, maximum=limit)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from None
 
     def _lab_snapshot(self, root: Path | None = None, *,
                       skip_dirs: frozenset[str] = frozenset()
@@ -749,15 +745,24 @@ class SessionTools:
         return written
 
     def repair_harness_lab_dirs(self) -> list[str]:
-        """Replace model-planted symlinks/files at harness-owned /lab dirs.
+        """Replace model-planted symlinks/files under harness-owned /lab dirs.
 
-        Sandboxed code is the only way the model can create symlinks in the
+        Sandboxed code is the only way the model can create entries in the
         lab.  After every sandbox run we fail closed by unlinking a redirected
-        entry and recreating the real directory, so later harness writes (for
-        example status output) cannot be redirected at host paths.
+        top-level directory and recreating the real directory, then removing
+        every symlink and special file below it.  This covers the file-level
+        redirects that a later harness reader/writer would otherwise follow
+        (for example ``lab/out/status.json -> /host/file``).
         """
         repaired: list[str] = []
         lab = self.paths.lab.resolve()
+
+        def _note(path: Path) -> None:
+            try:
+                repaired.append(path.relative_to(lab).as_posix())
+            except ValueError:  # pragma: no cover - defensive
+                repaired.append(path.name)
+
         for name in HARNESS_LAB_DIRS:
             target = lab / name
             try:
@@ -774,9 +779,37 @@ class SessionTools:
                 try:
                     os.unlink(target)
                     os.mkdir(target, 0o755)
-                    repaired.append(name)
+                    _note(target)
                 except OSError:
                     continue
+            stack: list[Path] = [target]
+            while stack:
+                directory = stack.pop()
+                try:
+                    entries = list(os.scandir(directory))
+                except OSError:
+                    continue
+                for entry in entries:
+                    try:
+                        entry_info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    path = Path(entry.path)
+                    if stat.S_ISLNK(entry_info.st_mode):
+                        try:
+                            os.unlink(path)
+                            _note(path)
+                        except OSError:
+                            pass
+                    elif stat.S_ISDIR(entry_info.st_mode):
+                        stack.append(path)
+                    elif not stat.S_ISREG(entry_info.st_mode):
+                        # FIFO/device/socket: never a harness artifact.
+                        try:
+                            os.unlink(path)
+                            _note(path)
+                        except OSError:
+                            pass
         return repaired
 
     # ------------------------------------------------------------ dispatch
@@ -825,7 +858,25 @@ class SessionTools:
             result["predictions_resolved"] = self._resolve_observation_predictions(
                 observation_stub)
             return result
-        obs = self.registry.observe(world, action, params, heldout=False)
+        # ``compute`` runs sandboxed code with a writable /lab.  Repair any
+        # harness-owned directory/file it redirected, both before the run
+        # (cleaning an earlier escape) and in ``finally`` (before any later
+        # harness writer can follow a new one).  Snapshot the lab so the growth
+        # is charged even though this path does not go through _run_sandbox.
+        is_compute = world == "compute"
+        repaired: list[str] = []
+        before: dict[str, tuple[int, int, int]] | None = None
+        if is_compute:
+            repaired.extend(self.repair_harness_lab_dirs())
+            before = self._lab_snapshot()
+        try:
+            obs = self.registry.observe(world, action, params, heldout=False)
+        finally:
+            if is_compute:
+                repaired.extend(self.repair_harness_lab_dirs())
+        written = 0
+        if is_compute:
+            written = self._charge_lab_delta(before or {}, label="compute run")
         oid = self.store.add_observation(
             session_id=self.session_id, world=obs.world, action=obs.action,
             action_json=obs.action_params, content=obs.content, features=obs.features,
@@ -834,7 +885,7 @@ class SessionTools:
         )
         self.last_observation_id = oid
         resolved = self._resolve_observation_predictions(obs)
-        return {
+        result = {
             "observation_id": oid,
             "world": obs.world,
             "action": obs.action,
@@ -844,6 +895,11 @@ class SessionTools:
             "noise_estimate": obs.noise_estimate,
             "predictions_resolved": resolved,
         }
+        if is_compute:
+            result["written_bytes"] = written
+            result["session_written_bytes"] = self.counters["written_bytes"]
+            result["lab_dirs_repaired"] = repaired
+        return result
 
     def _resolve_observation_predictions(self, obs) -> list[dict[str, Any]]:
         resolved = []
@@ -865,8 +921,11 @@ class SessionTools:
         text = str(args.get("text", "")).strip()
         if not text:
             raise ToolError("empty note")
+        observation_ids = self._validate_evidence_ids(
+            "observations", _as_list(args.get("observation_ids")), "observation",
+            session_id=self.session_id)
         nid = self.store.add_note(session_id=self.session_id, text=util.truncate(text, 20000),
-                                  observation_ids=_as_list(args.get("observation_ids")))
+                                  observation_ids=observation_ids)
         return {"note_id": nid}
 
     def _t_research_question(self, args: dict) -> dict:
@@ -874,6 +933,8 @@ class SessionTools:
         origin_ids = [str(x) for x in _as_list(args.get("origin_observation_ids"))]
         if self.last_observation_id and self.last_observation_id not in origin_ids:
             origin_ids = [*origin_ids, self.last_observation_id]
+        origin_ids = self._validate_evidence_ids(
+            "observations", origin_ids, "observation", session_id=self.session_id)
         origin = {"observation_ids": origin_ids} if origin_ids else {}
         qid = self.store.add_question(
             session_id=self.session_id, text=str(args.get("text", "")).strip(),
@@ -937,17 +998,30 @@ class SessionTools:
         return event
 
     def _validate_evidence_ids(self, store_table: str, ids: list[Any],
-                               label: str) -> list[str]:
-        """Require every evidence id to name an existing row before storing it."""
+                               label: str, *, session_id: str | None = None
+                               ) -> list[str]:
+        """Require every evidence id to exist in the same session scope.
+
+        A record from another session (or a dangling id) must never be cited
+        as evidence: it would let one session borrow another's provenance or
+        fabricate a link that resolves to nothing.
+        """
         cleaned: list[str] = []
         for raw in ids:
             value = str(raw).strip()
             if not value:
                 raise ToolError(f"{label} ids must be non-empty strings")
-            row = self.store.one(f"SELECT id FROM {store_table} WHERE id=?", (value,))
+            if session_id is None:
+                row = self.store.one(
+                    f"SELECT id FROM {store_table} WHERE id=?", (value,))
+            else:
+                row = self.store.one(
+                    f"SELECT id FROM {store_table} WHERE id=? AND session_id=?",
+                    (value, session_id))
             if row is None:
-                raise ToolError(f"unknown {label} id {value!r}; evidence must reference "
-                                "records that already exist")
+                raise ToolError(
+                    f"unknown {label} id {value!r}; evidence must reference "
+                    "records that already exist in this session")
             cleaned.append(value)
         return cleaned
 
@@ -966,6 +1040,9 @@ class SessionTools:
         note = str(args.get("note") or "").strip()
         if not note:
             raise ToolError("concluding a question requires an explicit note")
+        # Conclusion evidence may deliberately cite an earlier session (the
+        # event records the acting session), so this path validates existence
+        # only; the reference is auditable in the question history.
         episode_ids = self._validate_evidence_ids(
             "episodes", _as_list(args.get("episode_ids")), "episode")
         experiment_ids = self._validate_evidence_ids(
@@ -1283,9 +1360,13 @@ class SessionTools:
         frozen_before = self._lab_snapshot(frozen, skip_dirs=frozenset({"runs"}))
         self.store.update_experiment(eid, status="running")
         try:
+            # stdout/stderr are captured through sandbox-private descriptors,
+            # never through ``run_dir`` inside the experiment's writable lab.
+            # The model could otherwise unlink and symlink them at host files
+            # or FIFOs after the harness created the directory.
             result = sandbox_run(
                 command, lab=frozen, cfg=self.cfg.get("sandbox", {}),
-                timeout_s=timeout, stdout_path=stdout_path,
+                timeout_s=timeout,
                 extra_ro_binds=[(self.paths.lab, "/lab/input")],
             )
         except Exception as exc:
@@ -1294,6 +1375,11 @@ class SessionTools:
             self.store.update_experiment(eid, status="failed",
                                          result_json=util.dumps({"error": str(exc)}))
             raise
+        # Best-effort persistence for human inspection.  The captured text is
+        # already in ``result``; this write is re-verified component by
+        # component and skipped if the child redirected the run directory.
+        self._persist_experiment_output(frozen, run_dir.name,
+                                        result.stdout, result.stderr)
         # Count everything the experiment wrote into its writable frozen lab
         # (excluding harness-captured run output).  Copies into the inspectable
         # lab tree are charged via this single source measurement, not twice.
@@ -1331,6 +1417,26 @@ class SessionTools:
             "stderr_excerpt": util.truncate(result.stderr, 1500),
             "predictions_resolved": resolved,
         }
+
+    def _persist_experiment_output(self, frozen: Path, run_name: str,
+                                   stdout: str, stderr: str) -> None:
+        """Write captured run output for inspection without following links.
+
+        ``_ensure_dir`` re-verifies every component, so a child that replaced
+        ``runs`` or the run directory with a symlink makes this a no-op; the
+        authoritative copy is always the private capture returned by
+        ``sandbox.run``.
+        """
+        try:
+            safe_dir = _ensure_dir(frozen, f"runs/{run_name}",
+                                   label="experiment run directory")
+        except (ToolError, OSError):
+            return
+        for name, text in (("stdout.txt", stdout), ("stderr.txt", stderr)):
+            try:
+                _write_text_checked(safe_dir / name, text)
+            except (ToolError, OSError):
+                continue
 
     def _read_metrics(self, frozen: Path, stdout: str) -> dict[str, Any]:
         candidate = _checked_path(frozen, "result.json", label="experiment metrics")

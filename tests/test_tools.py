@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,9 +15,11 @@ from helpers import make_paths
 from gochu import util
 from gochu.config import load as load_config
 from gochu.db import Store
+from gochu.sandbox import RunResult
 from gochu.tools import (DEFAULT_WRITTEN_BYTES_BUDGET, SessionTools,
                          tool_schemas)
-from gochu.worlds import Observation, WorldRegistry
+from gochu.worlds import (ComputeWorld, DiscoveryWorld, Observation,
+                          WorldRegistry)
 
 
 class ToolTestBase(unittest.TestCase):
@@ -877,6 +880,224 @@ class HeldoutModelInputToolTests(ToolTestBase):
         row = self.store.one("SELECT * FROM predictions WHERE id=?",
                              (out["prediction_id"],))
         self.assertEqual(row["is_heldout"], 0)
+
+
+class ComputeWorldToolTests(ToolTestBase):
+    """``world_observe`` must treat compute like every other sandbox run."""
+
+    def _tools(self, *, wall_s: float = 30) -> SessionTools:
+        world = ComputeWorld(self.paths.lab, {"wall_s": wall_s})
+        return self.make_tools(registry=WorldRegistry({"compute": world}))
+
+    @staticmethod
+    def _result(stdout: str = "") -> RunResult:
+        return RunResult(exit_code=0, stdout=stdout, stderr="", wall_time=0.01,
+                         timed_out=False, truncated=False, argv=["python"])
+
+    def test_compute_lab_growth_is_charged(self):
+        def fake(command, *, lab, cfg, timeout_s=None, **kwargs):
+            (Path(lab) / "generated.bin").write_bytes(b"x" * 4096)
+            return self._result()
+
+        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+            out = self._tools().dispatch("world_observe", {
+                "world": "compute", "action": "run",
+                "params": {"language": "python", "code": "print(1)"}})
+        self.assertNotIn("error", out)
+        self.assertEqual(out["written_bytes"], 4096)
+        self.assertGreaterEqual(out["session_written_bytes"], 4096)
+
+    def test_compute_over_budget_surfaces_and_records_no_observation(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 1000
+
+        def fake(command, *, lab, cfg, timeout_s=None, **kwargs):
+            (Path(lab) / "generated.bin").write_bytes(b"x" * 4096)
+            return self._result()
+
+        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+            out = self._tools().dispatch("world_observe", {
+                "world": "compute", "action": "run",
+                "params": {"language": "python", "code": "print(1)"}})
+        self.assertIn("error", out)
+        self.assertIn("write budget exceeded", out["error"])
+        self.assertEqual(self.store.all("SELECT id FROM observations"), [])
+
+    def test_compute_symlinks_in_harness_dirs_are_repaired(self):
+        host = Path(self.tmp.name) / "host_dir"
+        host.mkdir()
+        host_file = host / "secret.txt"
+        host_file.write_text("HOST-SECRET")
+
+        def fake(command, *, lab, cfg, timeout_s=None, **kwargs):
+            lab = Path(lab)
+            os.symlink(host_file, lab / "artifacts" / "leak.txt")
+            for name in ("out", "in"):
+                target = lab / name
+                if target.is_dir() and not target.is_symlink():
+                    os.rmdir(target)
+                elif target.exists() or target.is_symlink():
+                    os.unlink(target)
+                os.symlink(host, target)
+            return self._result()
+
+        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+            out = self._tools().dispatch("world_observe", {
+                "world": "compute", "action": "run",
+                "params": {"language": "python", "code": "print(1)"}})
+
+        self.assertNotIn("error", out)
+        self.assertIn("out", out["lab_dirs_repaired"])
+        self.assertIn("in", out["lab_dirs_repaired"])
+        self.assertFalse(os.path.islink(self.paths.lab_out))
+        self.assertTrue(self.paths.lab_out.is_dir())
+        self.assertFalse(os.path.islink(self.paths.lab_in))
+        self.assertTrue(self.paths.lab_in.is_dir())
+        self.assertFalse(os.path.lexists(self.paths.lab_artifacts / "leak.txt"))
+        self.assertEqual(list(host.iterdir()), [host_file])
+        self.assertEqual(host_file.read_text(), "HOST-SECRET")
+
+
+class ExperimentCaptureToolTests(ToolTestBase):
+    def _proposal(self) -> tuple[str, Path]:
+        proposed = self.tools.dispatch("experiment_propose", {
+            "title": "capture", "code": "print('x')\n"})
+        self.assertNotIn("error", proposed)
+        eid = proposed["experiment_id"]
+        frozen = self.paths.root / self.store.get_experiment(eid)["frozen_dir"]
+        return eid, frozen
+
+    def test_experiment_output_is_captured_privately(self):
+        eid, frozen = self._proposal()
+        captured: dict = {}
+
+        def fake(command, **kwargs):
+            captured.update(kwargs)
+            return _fake_run("EXPERIMENT-OUTPUT")
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
+
+        self.assertNotIn("error", out)
+        # No harness output path inside the model-writable frozen lab.
+        self.assertNotIn("stdout_path", captured)
+        self.assertIn("EXPERIMENT-OUTPUT", out["stdout_excerpt"])
+        persisted = list((frozen / "runs").glob("*/stdout.txt"))
+        self.assertEqual(len(persisted), 1)
+        self.assertIn("EXPERIMENT-OUTPUT", persisted[0].read_text())
+
+    def test_experiment_does_not_write_through_symlinked_run_dir(self):
+        eid, frozen = self._proposal()
+        host = Path(self.tmp.name) / "host_dir"
+        host.mkdir()
+
+        def fake(command, **kwargs):
+            runs = frozen / "runs"
+            os.rename(runs, frozen / "runs-real")
+            os.symlink(host, runs)
+            return _fake_run("SAFE-OUTPUT")
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
+
+        self.assertNotIn("error", out)
+        self.assertIn("SAFE-OUTPUT", out["stdout_excerpt"])
+        self.assertEqual(list(host.iterdir()), [])
+        self.assertTrue(os.path.islink(frozen / "runs"))
+
+
+class EvidenceReferenceToolTests(ToolTestBase):
+    def _foreign_observation(self) -> str:
+        other = self.store.create_session(
+            mode="open", trigger="test", config_json="{}",
+            model_meta_json="{}", budget_json="{}")
+        return self.store.add_observation(
+            session_id=other, world="synthetic", action="probe",
+            action_json={"x": 0.1}, content="other session",
+            features={"y1": 0.2}, source="harness", trust="harness")
+
+    def _own_observation(self) -> str:
+        return self.store.add_observation(
+            session_id=self.session_id, world="synthetic", action="probe",
+            action_json={"x": 0.2}, content="own session",
+            features={"y1": 0.4}, source="harness", trust="harness")
+
+    def test_research_note_rejects_dangling_and_foreign_ids(self):
+        foreign = self._foreign_observation()
+        for bad in ("OBS-dangling", foreign):
+            with self.subTest(observation_id=bad):
+                out = self.tools.dispatch("research_note", {
+                    "text": "cites evidence", "observation_ids": [bad]})
+                self.assertIn("error", out)
+                self.assertIn("unknown", out["error"])
+        self.assertEqual(self.store.all("SELECT id FROM notes"), [])
+
+    def test_research_note_accepts_same_session_observation(self):
+        own = self._own_observation()
+        out = self.tools.dispatch("research_note", {
+            "text": "cites evidence", "observation_ids": [own]})
+        self.assertNotIn("error", out)
+        row = self.store.one("SELECT observation_ids FROM notes WHERE id=?",
+                             (out["note_id"],))
+        self.assertEqual(json.loads(row["observation_ids"]), [own])
+
+    def test_research_question_rejects_dangling_and_foreign_origin_ids(self):
+        foreign = self._foreign_observation()
+        for bad in ("OBS-dangling", foreign):
+            with self.subTest(observation_id=bad):
+                out = self.tools.dispatch("research_question", {
+                    "text": "where from?", "kind": "exploratory",
+                    "origin_observation_ids": [bad]})
+                self.assertIn("error", out)
+                self.assertIn("unknown", out["error"])
+        self.assertEqual(self.store.all("SELECT id FROM questions"), [])
+
+    def test_research_question_accepts_same_session_origin(self):
+        own = self._own_observation()
+        out = self.tools.dispatch("research_question", {
+            "text": "where from?", "kind": "exploratory",
+            "origin_observation_ids": [own]})
+        self.assertNotIn("error", out)
+        row = self.store.get_question(out["question_id"])
+        self.assertEqual(json.loads(row["origin_json"])["observation_ids"], [own])
+
+
+class RealDiscoveryWorldToolTests(ToolTestBase):
+    def test_real_discovery_world_persists_structured_source(self):
+        extract = "Mudskippers are amphibious fish that move on land. " * 5
+        payload = {"query": {"pages": [{
+            "pageid": 42,
+            "title": "Mudskipper",
+            "extract": extract,
+            "fullurl": "https://en.wikipedia.org/wiki/Mudskipper",
+            "categories": [{"title": "Category:Amphibious fish"}],
+        }]}}
+        api_final = "https://en.wikipedia.org/w/api.php?generator=random"
+        meta = {
+            "requested_url": api_final,
+            "api_final_url": api_final,
+            "retrieved_at": "2026-01-02T03:04:05+00:00",
+            "http_status": 200,
+            "content_type": "application/json",
+            "raw_sha256": "c" * 64,
+        }
+        world = DiscoveryWorld({"enabled": True, "sources": ["wikipedia"],
+                                "attempts": 1, "max_text_bytes": 5000})
+        with patch.object(world, "_fetch_json", return_value=(payload, meta)):
+            tools = self.make_tools(registry=WorldRegistry({"discover": world}))
+            out = tools.dispatch("discover", {"source": "wikipedia"})
+
+        self.assertNotIn("error", out)
+        sources = self.store.list_observation_sources(out["observation_id"])
+        self.assertEqual(len(sources), 1, sources)
+        source = sources[0]
+        self.assertEqual(source["rank"], 1)
+        self.assertEqual(source["url"], "https://en.wikipedia.org/wiki/Mudskipper")
+        self.assertEqual(source["title"], "Mudskipper")
+        self.assertEqual(source["engine"], "Wikipedia")
+        self.assertEqual(source["retrieved_at"], meta["retrieved_at"])
+        row = self.store.get_observation(out["observation_id"])
+        self.assertEqual(row["final_url"], api_final)
+        self.assertNotEqual(row["final_url"], source["url"])
 
 
 if __name__ == "__main__":

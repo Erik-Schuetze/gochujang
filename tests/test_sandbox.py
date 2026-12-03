@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import os
 import signal
+import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +17,71 @@ from helpers import make_paths
 from gochu import sandbox
 
 PY = "/usr/bin/python3"
+
+
+class CaptureReadSafetyTests(unittest.TestCase):
+    """The harness must never follow a model-planted output path."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_symlink_to_host_file_is_rejected_without_reading_it(self):
+        host = self.root / "host.txt"
+        host.write_text("HOST-SECRET")
+        link = self.root / "stdout.txt"
+        os.symlink(host, link)
+
+        text, truncated = sandbox._read_capped(link, 4096)
+
+        self.assertEqual(text, "")
+        self.assertFalse(truncated)
+        self.assertEqual(host.read_text(), "HOST-SECRET")
+
+    def test_symlink_to_proc_environ_is_rejected(self):
+        link = self.root / "stdout.txt"
+        os.symlink("/proc/self/environ", link)
+        with mock.patch.dict(os.environ, {"GOCHU_SECRET_SENTINEL": "do-not-leak"}):
+            text, _truncated = sandbox._read_capped(link, 65536)
+        self.assertEqual(text, "")
+        self.assertNotIn("do-not-leak", text)
+
+    def test_fifo_is_rejected_without_blocking(self):
+        fifo = self.root / "stdout.txt"
+        os.mkfifo(fifo)
+        started = time.monotonic()
+        text, truncated = sandbox._read_capped(fifo, 4096)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(text, "")
+        self.assertFalse(truncated)
+
+    def test_device_is_rejected(self):
+        text, truncated = sandbox._read_capped(Path("/dev/zero"), 16)
+        self.assertEqual(text, "")
+        self.assertFalse(truncated)
+
+    def test_regular_file_is_read_and_truncation_reported(self):
+        path = self.root / "stdout.txt"
+        path.write_text("abcdef")
+        self.assertEqual(sandbox._read_capped(path, 3), ("abc", True))
+        self.assertEqual(sandbox._read_capped(path, 100), ("abcdef", False))
+
+    def test_shared_timeout_helper_rejects_non_finite_and_clamps(self):
+        for bad in (float("nan"), float("inf"), float("-inf"), 0, -1):
+            with self.subTest(value=bad):
+                with self.assertRaises(ValueError):
+                    sandbox.resolve_timeout(bad, default=1.0, maximum=5.0)
+        self.assertEqual(sandbox.resolve_timeout(1e9, default=1.0, maximum=5.0), 5.0)
+        self.assertEqual(sandbox.resolve_timeout(None, default=3.0, maximum=5.0), 3.0)
+
+    def test_run_rejects_non_finite_timeout_before_spawning(self):
+        cfg = {"enabled": True, "wall_s": 5, "output_bytes": 1024}
+        for bad in (float("nan"), float("inf"), 0, -1):
+            with self.subTest(value=bad):
+                with self.assertRaises(sandbox.SandboxError):
+                    sandbox.run([PY, "-I", "-c", "print(1)"], lab=self.root,
+                                cfg=cfg, timeout_s=bad)
 
 
 def _cgroup_available() -> bool:
@@ -52,6 +120,47 @@ class SandboxTests(unittest.TestCase):
         self.assertTrue(result.timed_out)
         self.assertEqual(result.limit_hit, "wall_timeout")
         self.assertLess(result.wall_time, 5)
+
+    def test_stdout_replaced_by_symlink_cannot_redirect_capture(self):
+        # Regression: experiment stdout used to live under the writable lab, so
+        # the child could unlink it and symlink the harness environment (or a
+        # host file) before the harness read it back.
+        out_path = self.paths.lab / "captured.txt"
+        host = self.paths.root / "host_secret.txt"
+        host.write_text("HOST-SECRET")
+        script = (
+            "import os\n"
+            "try: os.unlink('/lab/captured.txt')\n"
+            "except OSError: pass\n"
+            "os.symlink('/proc/self/environ', '/lab/captured.txt')\n"
+            "print('child-output')\n")
+        with mock.patch.dict(os.environ, {"GOCHU_SECRET_SENTINEL": "do-not-leak"}):
+            started = time.monotonic()
+            result = sandbox.run(
+                [PY, "-I", "-c", script], lab=self.paths.lab, cfg=self.cfg,
+                timeout_s=10, stdout_path=out_path)
+        self.assertLess(time.monotonic() - started, 10.0)
+        self.assertIn("child-output", result.stdout)
+        self.assertNotIn("do-not-leak", result.stdout)
+        self.assertEqual(host.read_text(), "HOST-SECRET")
+        # The mirror destination stays a symlink and was not written through.
+        self.assertTrue(os.path.islink(out_path))
+
+    def test_stdout_replaced_by_fifo_does_not_hang(self):
+        out_path = self.paths.lab / "captured.txt"
+        script = (
+            "import os\n"
+            "try: os.unlink('/lab/captured.txt')\n"
+            "except OSError: pass\n"
+            "os.mkfifo('/lab/captured.txt')\n"
+            "print('child-output')\n")
+        started = time.monotonic()
+        result = sandbox.run(
+            [PY, "-I", "-c", script], lab=self.paths.lab, cfg=self.cfg,
+            timeout_s=10, stdout_path=out_path)
+        self.assertLess(time.monotonic() - started, 10.0)
+        self.assertIn("child-output", result.stdout)
+        self.assertTrue(stat.S_ISFIFO(os.lstat(out_path).st_mode))
 
     def test_experiment_dir_read_only_lab_input(self):
         lab = self.paths.lab
