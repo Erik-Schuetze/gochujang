@@ -855,6 +855,15 @@
           },
           {
             "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeSynthetic"
+          },
+          {
+            "$ref": "#/components/parameters/Raw"
           }
         ]
       }
@@ -939,6 +948,12 @@
           },
           {
             "$ref": "#/components/parameters/IncludeMock"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeSynthetic"
+          },
+          {
+            "$ref": "#/components/parameters/Raw"
           }
         ]
       }
@@ -2341,6 +2356,15 @@
           },
           {
             "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeSynthetic"
+          },
+          {
+            "$ref": "#/components/parameters/Raw"
           }
         ]
       }
@@ -2380,6 +2404,15 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeSynthetic"
+          },
+          {
+            "$ref": "#/components/parameters/Raw"
           }
         ]
       }
@@ -2428,6 +2461,15 @@
           },
           {
             "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeSynthetic"
+          },
+          {
+            "$ref": "#/components/parameters/Raw"
           }
         ]
       }
@@ -4591,7 +4633,35 @@
             "type": "object"
           },
           "database": {
-            "type": "object"
+            "type": "object",
+            "description": "Database size and count blocks. counts is research-scoped (mock and synthetic plumbing excluded); raw_counts is archival and must not be presented as research activity; counts_scope echoes the include_mock/include_synthetic/raw flags. Sync manifest consumers must use counts_scope.research, not raw counts.",
+            "properties": {
+              "schema_version": {
+                "type": "integer"
+              },
+              "counts": {
+                "type": "object",
+                "description": "Research-scope per-table counts."
+              },
+              "raw_counts": {
+                "type": "object",
+                "description": "All-inclusive archival counts, for integrity and completeness only."
+              },
+              "counts_scope": {
+                "type": "object",
+                "description": "Flags that produced counts: include_mock, include_synthetic and raw."
+              },
+              "db_bytes": {
+                "type": "integer"
+              },
+              "wal_bytes": {
+                "type": "integer"
+              },
+              "shm_bytes": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": true
           },
           "gochu": {
             "type": "object"
@@ -5486,7 +5556,7 @@
           "type": "boolean",
           "default": false
         },
-        "description": "Include rows recorded by scripted (mock) sessions. Ordinary research lists and aggregates exclude mock sessions by default; detail endpoints remain reachable by id."
+        "description": "Include rows recorded by scripted (mock) sessions: trigger=mock or legacy model_meta.kind=mock. Ordinary research lists and aggregates exclude mock sessions by default; detail endpoints remain reachable by id."
       },
       "IncludeSynthetic": {
         "name": "include_synthetic",
@@ -5495,7 +5565,7 @@
           "type": "boolean",
           "default": false
         },
-        "description": "Include observations from synthetic calibration worlds. Synthetic observations are omitted from ordinary observation lists by default; detail endpoints remain reachable by id."
+        "description": "Include synthetic calibration data: observations in synthetic worlds and rows recorded by synthetic-mode sessions (mode=synthetic). Both dimensions are hidden from ordinary research lists and aggregates by default; detail endpoints remain reachable by id."
       },
       "Raw": {
         "name": "raw",
@@ -5504,7 +5574,7 @@
           "type": "boolean",
           "default": false
         },
-        "description": "Archival aggregate switch. Implies include_mock=true and include_synthetic=true. Raw records remain reachable without this flag through detail endpoints and explicit provenance filters."
+        "description": "Archival aggregate switch. Implies include_mock=true and include_synthetic=true, so trigger=mock, legacy model_meta.kind=mock, synthetic-mode sessions and synthetic-world observations are all restored. Raw records remain reachable without this flag through detail endpoints and explicit provenance filters."
       },
       "Domain": {
         "name": "domain",

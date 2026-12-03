@@ -327,7 +327,10 @@ Filters are resource-specific:
 `domain` accepts a hostname or any URL-like value and matches the normalized
 host of `source`, `requested_url` or `final_url`. It composes with the existing
 `source` filter; neither replaces the other. Session-scoped resources also
-accept `include_mock` as described above.
+accept `include_mock` and `include_synthetic` as described below. Aggregates
+(`/v1/current`, `/v1/metrics`, `/v1/graph`, `/v1/memory`, `/v1/memory/search`,
+`/v1/threads`, `/v1/sources` and a question thread) additionally accept
+`raw=true`.
 
 `q` is a lexical FTS5 filter for observations, questions, theories, episodes and
 notes. It is not semantic search and does not call an LLM. A `q` with no terms of
@@ -343,12 +346,17 @@ Ordinary lists and aggregates default to research scope:
   activity/steps, observations, questions, theories, predictions, revisions,
   actions, surprises, experiments, episodes, artifacts, notes, retrieval-log
   and threads.
+- Rows recorded by a synthetic-mode session (`sessions.mode = 'synthetic'`)
+  are omitted from those same session-scoped resources and aggregates, even
+  when their observations use an ordinary world.
 - Observations in `SYNTHETIC_WORLDS` (`synthetic`) are omitted from
   `/v1/observations`, `/v1/sources`, `/v1/current.evidence_balance`,
   `/v1/metrics` counts and derived status.
-- `include_mock=true` restores mock-session rows (available on every
-  session-scoped list). `include_synthetic=true` restores synthetic-world
-  observations. `raw=true` on aggregates restores both.
+- `include_mock=true` restores mock and legacy-mock sessions.
+  `include_synthetic=true` restores both synthetic dimensions: synthetic-world
+  observations and synthetic-mode sessions. `raw=true` on aggregates implies
+  both include flags and restores every row. Session-scoped lists accept the
+  two include flags; aggregates accept all three.
 - Detail endpoints (`/v1/observations/{id}`, `/v1/sessions/{id}`, …) are
   archival: a row is always returned by id when it exists, regardless of the
   default scope. This keeps raw and archival access possible without changing
@@ -605,6 +613,18 @@ Honesty rules:
   body and `sync.available: false`; data endpoints return
   `503 replica_unavailable`.
 
+### Research counts in replication manifests
+
+The publisher's manifest (see `docs/SYNC.md`) carries raw `counts` for receiver
+integrity and a separate `counts_scope.research` block. `counts` is the archival
+per-table `COUNT(*)` and is never a research-activity total. Consumers that
+render research activity, including the Observatory, must use
+`counts_scope.research`; `counts_scope.excluded` and `counts_scope.excludes`
+explain the subtraction (`trigger=mock`, `model_meta.kind=mock`,
+`mode=synthetic`, `world=synthetic`). The `/v1/metrics` block follows the same
+rule: `counts` (with `counts_scope`) is research-scoped and `raw_counts` is
+archival only.
+
 A concurrent activation affects only later requests: each request uses one
 generation for its database, status and artifacts. Superseded generations must
 be retained long enough for in-flight requests.
@@ -763,8 +783,9 @@ source; it groups what the harness recorded.
 Parameters: `include_mock`, `include_synthetic`, `raw`, `limit` (default 25,
 max 200), `pretty`. Domains come from the normalized host of `source`,
 `requested_url` or `final_url` (first non-empty). Engines, `cache_hits` and
-`pdf_documents` come from `provenance_json`. Mock sessions and synthetic-world
-observations are excluded unless a flag is set.
+`pdf_documents` come from `provenance_json`. Mock/legacy-mock sessions,
+synthetic-mode sessions and synthetic-world observations are excluded unless a
+flag is set; `raw=true` implies both include flags.
 
 This endpoint is an activity diagnostic. The Observatory must not infer
 editorial importance from how often a domain, engine or source appears.
@@ -818,7 +839,10 @@ and `latest_conclusion` is the newest `conclude` event. `/v1/questions/{id}`
 returns the same `status_history`/`lifecycle_events`/`conclusions`/
 `latest_conclusion` fields.
 
-The `/v1/threads` list accepts `include_mock` and defaults to research scope.
+`/v1/threads` and `/v1/questions/{id}/thread` accept `include_mock`,
+`include_synthetic` and `raw`, and default to research scope. The root question
+of a thread is always returned by id (archival); its linked collections use the
+selected scope.
 
 ## Theories, predictions, revisions, experiments
 
@@ -919,9 +943,10 @@ Derived nodes/edges from recorded relationships:
 - `experiment_has_artifact`, `episode_references_artifact`
 
 Parameters: `session_id`, `include_observations` (default true), `limit`
-(default 5000, max 20000). Edges are emitted only between retained nodes;
-`truncated: true` reports the cut. Dangling cited ids produce no fabricated
-node or edge.
+(default 5000, max 20000), `include_mock`, `include_synthetic`, `raw`, and
+`pretty`. Edges are emitted only between retained nodes; `truncated: true`
+reports the cut. Dangling cited ids produce no fabricated node or edge. The
+graph defaults to research scope; `raw=true` implies both include flags.
 
 Real example (`session_id=S-8d98db3edf1ba5ba&include_observations=false`):
 
@@ -957,6 +982,11 @@ search kinds, skills availability, and `self_model.available: false`.
 `score` is bm25 (lower is better), `snippet` is a bounded excerpt. It never
 calls an LLM. `kinds` is a comma-separated subset of
 `observations,questions,theories,episodes,notes`.
+
+Both endpoints default to research scope and accept `include_mock`,
+`include_synthetic` and `raw`; the response echoes the effective flags under
+`scope`. Search filters mock/legacy-mock and synthetic-mode sessions before
+ranking, so scripted or calibration rows cannot displace research hits.
 
 ### `GET /v1/skills`
 
