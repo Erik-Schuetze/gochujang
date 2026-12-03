@@ -553,23 +553,41 @@ The publisher exports only research data:
   and each artifact body. A value is scanned raw, percent-decoded (up to two
   levels), after bounded base64 decoding, and after expanding JSON backslash
   escapes (`\n`, `\r`, `\t`, `\b`, `\f`, `\"`, `\\`, `\/` and bounded
-  `\uXXXX`, including surrogate pairs, up to three passes) so a delimiter
-  hidden as an escape in a canonical manifest string or a row value cannot
-  mask a following host path. Raw and every decoded form are scanned. High-
-  signal denylist patterns cover private-key markers, common credential
-  prefixes (`sk-`, `sk-proj-`, `sk-ant-`, `gsk_`, `hf_`, AWS `AKIA`, GitHub,
-  Slack, Google, GitLab, npm, PyPI), `Authorization: Basic`/`Bearer` headers,
-  bearer tokens, URL userinfo, query-string tokens, and
-  `api_key`/`token`/`password`/`secret`/`private_key` assignments. Absolute
-  host-path patterns are not applied to the contents of an `http(s)` URL (path
-  or query): a search-result URL such as `?file=/tmp/x` or
-  `https://example.com/home/alice` is normal URL text, not a host-path leak.
-  A URL span ends at every Unicode whitespace code point (`str.isspace()`,
-  including U+1680, U+2028/U+2029, U+202F, U+205F and U+3000), zero-width or
-  format characters (U+200B/U+200C/U+200D, U+FEFF), C0/C1 controls and 0x7F.
-  The check decodes UTF-8 code points instead of enumerating bytes, so a new
-  whitespace character cannot bypass it, while continuation bytes inside a
-  valid non-ASCII URL path are never mistaken for a terminator.
+  `\uXXXX`, including surrogate pairs). Escape expansion runs to a bounded
+  fixpoint of 16 passes: canonical JSON serialization adds one escape level, so
+  a value nested up to 12 levels is fully decoded, and the bound is high enough
+  to keep every intermediate form cheap to scan. If escapes remain after the
+  bound (deeply nested input, or non-JSON `\xNN` sequences), a normalized scan
+  copy replaces each residual escape with whitespace so its trailing letter
+  cannot act as a word byte and hide a following host path. Raw and every
+  decoded/normalized form are scanned. High-signal denylist patterns cover
+  private-key markers, common credential prefixes (`sk-`, `sk-proj-`,
+  `sk-ant-`, `gsk_`, `hf_`, AWS `AKIA`, GitHub, Slack, Google, GitLab, npm,
+  PyPI), `Authorization: Basic`/`Bearer` headers, bearer tokens, URL userinfo,
+  query-string tokens, and
+  `api_key`/`token`/`password`/`secret`/`private_key` assignments.
+  Broad absolute host-path patterns are not applied inside the contents of an
+  `http(s)` URL (path or query): a search-result URL such as `?file=/tmp/x` is
+  normal URL text, not a host-path leak. A small high-confidence set aborts
+  even inside URL path/query text, because a real publication has no reason to
+  carry these locations and the policy prefers flagging over publishing:
+  `/etc/passwd`, `/etc/shadow`, `/etc/hosts`, `/etc/group`; `/home/<user>`
+  and `/Users/<user>` (a user segment is required, so `?next=/home` and
+  `https://example.com/home/` still publish); `/root/`; `/proc/self` and
+  `/proc/<pid>/`; `/run/`; and `/var/lib/`. This deliberately flags an
+  ambiguous URL such as `https://example.com/home/alice`; ordinary search
+  results (Wikipedia `Foo_(bar)` paths, `?file=/tmp/x`, `/data/paper.pdf`,
+  `/opt/lookalike`, `?next=/home`) still publish.
+  A URL span ends at every Unicode separator, format and control code point:
+  categories `Zs`/`Zl`/`Zp` (including U+1680, U+2028/U+2029, U+202F, U+205F,
+  U+3000), `Cf` (including U+00AD, U+061C, U+180E, U+200E/U+200F,
+  U+202A-U+202E, U+2060-U+2064, U+2066-U+2069, U+200B/U+200C/U+200D, U+FEFF)
+  and `Cc` (C0/C1 controls and 0x7F), plus the variation-selector ranges
+  U+FE00-U+FE0F and U+E0100-U+E01EF. The check decodes UTF-8 code points and
+  classifies them by Unicode category instead of enumerating bytes, so a newly
+  added invisible code point cannot bypass it, while visible letters, numbers,
+  punctuation, symbols and non-variation marks inside a non-ASCII URL path are
+  never mistaken for terminators.
   `,`, `;` and `|` are valid URL bytes: they end a span only when a
   host-path-looking value follows before the next token boundary and no query
   or fragment marker precedes it. Thus `...x,/home/alice` still aborts while an

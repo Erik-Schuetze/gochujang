@@ -429,19 +429,18 @@ class SnapshotTests(unittest.TestCase):
 
     def test_host_prefix_denylist_ignores_url_paths(self) -> None:
         # Search-result URLs routinely put host-looking absolute paths in the
-        # path or query.  They are URL text, not host-path leaks.
+        # path or query.  Broad host prefixes stay URL-scoped as long as the
+        # location is not one of the high-confidence leaks below.
         for url in ("https://example.com/tmp/results",
                     "https://example.com/data/paper.pdf",
                     "https://example.com/opt/lookalike",
                     "https://example.com/path?file=/tmp/x",
-                    "https://example.com/path?file=/var/lib/foo",
                     "https://example.com/path?file=/opt/foo",
                     "https://example.com/path?file=/srv/data",
-                    "https://example.com/Users/alice",
-                    "https://example.com/home/alice",
+                    "https://example.com/path?next=/home",
+                    "https://example.com/home/",
                     "https://example.com/?q=C:%5CUsers%5Calice",
-                    r"https://example.com/?q=C:\Users\alice",
-                    "see https://example.com/home/alice for details"):
+                    r"https://example.com/?q=C:\Users\alice"):
             with self.subTest(url=url):
                 self.assertFalse(scan_manifest({"value": url}),
                                  msg=f"false positive: {url}")
@@ -452,6 +451,53 @@ class SnapshotTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertTrue(scan_manifest({"value": value}),
                                 msg=f"not detected: {value!r}")
+
+    def test_high_confidence_url_paths_abort(self) -> None:
+        # These specific locations are high-confidence host-path leaks and
+        # abort even inside URL path/query text.  ``/home/<user>`` and
+        # ``/Users/<user>`` require a user segment: a bare directory reference
+        # such as ``?next=/home`` or ``/home/`` still publishes.
+        for url in ("https://example.com/x/etc/passwd",
+                    "https://example.com/x/etc/shadow",
+                    "https://example.com/x/etc/hosts",
+                    "https://example.com/x/etc/group",
+                    "https://example.com/home/alice",
+                    "https://example.com/home/alice/private",
+                    "https://example.com/Users/alice",
+                    "https://example.com/Users/alice/secret",
+                    "https://example.com/root/.ssh/id_rsa",
+                    "https://example.com/proc/self/cmdline",
+                    "https://example.com/proc/1234/status",
+                    "https://example.com/run/secrets/token",
+                    "https://example.com/var/lib/gochu/state.db",
+                    "https://example.com/x?file=/etc/passwd",
+                    "https://example.com/x?file=/var/lib/foo",
+                    "https://example.com/x?path=/Users/alice",
+                    "https://example.com/x?next=/home/alice",
+                    "see https://example.com/home/alice for details"):
+            with self.subTest(url=url):
+                self.assertTrue(scan_manifest({"value": url}),
+                                msg=f"not detected: {url}")
+
+    def test_high_confidence_url_path_aborts_a_real_build(self) -> None:
+        for index, url in enumerate(("https://example.com/x/etc/passwd",
+                                     "https://example.com/home/alice",
+                                     "https://example.com/Users/alice/secret",
+                                     "https://example.com/x?file=/var/lib/foo")):
+            with self.subTest(url=url):
+                self._build_aborts_with_note(f"source: {url}", f"hc-{index}")
+
+    def test_ordinary_url_punctuation_still_publishes(self) -> None:
+        # High-confidence classification must not disturb normal research URLs.
+        for url in ("https://en.wikipedia.org/wiki/Foo_(bar)",
+                    "https://en.wikipedia.org/wiki/Foo,_bar?file=/tmp/x",
+                    "https://example.com/path?file=/tmp/x",
+                    "https://example.com/etc/passwords",
+                    "https://example.com/etc/hostname",
+                    "https://example.com/homepage/alice"):
+            with self.subTest(url=url):
+                self.assertFalse(scan_manifest({"value": url}),
+                                 msg=f"false positive: {url}")
 
     def test_url_punctuation_does_not_hide_host_paths(self) -> None:
         # Punctuation that is not URL text may separate a URL from a real host
@@ -493,9 +539,9 @@ class SnapshotTests(unittest.TestCase):
                     "https://example.com/a[b]",
                     "https://example.com/a{b}",
                     "https://example.com/a[b]?file=/tmp/x",
-                    "https://example.com/a{b}?file=/var/lib/foo",
+                    "https://example.com/a{b}?file=/tmp/x",
                     "https://example.com/search?q=Foo_(bar)&file=/tmp/x",
-                    "https://example.com/search?q=a[b]&file=/var/lib/foo",
+                    "https://example.com/search?q=a[b]&file=/tmp/x",
                     "see https://en.wikipedia.org/wiki/Foo_(bar) for details"):
             with self.subTest(url=url):
                 self.assertFalse(scan_manifest({"value": url}),
@@ -566,6 +612,127 @@ class SnapshotTests(unittest.TestCase):
                     f"https://example.com/x{separator}/home/alice",
                     f"separator-{label}")
 
+    # Every Unicode format character named in the round-6 re-review, plus the
+    # variation-selector ranges.  They are invisible URL modifiers that must
+    # terminate a span instead of hiding a following host path.
+    _FORMAT_SEPARATORS = {
+        "u00ad": "\u00ad", "u061c": "\u061c", "u180e": "\u180e",
+        "u200e": "\u200e", "u200f": "\u200f",
+        "u202a": "\u202a", "u202b": "\u202b", "u202c": "\u202c",
+        "u202d": "\u202d", "u202e": "\u202e",
+        "u2060": "\u2060", "u2061": "\u2061", "u2062": "\u2062",
+        "u2063": "\u2063", "u2064": "\u2064",
+        "u2066": "\u2066", "u2067": "\u2067", "u2068": "\u2068",
+        "u2069": "\u2069",
+        "ufe00": "\ufe00", "ufe0f": "\ufe0f",
+        "ue0100": "\U000e0100", "ue01ef": "\U000e01ef",
+    }
+
+    @staticmethod
+    def _json_escape_char(char: str) -> str:
+        code_point = ord(char)
+        if code_point <= 0xFFFF:
+            return f"\\u{code_point:04x}"
+        code_point -= 0x10000
+        high = 0xD800 + (code_point >> 10)
+        low = 0xDC00 + (code_point & 0x3FF)
+        return f"\\u{high:04x}\\u{low:04x}"
+
+    def test_format_character_separators_do_not_hide_host_paths(self) -> None:
+        # Use a broad prefix path (not high-confidence) so this test exercises
+        # the URL-span terminator, not the always-on host-file patterns.
+        for label, separator in self._FORMAT_SEPARATORS.items():
+            for path in ("/tmp/alice-private", "/etc/passwd",
+                         "/home/alice"):
+                value = f"https://example.com/x{separator}{path}"
+                with self.subTest(separator=label, path=path):
+                    self.assertTrue(scan_manifest({"value": value}),
+                                    msg=f"not detected: {label} {path}")
+
+    def test_json_escaped_format_characters_do_not_hide_host_paths(self) -> None:
+        for label, separator in self._FORMAT_SEPARATORS.items():
+            escaped = self._json_escape_char(separator)
+            value = f"https://example.com/x{escaped}/tmp/alice-private"
+            with self.subTest(separator=label, escape=escaped):
+                self.assertTrue(scan_manifest({"value": value}),
+                                msg=f"not detected: {label} {escaped}")
+
+    def test_format_character_separators_abort_a_real_build(self) -> None:
+        # One real build per code point proves the row-level scanner sees the
+        # path after the invisible character, not just the manifest scan.
+        for label, separator in self._FORMAT_SEPARATORS.items():
+            with self.subTest(separator=label):
+                self._build_aborts_with_note(
+                    f"https://example.com/x{separator}/tmp/alice-private",
+                    f"format-{label}")
+
+    def test_json_escaped_format_characters_abort_a_real_build(self) -> None:
+        for label, separator in self._FORMAT_SEPARATORS.items():
+            escaped = self._json_escape_char(separator)
+            with self.subTest(separator=label):
+                self._build_aborts_with_note(
+                    f"https://example.com/x{escaped}/tmp/alice-private",
+                    f"format-escaped-{label}")
+
+    @staticmethod
+    def _nested_escape(base: str, depth: int) -> str:
+        """Nest ``base`` through ``depth`` levels of JSON escaping."""
+        text = base
+        for _ in range(depth - 1):
+            text = text.replace("\\", "\\\\")
+        return text
+
+    def test_json_escape_depths_do_not_hide_host_paths(self) -> None:
+        # Depth 1 is ``\n``; each further level escapes the preceding
+        # backslashes.  Use non-high-confidence prefixes so the assertion
+        # depends on escape expansion and span termination, not the
+        # always-on host-file patterns.
+        for base_label, base in (("newline", "\n"), ("tab", "\t"),
+                                 ("carriage-return", "\r"),
+                                 ("unicode-newline", "\\u000a")):
+            for depth in range(1, 13):
+                escaped = self._nested_escape(base, depth)
+                for path in ("/tmp/alice-private", "/var/log/private"):
+                    value = f"https://example.com/x{escaped}{path}"
+                    with self.subTest(base=base_label, depth=depth,
+                                      path=path):
+                        self.assertTrue(scan_manifest({"value": value}),
+                                        msg=(f"not detected: {base_label} "
+                                             f"depth {depth} {path}"))
+
+    def test_json_escape_depths_abort_a_real_build(self) -> None:
+        for depth in range(1, 13):
+            escaped = self._nested_escape("\n", depth)
+            with self.subTest(depth=depth):
+                self._build_aborts_with_note(
+                    f"https://example.com/x{escaped}/tmp/alice-private",
+                    f"depth-{depth}")
+
+    def test_residual_escape_sequences_act_as_delimiters(self) -> None:
+        # Past the bounded fixpoint, or for non-JSON ``\xNN`` escapes, the
+        # normalized scan copy treats the escape as whitespace so the path is
+        # still seen.
+        deep = self._nested_escape("\n", 20)
+        for value in (f"https://example.com/x{deep}/tmp/alice-private",
+                      r"https://example.com/x\x0a/tmp/alice-private"):
+            with self.subTest(value=value[:40]):
+                self.assertTrue(scan_manifest({"value": value}),
+                                msg=f"not detected: {value[:80]!r}")
+
+    def test_visible_unicode_url_paths_still_publish(self) -> None:
+        # Only invisible/separator categories terminate a span.  Visible
+        # letters, numbers, punctuation, symbols and non-variation marks are
+        # valid URL path code points and must not be truncated.
+        for url in ("https://example.com/café/naïve?file=/tmp/x",
+                    "https://example.com/日本語?file=/tmp/x",
+                    "https://example.com/русский?file=/tmp/x",
+                    "https://example.com/emoji/😀?file=/tmp/x",
+                    "https://example.com/combining/é?file=/tmp/x",
+                    "https://example.com/symbol/†§¶?file=/tmp/x"):
+            with self.subTest(url=url):
+                self.assertFalse(scan_manifest({"value": url}),
+                                 msg=f"false positive: {url}")
+
     def test_json_escaped_host_paths_are_detected_in_manifest(self) -> None:
         # Raw (literal backslash) escapes, as they appear inside a canonical
         # manifest string or a note that stores the escape text itself.
@@ -625,9 +792,9 @@ class SnapshotTests(unittest.TestCase):
         urls = (
             "https://example.com/search?q=alpha,beta&file=/tmp/x",
             "https://en.wikipedia.org/wiki/Foo,_bar?file=/tmp/x",
-            "https://example.com/a;jsessionid=abc?file=/var/lib/foo",
+            "https://example.com/a;jsessionid=abc?file=/tmp/x",
             "https://example.com/a,b;c?file=/opt/foo",
-            "https://example.com/list?items=1,2,3&path=/Users/alice",
+            "https://example.com/list?items=1,2,3&path=/tmp/alice",
             "https://example.com/a,b",
             "https://example.com/a;b",
             "https://example.com/a|b",
@@ -663,8 +830,8 @@ class SnapshotTests(unittest.TestCase):
         store.add_note(
             session_id=self.ids["session"],
             text=("Sources: https://example.com/path?file=/tmp/x "
-                  "https://example.com/Users/alice "
-                  "https://example.com/home/alice "
+                  "https://example.com/data/paper.pdf "
+                  "https://example.com/path?next=/home "
                   "https://example.com/?q=C:%5CUsers%5Calice"))
         store.close()
         result = self._build("url-paths")

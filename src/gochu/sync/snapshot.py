@@ -17,6 +17,7 @@ import re
 import shutil
 import sqlite3
 import stat as stat_mod
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -95,6 +96,24 @@ _DENY_PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
     ("absolute-windows-path", re.compile(
         rb"(?i)(?:^|[^A-Za-z0-9_])[A-Za-z]:[\\/]",
         re.MULTILINE)),
+    # High-confidence host paths abort even inside an http(s) URL span.  A
+    # search-result URL may legitimately contain a path that looks like
+    # ``/tmp/x`` (kept URL-scoped), but these locations are specific enough
+    # that a real publication has no reason to carry them, whether they appear
+    # as prose or inside a URL path/query.  Prefer flagging over publishing.
+    # ``/home/<user>`` and ``/Users/<user>`` require a user segment; a bare
+    # ``/home`` or ``/home/`` directory reference stays ordinary URL text.
+    ("high-confidence-host-file", re.compile(
+        rb"/etc/(?:passwd|shadow|hosts|group)(?![A-Za-z0-9_-])")),
+    ("high-confidence-home-path", re.compile(
+        rb"/home/[A-Za-z0-9._~%+-]+")),
+    ("high-confidence-user-path", re.compile(
+        rb"/Users/[A-Za-z0-9._~%+-]+")),
+    ("high-confidence-root-path", re.compile(rb"/root/")),
+    ("high-confidence-proc-path", re.compile(
+        rb"/proc/(?:self|[0-9]+)(?![A-Za-z0-9_])")),
+    ("high-confidence-run-path", re.compile(rb"/run/")),
+    ("high-confidence-var-lib-path", re.compile(rb"/var/lib/")),
     ("api-token-file", re.compile(rb"api\.token")),
     ("private-key", re.compile(
         rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")),
@@ -136,10 +155,12 @@ _HOST_PREFIXES = ("/home/", "/Users/", "/root/", "/tmp/", "/var/", "/opt/",
                   "/run/", "/sbin/", "/bin/")
 _WINDOWS_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _HTTP_URL_RE = re.compile(r"(?i)^\s*https?://")
-# Host-path patterns are only meaningful for prose and path fields.  In a
+# Broad host-path patterns are only meaningful for prose and path fields.  In a
 # legitimate search-result URL a path or query component can look exactly like
-# an absolute host path (``?file=/tmp/x``, ``/Users/alice``), which must not
-# abort publication.  Credential patterns above stay active inside URLs.
+# an absolute host path (``?file=/tmp/x``), which must not abort publication.
+# The ``high-confidence-*`` patterns above are deliberately *not* in this set:
+# credential patterns and those specific host locations stay active everywhere,
+# including inside URL path/query text.  Prefer flagging over publishing.
 _URL_SCOPED_PATTERNS = frozenset({
     "absolute-home-path", "absolute-user-path", "absolute-host-path",
     "absolute-windows-path",
@@ -178,7 +199,15 @@ _URL_OPENERS = frozenset(b"([{")
 _URL_CLOSERS = {ord(")"): ord("("), ord("]"): ord("["), ord("}"): ord("{")}
 _HOST_PREFIX_BYTES = tuple(prefix.encode("ascii") for prefix in _HOST_PREFIXES)
 _WINDOWS_ABS_BYTES_RE = re.compile(rb"(?i)[A-Za-z]:[\\/]")
-_ZERO_WIDTH_FORMAT = frozenset((0x200B, 0x200C, 0x200D, 0xFEFF))
+# Unicode variation selectors are category Mn (nonspacing marks), not Cf, but
+# they are invisible modifiers that must not be allowed to extend a URL span.
+_VARIATION_SELECTOR_RANGES = ((0xFE00, 0xFE0F), (0xE0100, 0xE01EF))
+# Invisible/separator code point categories that cannot be URL text.  Cf covers
+# SOFT HYPHEN, Arabic letter mark, the bidi embedding/isolate controls, word
+# joiner and the like; Cc covers C0/C1 controls; Zs/Zl/Zp cover Unicode
+# whitespace/separators.  Visible categories (letters, numbers, punctuation,
+# symbols, marks) are valid URL path code points and are never truncated here.
+_SPAN_TERMINATOR_CATEGORIES = frozenset(("Cf", "Cc", "Zs", "Zl", "Zp"))
 # Bytes that end a contiguous URL token when deciding whether punctuation is
 # part of the URL or a separator.  Backslash is deliberately absent so a
 # JSON-escaped Windows path (``,C:\Users``) is still recognised across it.
@@ -213,11 +242,21 @@ def _utf8_codepoint_at(text: bytes, index: int) -> tuple[int | None, int]:
 
 
 def _is_span_terminator(code_point: int) -> bool:
-    """Whether a code point cannot be URL text in this context."""
-    return (code_point < 0x20 or code_point == 0x7F
-            or 0x80 <= code_point <= 0x9F
-            or code_point in _ZERO_WIDTH_FORMAT
-            or chr(code_point).isspace())
+    """Whether a code point cannot be URL text in this context.
+
+    The category-based check is exhaustive by construction: every Unicode
+    format character, control character and separator ends a span, so adding a
+    new invisible code point cannot reopen the bypass.  Visible letters,
+    numbers, punctuation, symbols and (other) marks remain URL text, including
+    all non-ASCII path code points.  Variation selectors are treated as
+    terminators because they are invisible modifiers even though they are
+    category Mn.
+    """
+    for low, high in _VARIATION_SELECTOR_RANGES:
+        if low <= code_point <= high:
+            return True
+    return (unicodedata.category(chr(code_point))
+            in _SPAN_TERMINATOR_CATEGORIES)
 
 
 def _token_remainder(data: bytes, start: int) -> bytes:
@@ -987,6 +1026,17 @@ _JSON_SIMPLE_ESCAPES = {
 }
 _HEX4_RE = re.compile(rb"^[0-9A-Fa-f]{4}$")
 _MAX_JSON_DECODE_BYTES = 4 * 1024 * 1024
+# Canonical JSON serialization adds one escape level to a value, so a payload
+# nested N times as escape text needs N+1 passes.  The bound is well above the
+# depths a well-formed manifest can produce while still cheap to evaluate.
+_MAX_JSON_UNESCAPE_PASSES = 16
+# Escape sequences that survive the bounded fixpoint (deeply nested escapes, or
+# non-JSON ``\xNN`` escapes that ``_json_unescape`` deliberately leaves alone).
+# In the normalized scan copy each is replaced by whitespace so it acts as a
+# delimiter and a following host path cannot hide behind the escape's trailing
+# letter (``...\\n/etc/passwd`` where the ``n`` is a word byte).
+_RESIDUAL_ESCAPE_RE = re.compile(
+    rb"\\(?:[nrtbf]|u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2})")
 
 
 def _json_unescape(data: bytes) -> bytes | None:
@@ -1044,6 +1094,30 @@ def _json_unescape(data: bytes) -> bytes | None:
     return bytes(out) if changed else None
 
 
+def _expand_json_candidates(seed: bytes, add) -> None:
+    """Expand JSON escapes from ``seed`` to a bounded fixpoint.
+
+    Each pass removes one level of escape nesting.  Canonical JSON
+    serialization adds one level, so a value escaped N times is handled in
+    N+1 passes; the bound of 16 covers the 1-12 depth range plus serialization
+    and leaves adversarial headroom.  When the bound is reached while escapes
+    remain, a normalized copy replaces every residual escape sequence with a
+    space: this keeps the following text visible to the path patterns instead
+    of letting the escape's trailing letter (the ``n`` in ``\\n``) act as a
+    word byte that hides ``/etc/passwd``.  All forms are scanned.
+    """
+    current = seed
+    for _ in range(_MAX_JSON_UNESCAPE_PASSES):
+        expanded = _json_unescape(current)
+        if expanded is None:
+            break
+        add(expanded)
+        current = expanded
+    normalized = _RESIDUAL_ESCAPE_RE.sub(b" ", current)
+    if normalized != current:
+        add(normalized)
+
+
 def _decoded_candidates(data: bytes) -> list[bytes]:
     """Return the original bytes plus bounded percent/base64/JSON decodings."""
     candidates: list[bytes] = [data]
@@ -1063,18 +1137,10 @@ def _decoded_candidates(data: bytes) -> list[bytes]:
         add(decoded)
         current = decoded
     # JSON escapes are expanded after percent-decoding so that either encoding
-    # order (``\\n`` directly, or ``%5Cn`` first) is covered.  Up to three
-    # passes also catch a literal escape in a value that canonical manifest
-    # serialization escaped again (``\\u000a`` -> ``\u000a`` -> newline).
-    # Scan raw and every decoded form.
+    # order (``\\n`` directly, or ``%5Cn`` first) is covered, from every raw and
+    # percent-decoded form.  Scan raw and every decoded form.
     for candidate in list(candidates):
-        current_candidate = candidate
-        for _ in range(3):
-            expanded = _json_unescape(current_candidate)
-            if expanded is None:
-                break
-            add(expanded)
-            current_candidate = expanded
+        _expand_json_candidates(candidate, add)
     found = 0
     for match in _BASE64_BLOB_RE.finditer(data):
         if found >= _MAX_BASE64_CANDIDATES:
@@ -1094,13 +1160,7 @@ def _decoded_candidates(data: bytes) -> list[bytes]:
         if printable < len(decoded) * 0.85:
             continue
         add(decoded)
-        current_candidate = decoded
-        for _ in range(3):
-            expanded = _json_unescape(current_candidate)
-            if expanded is None:
-                break
-            add(expanded)
-            current_candidate = expanded
+        _expand_json_candidates(decoded, add)
         found += 1
     return candidates
 
