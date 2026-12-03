@@ -431,6 +431,48 @@ class SnapshotTests(unittest.TestCase):
                 self.assertTrue(scan_manifest({"value": value}),
                                 msg=f"not detected: {value!r}")
 
+    def test_url_punctuation_does_not_hide_host_paths(self) -> None:
+        # Punctuation that is not URL text may separate a URL from a real host
+        # path.  The URL span must not swallow the path across the delimiter.
+        delimiters = (")", ",", ";", "|", "]", "}", '"', "'", ">",
+                      "\xa0", "\u2003", "%29", "%C2%A0", "%20")
+        paths = ("/home/alice/private", "/Users/alice/secret", "/etc/passwd")
+        for delimiter in delimiters:
+            for path in paths:
+                value = f"https://example.com/x{delimiter}{path}"
+                with self.subTest(delimiter=delimiter, path=path):
+                    self.assertTrue(scan_manifest({"value": value}),
+                                    msg=f"not detected: {value!r}")
+        # A literal newline is JSON-escaped to ``\n`` in the canonical manifest,
+        # so it is covered here with the unconditional home/user prefixes.
+        for path in ("/home/alice/private", "/Users/alice/secret"):
+            value = f"https://example.com/x\n{path}"
+            with self.subTest(delimiter="\\n", path=path):
+                self.assertTrue(scan_manifest({"value": value}),
+                                msg=f"not detected: {value!r}")
+
+    def test_unmatched_url_bracket_does_not_hide_host_paths(self) -> None:
+        # An opener with no matching closer makes the URL boundary ambiguous;
+        # prefer flagging the following host path over publishing it.
+        for value in ("https://example.com/x(/home/alice",
+                      "https://example.com/x[/Users/alice",
+                      "https://example.com/x{/etc/passwd"):
+            with self.subTest(value=value):
+                self.assertTrue(scan_manifest({"value": value}),
+                                msg=f"not detected: {value!r}")
+
+    def test_balanced_url_brackets_still_publish(self) -> None:
+        # Parenthesised path components are common (for example Wikipedia).
+        for url in ("https://en.wikipedia.org/wiki/Foo_(bar)",
+                    "https://en.wikipedia.org/wiki/Foo_(bar)?file=/tmp/x",
+                    "https://example.com/wiki/File_(data)/home/alice",
+                    "https://example.com/a[b]",
+                    "https://example.com/a{b}",
+                    "see https://en.wikipedia.org/wiki/Foo_(bar) for details"):
+            with self.subTest(url=url):
+                self.assertFalse(scan_manifest({"value": url}),
+                                 msg=f"false positive: {url}")
+
     def test_url_host_path_components_publish_cleanly(self) -> None:
         store = Store(self.paths)
         store.migrate()
@@ -453,6 +495,19 @@ class SnapshotTests(unittest.TestCase):
         store.close()
         with self.assertRaises(SanitizationError) as caught:
             self._build("url-credential")
+        self.assertTrue(any("notes.text" in hit["location"]
+                            for hit in caught.exception.hits),
+                        msg=json.dumps(caught.exception.hits))
+
+    def test_url_punctuation_bypass_aborts_snapshot(self) -> None:
+        store = Store(self.paths)
+        store.migrate()
+        store.add_note(
+            session_id=self.ids["session"],
+            text="leak https://example.com/x)/home/alice")
+        store.close()
+        with self.assertRaises(SanitizationError) as caught:
+            self._build("url-punctuation")
         self.assertTrue(any("notes.text" in hit["location"]
                             for hit in caught.exception.hits),
                         msg=json.dumps(caught.exception.hits))

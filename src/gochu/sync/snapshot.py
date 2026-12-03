@@ -84,12 +84,16 @@ _DENY_PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
     ("absolute-user-path", re.compile(rb"/Users/")),
     # Keep this prefix list aligned with ``_HOST_PREFIXES`` and docs/SYNC.md so
     # the scrubber and the denylist cannot drift apart.
+    # A path prefix must start a token: start of line, or any non-word byte.
+    # This includes punctuation such as ``)`` and ``|`` and multi-byte Unicode
+    # whitespace (for example NBSP), so a host path following a URL delimiter
+    # is still matched rather than being hidden by the URL span.
     ("absolute-host-path", re.compile(
-        rb"(?:^|[\s\"'=(;,\[\]{}<>])/"
+        rb"(?:^|[^A-Za-z0-9_])/"
         rb"(?:etc|usr|root|proc|run|sbin|bin|tmp|var|opt|srv|mnt|data)/",
         re.MULTILINE)),
     ("absolute-windows-path", re.compile(
-        rb"(?i)(?:^|[\s\"'=(;,\[\]{}<>])[A-Za-z]:[\\/]",
+        rb"(?i)(?:^|[^A-Za-z0-9_])[A-Za-z]:[\\/]",
         re.MULTILINE)),
     ("api-token-file", re.compile(rb"api\.token")),
     ("private-key", re.compile(
@@ -147,6 +151,61 @@ _URL_SCOPED_PATTERNS = frozenset({
 # a following real host path; a decoded Windows path such as ``C:\Users`` still
 # has its drive letter inside the (truncated) URL span.
 _URL_SPAN_RE = re.compile(rb"(?i)https?://[^\x00-\x20\"'<>`\\]+")
+
+# Beyond the broad regex, a URL span must not swallow prose or a host path that
+# merely follows the URL.  These bytes are not valid unescaped URL text in this
+# context, so they terminate the span before the delimiter:
+#   * ``,``, ``;`` and ``|`` are hard terminators (a published host path often
+#     follows a sentence or list punctuation).
+#   * A closing ``)``/``]``/``}`` stays in the URL only when it closes a bracket
+#     opened inside the same URL.  A balanced pair inside a path (Wikipedia's
+#     ``Foo_(bar)``) is legitimate; an unmatched closer ends the span, and an
+#     unclosed opener makes the span end there too so the host-path scan can see
+#     the remaining text (conservatively prefer flagging over publishing).
+#   * Unicode whitespace (starting with NBSP) is not treated as URL text.
+_URL_HARD_TERMINATORS = frozenset(b",;|")
+_URL_OPENERS = frozenset(b"([{")
+_URL_CLOSERS = {ord(")"): ord("("), ord("]"): ord("["), ord("}"): ord("{")}
+_URL_UNICODE_WHITESPACE = (
+    b"\xc2\x85",          # U+0085 NEXT LINE
+    b"\xc2\xa0",          # U+00A0 NO-BREAK SPACE
+    b"\xe2\x80\x80", b"\xe2\x80\x81", b"\xe2\x80\x82", b"\xe2\x80\x83",
+    b"\xe2\x80\x84", b"\xe2\x80\x85", b"\xe2\x80\x86", b"\xe2\x80\x87",
+    b"\xe2\x80\x88", b"\xe2\x80\x89", b"\xe2\x80\x8a",  # U+2000..U+200A
+    b"\xe2\x80\xaf",      # U+202F NARROW NO-BREAK SPACE
+    b"\xe2\x81\x9f",      # U+205F MEDIUM MATHEMATICAL SPACE
+    b"\xe3\x80\x80",      # U+3000 IDEOGRAPHIC SPACE
+)
+
+
+def _url_span_end(match: re.Match[bytes]) -> int:
+    """Return the end offset of the valid URL prefix in a broad match."""
+    text = match.group(0)
+    stack: list[tuple[int, int]] = []  # (opener byte, offset in text)
+    index = 0
+    length = len(text)
+    while index < length:
+        byte = text[index]
+        if byte in _URL_HARD_TERMINATORS:
+            return match.start() + index
+        if byte in _URL_OPENERS:
+            stack.append((byte, index))
+        elif byte in _URL_CLOSERS:
+            if not stack or stack[-1][0] != _URL_CLOSERS[byte]:
+                # Unmatched closer: the URL ends before it, exposing whatever
+                # follows (for example ``.../x)/home/alice``).
+                return match.start() + index
+            stack.pop()
+        elif byte >= 0x80:
+            for sequence in _URL_UNICODE_WHITESPACE:
+                if text.startswith(sequence, index):
+                    return match.start() + index
+        index += 1
+    if stack:
+        # An unclosed opener makes the boundary ambiguous; end at the first
+        # unmatched opener so a following host path is still scanned.
+        return match.start() + stack[0][1]
+    return match.end()
 
 # Bounded decoding before pattern matching: secrets are frequently
 # percent-encoded in URLs or base64-encoded in headers and payloads.  Decoding
@@ -855,7 +914,7 @@ def _decoded_candidates(data: bytes) -> list[bytes]:
 
 
 def _url_spans(candidate: bytes) -> list[tuple[int, int]]:
-    return [(match.start(), match.end())
+    return [(match.start(), _url_span_end(match))
             for match in _URL_SPAN_RE.finditer(candidate)]
 
 
