@@ -25,6 +25,7 @@ is refused.
 from __future__ import annotations
 
 import ast
+import contextvars
 import logging
 import math
 import os
@@ -36,9 +37,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from . import util
 
@@ -438,16 +440,54 @@ def disk_usage_bytes(path: Path) -> int:
     return total
 
 
-def _disk_budget_bytes(cfg: dict[str, Any]) -> int:
+# Per-run override for the lab growth budget.  The tool layer sets this around
+# every model-triggered run to the session's *remaining* write budget, so a
+# sandbox run can never grow the lab by more than the bytes the session may
+# still write.  ``None`` means "no override"; ``0`` means "no growth allowed".
+_RUN_GROWTH_CAP: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "gochu_sandbox_run_growth_cap", default=None)
+
+
+@contextmanager
+def growth_cap(limit_bytes: int | None) -> Iterator[None]:
+    """Bound lab growth for sandbox runs in this context to *limit_bytes*.
+
+    The cap applies to every :func:`run` call in the context, including calls
+    made indirectly (for example the compute world), and takes precedence over
+    the static ``dir_mib`` setting when it is smaller.  A zero cap still
+    enforces "no growth"; only ``None`` disables the override.
+    """
+    token = _RUN_GROWTH_CAP.set(
+        None if limit_bytes is None else max(0, int(limit_bytes)))
+    try:
+        yield
+    finally:
+        _RUN_GROWTH_CAP.reset(token)
+
+
+def _disk_budget_bytes(cfg: dict[str, Any]) -> int | None:
+    """Resolve the lab growth budget in bytes (``None`` disables the check)."""
     value = util.coerce_int(cfg.get("dir_mib"), 0)
-    return max(0, value or 0) * MIB
+    static = max(0, value or 0) * MIB
+    cap = _RUN_GROWTH_CAP.get()
+    if cap is None:
+        return static or None
+    cap = max(0, int(cap))
+    # A dynamic session cap narrows (never widens) the static per-run budget.
+    return cap if static == 0 else min(static, cap)
 
 
-def _disk_over_budget(lab: Path, baseline: int, budget: int) -> bool:
-    """Growth since *baseline* exceeds *budget* (0 disables the check)."""
-    if budget <= 0:
+def _disk_over_budget(lab: Path, baseline: int, budget: int | None) -> bool:
+    """Growth since *baseline* exceeds *budget* (``None`` disables the check)."""
+    if budget is None:
         return False
     return disk_usage_bytes(lab) - baseline > budget
+
+
+def _format_bytes(value: int) -> str:
+    if value and value % MIB == 0:
+        return f"{value // MIB} MiB"
+    return f"{value} bytes"
 
 
 # ------------------------------------------------------------------- classify
@@ -573,7 +613,7 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
     err_path = Path(err_name)
 
     disk_budget = _disk_budget_bytes(cfg)
-    disk_baseline = disk_usage_bytes(lab) if disk_budget else 0
+    disk_baseline = disk_usage_bytes(lab) if disk_budget is not None else 0
     disk_exceeded = False
 
     child_env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp"}
@@ -687,7 +727,8 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
             "memory": f"memory limit {limits['memory_mib']} MiB exceeded",
             "cpu": f"CPU time limit {limits['cpu_seconds']}s exceeded",
             "tasks": f"process limit {limits['tasks']} exceeded",
-            "disk": f"disk growth budget {disk_budget // MIB} MiB exceeded",
+            "disk": (f"disk growth budget {_format_bytes(disk_budget)} "
+                     "exceeded"),
         }.get(hit, hit)
         message = f"gochu sandbox: run terminated by {detail}"
         logger.error("%s (exit_code=%s, wall=%.2fs)", message, exit_code, wall)

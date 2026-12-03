@@ -88,6 +88,38 @@ def _cgroup_available() -> bool:
     return sandbox._systemd_scope_available()
 
 
+class DiskBudgetTests(unittest.TestCase):
+    """Dynamic per-run growth caps (no sandbox execution required)."""
+
+    def test_static_budget_is_used_without_a_dynamic_cap(self):
+        self.assertEqual(sandbox._disk_budget_bytes({"dir_mib": 200}),
+                         200 * sandbox.MIB)
+        self.assertIsNone(sandbox._disk_budget_bytes({"dir_mib": 0}))
+        self.assertIsNone(sandbox._disk_budget_bytes({}))
+
+    def test_dynamic_cap_narrows_static_budget_and_handles_zero(self):
+        cfg = {"dir_mib": 200}
+        with sandbox.growth_cap(12345):
+            self.assertEqual(sandbox._disk_budget_bytes(cfg), 12345)
+        with sandbox.growth_cap(sandbox.MIB * 400):
+            # A dynamic cap never widens the configured static bound.
+            self.assertEqual(sandbox._disk_budget_bytes(cfg), 200 * sandbox.MIB)
+        with sandbox.growth_cap(0):
+            # Zero means "no growth allowed", not "check disabled".
+            self.assertEqual(sandbox._disk_budget_bytes(cfg), 0)
+            self.assertEqual(sandbox._disk_budget_bytes({"dir_mib": 0}), 0)
+        # The override does not leak past the context.
+        self.assertEqual(sandbox._disk_budget_bytes(cfg), 200 * sandbox.MIB)
+        self.assertIsNone(sandbox._disk_budget_bytes({"dir_mib": 0}))
+
+    def test_nested_caps_are_restored(self):
+        cfg = {"dir_mib": 200}
+        with sandbox.growth_cap(5000):
+            with sandbox.growth_cap(2000):
+                self.assertEqual(sandbox._disk_budget_bytes(cfg), 2000)
+            self.assertEqual(sandbox._disk_budget_bytes(cfg), 5000)
+
+
 @unittest.skipUnless(sandbox.available(), "bubblewrap is not installed")
 @unittest.skipUnless(sandbox.resource is not None,
                      "kernel resource limits are not available on this platform")
@@ -369,6 +401,27 @@ class SandboxTests(unittest.TestCase):
         self.assertTrue((self.paths.lab / "quick.bin").exists(),
                         "disk cleanup must not delete run outputs")
         self.assertIn("disk growth budget", result.stderr)
+
+    def test_dynamic_growth_cap_bounds_run_below_static_budget(self):
+        # A session's remaining write budget narrows the static dir_mib for
+        # this run only.  The growth poller must kill the writer near the
+        # dynamic cap instead of letting it reach the static one.
+        cfg = dict(self.cfg, dir_mib=200)
+        script = (
+            "f = open('/lab/grow.bin', 'wb')\n"
+            "import time\n"
+            "for _ in range(1000):\n"
+            "    f.write(b'x' * (64 * 1024)); f.flush(); time.sleep(0.1)\n"
+        )
+        cap = 1024 * 1024
+        with sandbox.growth_cap(cap):
+            result = sandbox.run([PY, "-I", "-c", script],
+                                 lab=self.paths.lab, cfg=cfg, timeout_s=15)
+        self.assertEqual(result.limit_hit, "disk", result)
+        size = (self.paths.lab / "grow.bin").stat().st_size
+        # Kill happens within a couple of poll intervals; nowhere near 200 MiB.
+        self.assertGreaterEqual(size, cap)
+        self.assertLess(size, 8 * 1024 * 1024, size)
 
     def test_canary_planted_probe_symlink_does_not_touch_host(self):
         # Regression: the canary used to write CANARY_SCRIPT to the fixed lab
