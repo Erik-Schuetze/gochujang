@@ -83,7 +83,7 @@ user_agent = "gochu/0.1 (+https://gochu.erik-schuetze.dev)"
 # Harness-side random sampling of public material.  Sampling happens outside
 # the model; the result is recorded as an observation with provenance.
 enabled = true
-sources = ["wikipedia"]
+sources = ["wikipedia", "openalex"]
 timeout_s = 20
 max_bytes = 1048576
 max_text_bytes = 12000

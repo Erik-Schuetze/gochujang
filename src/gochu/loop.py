@@ -671,12 +671,45 @@ class SessionRunner:
         else:
             try:
                 obs = self.registry.observe("discover", "random", {})
+                # Persist the harness sample with the same provenance fields a
+                # model-facing discovery observation carries.  The sample is
+                # harness-produced: the model never supplies the source, query,
+                # or content, and it is never relabelled as synthetic.
+                retrieved_at = obs.retrieved_at or util.now_iso()
+                sources = [dict(item) for item in (obs.sources or [])
+                           if isinstance(item, dict)]
+                provenance = dict(obs.provenance) if isinstance(obs.provenance, dict) else {}
+                provider = (obs.action_params or {}).get("source")
+                for key, value in {
+                    "world": obs.world,
+                    "action": obs.action,
+                    "source": obs.source,
+                    "provider": provider,
+                    "trust": obs.trust,
+                    "requested_url": obs.requested_url,
+                    "final_url": obs.final_url,
+                    "retrieved_at": retrieved_at,
+                    "http_status": obs.http_status,
+                    "content_type": obs.content_type,
+                    "raw_sha256": obs.raw_sha256,
+                }.items():
+                    if value is not None:
+                        provenance.setdefault(key, value)
+                if sources:
+                    provenance.setdefault("sources", sources)
                 oid = self.store.add_observation(
                     session_id=self.session_id, world=obs.world, action=obs.action,
                     action_json=obs.action_params, content=obs.content,
                     features=obs.features, noise_estimate=obs.noise_estimate,
                     is_heldout=obs.is_heldout, source=obs.source, trust=obs.trust,
+                    requested_url=obs.requested_url, final_url=obs.final_url,
+                    retrieved_at=retrieved_at, http_status=obs.http_status,
+                    content_type=obs.content_type, raw_sha256=obs.raw_sha256,
+                    provenance=provenance,
                 )
+                if sources:
+                    self.store.add_observation_sources(oid, sources)
+                self._record_discovery_sample(oid, obs, provider, retrieved_at)
                 if self.session_id:
                     self.store.next_step(self.session_id, "harness", "discovery_sample",
                                          "completed", {"observation_id": oid,
@@ -699,6 +732,36 @@ class SessionRunner:
                 "an assignment. This session does not start from prior "
                 "observations.\n\n"
                 + sample)
+
+    def _record_discovery_sample(self, oid: str, obs: Any,
+                                 provider: str | None,
+                                 retrieved_at: str) -> None:
+        """Link the harness-sampled observation to the session context.
+
+        The session's ``config_json.context`` blob is the durable description
+        of how this context was assembled.  Recording the observation id and
+        source there lets later analysis distinguish a harness-injected wander
+        sample from a model-requested discovery call without parsing prose.
+        """
+        if not self.session_id:
+            return
+        session = self.store.get_session(self.session_id) or {}
+        config = util.loads(session.get("config_json"), {})
+        if not isinstance(config, dict):
+            config = {}
+        context = config.get("context")
+        context = dict(context) if isinstance(context, dict) else {}
+        context["discovery_sample"] = {
+            "observation_id": oid,
+            "source": obs.source,
+            "provider": provider,
+            "world": obs.world,
+            "action": obs.action,
+            "final_url": obs.final_url,
+            "retrieved_at": retrieved_at,
+        }
+        config["context"] = context
+        self.store.update_session(self.session_id, config_json=util.dumps(config))
 
     def _write_observation_export(self) -> str | None:
         """Write a machine-readable copy of recent observations into /lab/in.

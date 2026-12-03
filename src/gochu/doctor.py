@@ -8,11 +8,10 @@ import shutil
 import socket
 import subprocess
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import sandbox, util
+from . import net, sandbox, util
 from .server import ServerManager, port_free, vram_used_mib
 
 
@@ -120,9 +119,15 @@ def run_doctor(paths, cfg, *, include_network: bool = True,
         url = str(web.get("searxng", "")).rstrip("/") + "/search?" + \
             urllib.parse.urlencode({"q": "test", "format": "json"})
         try:
-            with urllib.request.urlopen(url, timeout=8) as resp:
-                ok = resp.status == 200
-            checks.append(_check("web_search", ok, {"searxng": web.get("searxng")},
+            # Use the same hardened network core as the web world rather than
+            # urllib.  A diagnostic must not be a second, laxer web path.
+            policy = net.HttpPolicy.from_config(
+                web, connect_timeout=8.0, read_timeout=8.0)
+            result = net.fetch(url, policy)
+            ok = result.http_status == 200
+            checks.append(_check("web_search", ok,
+                                 {"searxng": web.get("searxng"),
+                                  "http_status": result.http_status},
                                  required=False))
         except Exception as exc:
             checks.append(_check("web_search", False,

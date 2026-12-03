@@ -98,7 +98,7 @@ DEFAULTS: dict[str, Any] = {
         # Harness-side sampling of public material.  The model never supplies a
         # query or a random seed; the harness samples and records the result.
         "enabled": True,
-        "sources": ["wikipedia"],
+        "sources": ["wikipedia", "openalex"],
         "timeout_s": 20,
         "max_bytes": 1024 * 1024,
         "max_text_bytes": 12000,

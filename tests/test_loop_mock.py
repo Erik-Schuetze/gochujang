@@ -451,6 +451,8 @@ class ConfigContractTests(unittest.TestCase):
         self.assertEqual(cfg.get("web.user_agent"),
                          "gochu/0.1 (+https://gochu.erik-schuetze.dev)")
         self.assertFalse(cfg.get("synthetic.available_in_open"))
+        # Harness discovery samples may use either supported provider.
+        self.assertEqual(cfg.get("discovery.sources"), ["wikipedia", "openalex"])
         # Dead config removed rather than left as a knob that does nothing.
         self.assertIsNone(cfg.get("session.wander_every_sessions"))
 
@@ -641,6 +643,74 @@ class WebPolicyTests(unittest.TestCase):
         self.assertEqual(count, 0)
         brief = backend.calls[0]["messages"][1]["content"]
         self.assertIn("disabled", brief.lower())
+
+    def test_wander_sample_persists_full_provenance_and_session_link(self):
+        """The harness-injected sample is a real observation, not model output."""
+
+        class ProvenanceDiscovery:
+            name = "discover"
+            description = "fake discovery with provenance"
+            trust = "external"
+
+            def actions(self):
+                return [{"name": "random", "params": {}}]
+
+            def observe(self, action, params=None, *, heldout=False):
+                return Observation(
+                    world="discover", action="random",
+                    content="A harness-sampled OpenAlex abstract.",
+                    features={"text_chars": 36, "source": "openalex"},
+                    source="https://example.org/work/1", trust="external",
+                    action_params={"source": "openalex"},
+                    requested_url="https://api.openalex.org/works?sample=1",
+                    final_url="https://example.org/work/1",
+                    retrieved_at="2026-12-03T00:00:00+00:00",
+                    http_status=200, content_type="application/json",
+                    raw_sha256="a" * 64,
+                    provenance={"source": "openalex", "label": "OpenAlex",
+                                "work_id": "https://openalex.org/W1"},
+                    sources=[{"rank": 1, "url": "https://example.org/work/1",
+                              "title": "A sampled work", "engine": "openalex",
+                              "retrieved_at": "2026-12-03T00:00:00+00:00"}],
+                )
+
+        self.registry.worlds["discover"] = ProvenanceDiscovery()
+        runner, _ = self._runner([
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "done"}}]},
+        ], mode="wander")
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+
+        row = self.store.one("SELECT * FROM observations WHERE world='discover'")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["session_id"], result["session_id"])
+        self.assertEqual(row["requested_url"], "https://api.openalex.org/works?sample=1")
+        self.assertEqual(row["final_url"], "https://example.org/work/1")
+        self.assertEqual(row["retrieved_at"], "2026-12-03T00:00:00+00:00")
+        self.assertEqual(row["http_status"], 200)
+        self.assertEqual(row["content_type"], "application/json")
+        self.assertEqual(row["raw_sha256"], "a" * 64)
+        provenance = json.loads(row["provenance_json"])
+        self.assertEqual(provenance["source"], "openalex")
+        self.assertEqual(provenance["provider"], "openalex")
+        self.assertEqual(provenance["work_id"], "https://openalex.org/W1")
+        sources = self.store.list_observation_sources(row["id"])
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(sources[0]["url"], "https://example.org/work/1")
+        # The harness sample stays budget-counted web activity.
+        self.assertEqual(result["web"]["downloads"], 1)
+        # It is not relabelled as synthetic or attributed to the model.
+        self.assertNotEqual(row["world"], "synthetic")
+        self.assertEqual(row["trust"], "external")
+
+        session = self.store.get_session(result["session_id"])
+        config = json.loads(session["config_json"])
+        sample = config["context"]["discovery_sample"]
+        self.assertEqual(sample["observation_id"], row["id"])
+        self.assertEqual(sample["source"], row["source"])
+        self.assertEqual(sample["provider"], "openalex")
+        self.assertEqual(sample["final_url"], "https://example.org/work/1")
+        self.assertEqual(sample["retrieved_at"], "2026-12-03T00:00:00+00:00")
 
 
 class SyntheticDemotionTests(unittest.TestCase):

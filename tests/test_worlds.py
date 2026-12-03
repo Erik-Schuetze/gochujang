@@ -876,8 +876,10 @@ class DiscoveryWorldTests(_NetWorldTestCase):
             DiscoveryWorld({"enabled": False}).observe("random")
 
     def test_discover_tool_is_advertised(self):
-        names = {t["function"]["name"] for t in tool_schemas()}
-        self.assertIn("discover", names)
+        tools = {t["function"]["name"]: t for t in tool_schemas()}
+        self.assertIn("discover", tools)
+        enum = tools["discover"]["function"]["parameters"]["properties"]["source"]["enum"]
+        self.assertEqual(enum, ["wikipedia", "openalex"])
 
     def test_discovery_advertises_added_source(self):
         actions = DiscoveryWorld({"enabled": True}).actions()

@@ -486,6 +486,55 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(state["sequence"], 1)
         self.assertEqual(state["last_generation_id"], outcome.generation_id)
 
+    def test_auto_registered_lab_artifact_is_exported_from_config_roots(self) -> None:
+        """A file auto-registered by fs_write under lab/artifacts is publishable."""
+        from gochu.tools import SessionTools
+        from gochu.worlds import WorldRegistry
+
+        settings = _settings(self.paths, self.fake)
+        # Roots come from [api].artifact_roots in the shipped config.
+        self.assertIn(self.paths.lab_artifacts.resolve(), settings.artifact_roots)
+        payload = b"auto-registered lab artifact\n"
+        store = Store(self.paths)
+        store.migrate()
+        try:
+            tools = SessionTools(
+                paths=self.paths, cfg=load_config(self.paths), store=store,
+                registry=WorldRegistry({}), session_id=self.ids["session"],
+                budgets={})
+            written = tools.dispatch("fs_write", {
+                "path": "artifacts/auto/notes.txt",
+                "content": payload.decode()})
+        finally:
+            store.close()
+        self.assertNotIn("error", written)
+        self.assertTrue(written["artifact_auto_registered"])
+        digest = util.sha256_bytes(payload)
+        # The auto-registration is a real row pointing at the durable file.
+        store = Store(self.paths)
+        try:
+            row = store.one(
+                "SELECT id,path,hash,size FROM artifacts WHERE id=?",
+                (written["artifact_id"],))
+        finally:
+            store.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["path"], "lab/artifacts/auto/notes.txt")
+        self.assertEqual(row["hash"], digest)
+        self.assertEqual(row["size"], len(payload))
+        outcome = Publisher(self.paths, settings).publish()
+        self.assertTrue(outcome.ok, msg=json.dumps(outcome.as_dict()))
+        manifest = json.loads((self.fake.generation_dir(
+            outcome.generation_id) / "manifest.json").read_text())
+        entries = {entry["recorded_path"]: entry
+                   for entry in manifest["artifacts"]}
+        self.assertIn("lab/artifacts/auto/notes.txt", entries)
+        self.assertEqual(entries["lab/artifacts/auto/notes.txt"]["sha256"], digest)
+        # The receiver accepted the byte-for-byte artifact.
+        self.assertTrue((self.fake.root / "artifacts" / digest).is_file())
+        self.assertEqual((self.fake.root / "artifacts" / digest).read_bytes(),
+                         payload)
+
     def test_unchanged_artifacts_are_not_retransmitted(self) -> None:
         self.assertTrue(Publisher(self.paths, _settings(self.paths, self.fake))
                         .publish().ok)
