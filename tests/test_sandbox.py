@@ -125,7 +125,9 @@ class DiskBudgetTests(unittest.TestCase):
             (root / "a").mkdir()
             (root / "a" / "b.bin").write_bytes(b"x" * 4096)
             (root / "c.bin").write_bytes(b"y" * 2048)
-            self.assertEqual(sandbox.disk_usage_bytes(root), 6144)
+            # Directory metadata (its own st_size) is charged too.
+            expected = 6144 + os.lstat(root / "a").st_size
+            self.assertEqual(sandbox.disk_usage_bytes(root), expected)
 
     def test_disk_usage_counts_zero_byte_files(self):
         with tempfile.TemporaryDirectory() as td:
@@ -134,7 +136,32 @@ class DiskBudgetTests(unittest.TestCase):
             (root / "nested" / "empty1").write_bytes(b"")
             (root / "nested" / "empty2").write_bytes(b"")
             (root / "sized.bin").write_bytes(b"x" * 100)
-            self.assertEqual(sandbox.disk_usage(root), (100, 3))
+            expected_bytes = 100 + os.lstat(root / "nested").st_size
+            # nested/ plus its two empty files and sized.bin.
+            self.assertEqual(sandbox.disk_usage(root), (expected_bytes, 4))
+
+    def test_disk_usage_counts_directories_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "d").mkdir()
+            (root / "d" / "file.bin").write_bytes(b"abc")
+            os.symlink("/etc/passwd", root / "link")
+            expected_bytes = (
+                3 + os.lstat(root / "d").st_size
+                + os.lstat(root / "link").st_size)
+            # d/ (entry), d/file.bin (entry), link (entry; not followed).
+            self.assertEqual(sandbox.disk_usage(root), (expected_bytes, 3))
+
+    def test_disk_usage_does_not_follow_symlinked_directory(self):
+        with tempfile.TemporaryDirectory() as td, \
+                tempfile.TemporaryDirectory() as target_td:
+            root = Path(td)
+            target = Path(target_td)
+            (target / "outside.bin").write_bytes(b"x" * 8192)
+            os.symlink(target, root / "link-dir")
+            expected = os.lstat(root / "link-dir").st_size
+            self.assertEqual(sandbox.disk_usage(root), (expected, 1),
+                             "a symlinked directory is one entry, not its target")
 
     def test_file_budget_resolution_and_dynamic_narrowing(self):
         self.assertIsNone(sandbox._file_budget_count({}))
@@ -481,7 +508,7 @@ class SandboxTests(unittest.TestCase):
         result = sandbox.run([PY, "-I", "-c", script], lab=self.paths.lab,
                              cfg=cfg, timeout_s=15)
         self.assertEqual(result.limit_hit, "disk", result)
-        self.assertIn("file-count growth budget 10 files exceeded",
+        self.assertIn("entry-count growth budget 10 entries exceeded",
                       result.stderr)
         files = sandbox.disk_usage(self.paths.lab)[1]
         self.assertGreaterEqual(files, 11, "the budget was actually exceeded")
@@ -490,12 +517,13 @@ class SandboxTests(unittest.TestCase):
     def test_quick_zero_byte_writer_is_checked_after_exit(self):
         # A writer that finishes between polls is still detected post-exit.
         cfg = dict(self.cfg, max_files=5)
+        baseline = sandbox.disk_usage(self.paths.lab)[1]
         script = "for i in range(20): open(f'/lab/q{i}', 'w').close()"
         result = sandbox.run([PY, "-I", "-c", script], lab=self.paths.lab,
                              cfg=cfg, timeout_s=15)
         self.assertEqual(result.limit_hit, "disk", result)
-        self.assertIn("file-count", result.stderr)
-        self.assertEqual(sandbox.disk_usage(self.paths.lab)[1], 20,
+        self.assertIn("entry-count", result.stderr)
+        self.assertEqual(sandbox.disk_usage(self.paths.lab)[1] - baseline, 20,
                          "quick-writer files are kept and counted")
 
     def test_dynamic_file_cap_bounds_run_without_static_limit(self):
@@ -510,11 +538,90 @@ class SandboxTests(unittest.TestCase):
             result = sandbox.run([PY, "-I", "-c", script],
                                  lab=self.paths.lab, cfg=cfg, timeout_s=15)
         self.assertEqual(result.limit_hit, "disk", result)
-        self.assertIn("file-count growth budget 4 files exceeded",
+        self.assertIn("entry-count growth budget 4 entries exceeded",
                       result.stderr)
         files = sandbox.disk_usage(self.paths.lab)[1]
         self.assertGreaterEqual(files, 5)
         self.assertLess(files, 200)
+
+    def test_directory_entry_budget_kills_directory_writer(self):
+        # Directories are entries: a run that only calls mkdir can exhaust
+        # inodes without creating any regular file.
+        cfg = dict(self.cfg, max_files=10)
+        baseline = sandbox.disk_usage(self.paths.lab)[1]
+        script = (
+            "import os, time\n"
+            "for i in range(500):\n"
+            "    os.mkdir(f'/lab/d{i}')\n"
+            "    time.sleep(0.01)\n"
+        )
+        result = sandbox.run([PY, "-I", "-c", script], lab=self.paths.lab,
+                             cfg=cfg, timeout_s=15)
+        self.assertEqual(result.limit_hit, "disk", result)
+        self.assertIn("entry-count growth budget 10 entries exceeded",
+                      result.stderr)
+        growth = sandbox.disk_usage(self.paths.lab)[1] - baseline
+        self.assertGreaterEqual(growth, 11, "the budget was actually exceeded")
+        self.assertLess(growth, 500, "the directory writer was stopped early")
+
+    def test_symlink_entry_budget_kills_symlink_writer(self):
+        # Symlinks are entries too; they are counted but never followed.
+        cfg = dict(self.cfg, max_files=10)
+        baseline = sandbox.disk_usage(self.paths.lab)[1]
+        script = (
+            "import os, time\n"
+            "for i in range(500):\n"
+            "    os.symlink('/tmp/target', f'/lab/l{i}')\n"
+            "    time.sleep(0.01)\n"
+        )
+        result = sandbox.run([PY, "-I", "-c", script], lab=self.paths.lab,
+                             cfg=cfg, timeout_s=15)
+        self.assertEqual(result.limit_hit, "disk", result)
+        self.assertIn("entry-count growth budget 10 entries exceeded",
+                      result.stderr)
+        growth = sandbox.disk_usage(self.paths.lab)[1] - baseline
+        self.assertGreaterEqual(growth, 11, "the budget was actually exceeded")
+        self.assertLess(growth, 500, "the symlink writer was stopped early")
+        self.assertTrue(os.path.islink(self.paths.lab / "l0"),
+                        "over-budget symlinks are retained")
+
+    def test_fifty_thousand_directory_scale_is_bounded(self):
+        # 50k mkdir was the reported bypass.  The entry poller must stop the
+        # run long before the whole burst lands.
+        cfg = dict(self.cfg, max_files=200)
+        baseline = sandbox.disk_usage(self.paths.lab)[1]
+        script = (
+            "import os, time\n"
+            "for i in range(50000):\n"
+            "    os.mkdir(f'/lab/scale{i}')\n"
+            "    if i % 250 == 0:\n"
+            "        time.sleep(0.005)\n"
+        )
+        result = sandbox.run([PY, "-I", "-c", script], lab=self.paths.lab,
+                             cfg=cfg, timeout_s=30)
+        self.assertEqual(result.limit_hit, "disk", result)
+        growth = sandbox.disk_usage(self.paths.lab)[1] - baseline
+        self.assertGreaterEqual(growth, 201)
+        self.assertLess(growth, 50000,
+                        "the 50k-directory burst was not bounded")
+
+    def test_fifty_thousand_symlink_scale_is_bounded(self):
+        cfg = dict(self.cfg, max_files=200)
+        baseline = sandbox.disk_usage(self.paths.lab)[1]
+        script = (
+            "import os, time\n"
+            "for i in range(50000):\n"
+            "    os.symlink('/tmp/target', f'/lab/scale{i}')\n"
+            "    if i % 250 == 0:\n"
+            "        time.sleep(0.005)\n"
+        )
+        result = sandbox.run([PY, "-I", "-c", script], lab=self.paths.lab,
+                             cfg=cfg, timeout_s=30)
+        self.assertEqual(result.limit_hit, "disk", result)
+        growth = sandbox.disk_usage(self.paths.lab)[1] - baseline
+        self.assertGreaterEqual(growth, 201)
+        self.assertLess(growth, 50000,
+                        "the 50k-symlink burst was not bounded")
 
     def test_dynamic_growth_cap_bounds_run_below_static_budget(self):
         # A session's remaining write budget narrows the static dir_mib for

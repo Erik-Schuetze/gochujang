@@ -177,17 +177,33 @@ an arbitrary amount. On a disk hit the harness does **not** delete lab outputs.
 Use `fsize_mib` for a hard per-file cap; `dir_mib` is not a filesystem quota.
 
 `max_files` (and the per-session `[session] max_files_hard`, default 5,000)
-bounds the number of **new regular files**, including zero-byte files. A byte
-budget alone cannot stop a run from creating tens of thousands of empty files:
-that consumes inodes and makes each 10 ms accounting scan progressively more
-expensive. Every model-initiated sandbox run receives the smaller of the static
-`max_files` bound and the session's remaining file budget; the poller kills the
-run when growth exceeds it and the post-run scan charges every new file even if
-the run exited first. Reaching either budget exactly is accepted once and then
-exhausts the session: further file writes, artifacts and sandbox runs are
-refused. Lab outputs are never deleted, and both byte and file accounting are
-persisted under `state/session_budget/`. If that state cannot be read or
-written, the session fails closed instead of restoring an empty budget.
+bounds the number of **new filesystem entries**: regular files (including
+zero-byte files), directories and symlinks. Symlinks are counted but never
+followed. A byte budget alone cannot stop a run from creating tens of thousands
+of empty files, empty directories or symlinks: that consumes inodes and makes
+each 10 ms accounting scan progressively more expensive. Every model-initiated
+sandbox run receives the smaller of the static `max_files` bound and the
+session's remaining entry budget; the poller kills the run when entry growth
+exceeds it and the post-run scan charges every new entry even if the run exited
+first. Directory metadata (`st_size`) is charged to the byte budget as well, so
+``mkdir`` floods cannot retain uncharged blocks. Reaching either budget exactly
+is accepted once and then exhausts the session: further file writes, artifacts
+and sandbox runs are refused. Lab outputs are never deleted, and both byte and
+entry accounting are persisted under `state/session_budget/`. If that state
+cannot be read or written, the session fails closed instead of restoring an
+empty budget.
+
+Entry detection is a bound, not a hard quota. The poller samples every 10 ms
+and stops a scan as soon as the entry budget is already exceeded, but a writer
+that creates entries faster than the harness can walk them can overshoot before
+the kill lands. Measured on a tmpfs lab with the default 5,000-entry session
+budget, a pure 50,000-`mkdir` burst (about 0.37 s uninterrupted) was stopped at
+about 13,400 retained directory entries (~0.11 s); a pure 50,000-symlink burst
+was stopped at about 10,300 entries (~0.12 s). With a 200-entry cap the same
+bursts stopped at about 3,100 directories and 3,400 symlinks. Overshoot grows
+with the write rate and the per-scan walk cost; set `max_files` /
+`max_files_hard` below the inode headroom the filesystem must keep and treat
+the residual as detection-only, like `dir_mib`.
 
 ### How failures are classified
 
@@ -230,8 +246,9 @@ exit -- stops and resets its unit so no transient scope is orphaned.
 `bwrap --unshare-pid --die-with-parent` guarantees PID-namespace teardown.
 Unrelated processes, including an externally managed model server, are in
 different cgroups/sessions and are never signalled. `disk_usage_bytes(path)` is
-a cheap recursive size (symlinks are not followed); only the mounted lab path is
-measured.
+a cheap recursive size that counts regular files, directories and symlinks
+(symlinks are not followed; directory metadata is included); only the mounted
+lab path is measured.
 
 ### When attended operation is required
 
