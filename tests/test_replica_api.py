@@ -22,7 +22,7 @@ from gochu import util
 from gochu.api.config import load_settings
 from gochu.api.server import create_server
 from gochu.config import load as load_config
-from gochu.db import Store
+from gochu.db import SCHEMA_VERSION, Store
 from gochu.paths import Paths
 from gochu.sync.config import load_publish_settings
 from gochu.sync.manifest import build_manifest
@@ -153,7 +153,7 @@ class ReplicaApiTests(unittest.TestCase):
             self.assertFalse(sync["stale"])
             self.assertEqual(sync["generation_id"], self.outcome.generation_id)
             self.assertEqual(sync["sequence"], 1)
-            self.assertEqual(sync["schema_version"], 1)
+            self.assertEqual(sync["schema_version"], SCHEMA_VERSION)
             self.assertEqual(sync["artifact_count"], 1)
 
             status, body = _json(base, "/status")
