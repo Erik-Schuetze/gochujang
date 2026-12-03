@@ -79,12 +79,20 @@ DEFAULTS: dict[str, Any] = {
     },
     "web": {
         "searxng": "http://192.0.2.22:8080",
+        "search_enabled": True,
+        "fetch_enabled": True,
+        "timeout_s": 15,
         "max_redirects": 3,
         "max_raw_bytes": 2 * 1024 * 1024,
         "max_text_bytes": 20 * 1024,
-        "timeout_s": 15,
-        "fetch_enabled": True,
         "search_results": 6,
+        "max_query_chars": 300,
+        "cache_ttl_s": 900,
+        "cache_max_bytes": 32 * 1024 * 1024,
+        "per_domain_min_interval_s": 1.0,
+        "max_downloads_per_session": 40,
+        "max_download_bytes_per_session": 50 * 1024 * 1024,
+        "user_agent": "gochu/0.1 (+https://gochu.erik-schuetze.dev)",
     },
     "discovery": {
         # Harness-side sampling of public material.  The model never supplies a
@@ -96,6 +104,12 @@ DEFAULTS: dict[str, Any] = {
         "max_text_bytes": 12000,
         "attempts": 3,
         "user_agent": "gochu/0.1 (open-ended research; Wikimedia API)",
+    },
+    "synthetic": {
+        # Calibration remains available through --mode synthetic, `eval synthetic`
+        # and explicit tests.  Ordinary open sessions do not surface synthetic
+        # observations unless this is turned on deliberately.
+        "available_in_open": False,
     },
     "api": {
         # Read-only Observatory API.  Defaults are loopback-only and
@@ -121,7 +135,6 @@ DEFAULTS: dict[str, Any] = {
         "context_budget_tokens": 20000,
         "tool_output_bytes": 8192,
         "max_model_turns": 10,
-        "wander_every_sessions": 5,
         "initial_prompt": (
             "You have a lab, a local model, memory, and tools. There is no assigned "
             "topic. Observe what is there, follow an interest, build something small, "
@@ -140,6 +153,83 @@ def _deep_merge(base: dict, over: dict) -> dict:
         else:
             out[key] = value
     return out
+
+
+# Bounds for the numeric web settings.  Values outside these ranges are clamped
+# rather than trusted; unparseable values fall back to the code default.  This
+# keeps an old or hand-edited config file safe without requiring new keys.
+_WEB_BOOLS = ("search_enabled", "fetch_enabled")
+_WEB_INTS: dict[str, tuple[int, int]] = {
+    "max_redirects": (0, 20),
+    "max_raw_bytes": (1024, 64 * 1024 * 1024),
+    "max_text_bytes": (256, 1024 * 1024),
+    "search_results": (1, 50),
+    "max_query_chars": (1, 4000),
+    "cache_ttl_s": (0, 86400),
+    "cache_max_bytes": (0, 1024 * 1024 * 1024),
+    "max_downloads_per_session": (0, 10000),
+    "max_download_bytes_per_session": (0, 2 * 1024 * 1024 * 1024),
+}
+_WEB_FLOATS: dict[str, tuple[float, float]] = {
+    "timeout_s": (1.0, 300.0),
+    "per_domain_min_interval_s": (0.0, 60.0),
+}
+
+
+def _coerce_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "1", "yes", "on"):
+            return True
+        if text in ("false", "0", "no", "off"):
+            return False
+    return default
+
+
+def _clamp_web(web: dict[str, Any], defaults: dict[str, Any]) -> None:
+    for key in _WEB_BOOLS:
+        web[key] = _coerce_bool(web.get(key, defaults[key]), bool(defaults[key]))
+    for key, (low, high) in _WEB_INTS.items():
+        default = int(defaults[key])
+        try:
+            value = int(web.get(key, default))
+        except (TypeError, ValueError):
+            value = default
+        web[key] = max(low, min(high, value))
+    for key, (low, high) in _WEB_FLOATS.items():
+        default = float(defaults[key])
+        try:
+            value = float(web.get(key, default))
+        except (TypeError, ValueError):
+            value = default
+        web[key] = max(low, min(high, value))
+    user_agent = web.get("user_agent", defaults["user_agent"])
+    if isinstance(user_agent, str) and user_agent.strip():
+        web["user_agent"] = user_agent.strip()[:256]
+    else:
+        web["user_agent"] = defaults["user_agent"]
+
+
+def _apply_clamps(data: dict[str, Any]) -> None:
+    web = data.get("web")
+    if not isinstance(web, dict):
+        web = {}
+        data["web"] = web
+    _clamp_web(web, DEFAULTS["web"])
+    discovery = data.get("discovery")
+    if isinstance(discovery, dict):
+        discovery["enabled"] = _coerce_bool(
+            discovery.get("enabled", True), True)
+    synthetic = data.get("synthetic")
+    if not isinstance(synthetic, dict):
+        synthetic = {}
+        data["synthetic"] = synthetic
+    synthetic["available_in_open"] = _coerce_bool(
+        synthetic.get("available_in_open", False), False)
 
 
 class Config:
@@ -173,4 +263,5 @@ def load(paths: Paths) -> Config:
         with open(cfg_path, "rb") as fh:
             user = tomllib.load(fh)
         data = _deep_merge(data, user)
+    _apply_clamps(data)
     return Config(data, cfg_path if cfg_path.exists() else None)
