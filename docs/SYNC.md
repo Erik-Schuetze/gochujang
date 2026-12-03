@@ -556,9 +556,14 @@ The publisher exports only research data:
   credential prefixes (`sk-`, `sk-proj-`, `sk-ant-`, `gsk_`, `hf_`, AWS
   `AKIA`, GitHub, Slack, Google, GitLab, npm, PyPI), `Authorization: Basic`/
   `Bearer` headers, bearer tokens, URL userinfo, query-string tokens, and
-  `api_key`/`token`/`password`/`secret`/`private_key` assignments. A hit aborts
-  publication and reports the pattern and field; nothing is uploaded. Row-level
-  scanning always runs even when a whole-file scan is clean.
+  `api_key`/`token`/`password`/`secret`/`private_key` assignments. Absolute
+  host-path patterns are not applied to the contents of an `http(s)` URL (path
+  or query): a search-result URL such as `?file=/tmp/x` or
+  `https://example.com/home/alice` is normal URL text, not a host-path leak.
+  Credential patterns still apply everywhere, including URL query strings. A
+  hit aborts publication and reports the pattern and field; nothing is
+  uploaded. Row-level scanning always runs even when a whole-file scan is
+  clean.
 
 The replica API applies its existing status sanitizer again at serve time as
 defense in depth.
@@ -598,21 +603,27 @@ format.
   recording what was hidden. The replica API applies the existing status
   sanitizer again at serve time.
 - Artifacts are re-hashed and scanned at snapshot time from a single
-  descriptor opened with `O_NOFOLLOW` and `fstat`-checked as a regular file, so
-  a symlink or content swap between path validation and the read is rejected
-  rather than followed. The snapshot database's `artifacts.hash`/`size` are
-  updated to the actual content so replica resolution by hash works. Missing
-  allowed-root files are listed with `"missing": true`; forbidden/outside/
-  symlink paths are omitted and their recorded path is replaced by a safe
-  basename. Artifacts larger than 100 MiB are omitted, and an aggregate
-  artifact payload above 1 GiB aborts the snapshot; both match the receiver's
-  declared upload limits.
+  descriptor opened with `O_NOFOLLOW|O_NONBLOCK` and `fstat`-checked as a
+  regular file, so a symlink, FIFO or content swap between path validation and
+  the read is rejected rather than followed. Hashing and denylist scanning are
+  streamed in bounded chunks (with an overlap so a pattern crossing a chunk
+  boundary is still seen); the 100 MiB per-artifact and 1 GiB aggregate budgets
+  are enforced while streaming, so the payload is never held in memory at once.
+  The snapshot database's `artifacts.hash`/`size` are updated to the actual
+  content so replica resolution by hash works. Missing allowed-root files are
+  listed with `"missing": true`; forbidden/outside/symlink paths are omitted and
+  their recorded path is replaced by a safe basename. Both budgets match the
+  receiver's declared upload limits.
 - Harness-owned exports are written with symlink-safe helpers: every path
   component is lstat-ed and opened with `O_NOFOLLOW`, new files use
-  `O_CREAT|O_EXCL`, and atomic renames never follow a planted link. A model that
-  replaces `lab/out`, `lab/in`, `lab/out/status.json`, `lab/out/feed.md` or
-  `lab/in/observations.json` with a symlink makes the harness write fail
-  closed instead of reading or overwriting a host file.
+  `O_CREAT|O_EXCL`, and atomic renames never follow a planted link. Reads also
+  open non-blocking and re-check the descriptor, so a stat-to-open swap to a
+  FIFO cannot hang the harness. `lab/out/feed.md` history is read with an 8 MiB
+  cap; an oversized model-written feed is discarded on the next append instead
+  of being read into memory. A model that replaces `lab/out`, `lab/in`,
+  `lab/out/status.json`, `lab/out/feed.md` or `lab/in/observations.json` with a
+  symlink makes the harness write fail closed instead of reading or overwriting
+  a host file.
 - The denylist is applied row by row to every published database text value,
   then to the status document, each artifact body and the canonical manifest
   (the raw database bytes are a final backstop). Matching considers the raw

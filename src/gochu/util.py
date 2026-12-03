@@ -13,6 +13,8 @@ import secrets
 import stat as stat_mod
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -194,16 +196,20 @@ def safe_mkdir(path: Path) -> None:
     os.close(fd)
 
 
-def safe_read_bytes(path: Path, *, max_bytes: int | None = None) -> bytes:
-    """Read a regular harness-owned file without following symlinks.
+@contextmanager
+def safe_open_regular(path: Path, *, max_bytes: int | None = None
+                      ) -> Iterator[tuple[int, int]]:
+    """Yield ``(fd, size)`` for a validated regular file.
 
-    Raises :class:`FileNotFoundError` when the file is absent,
-    :class:`UnsafePathError` when any component is a symlink or the target is
-    not a regular file, and :class:`PathTooLargeError` when ``max_bytes`` is
-    exceeded.  ``lstat`` is never trusted on its own: the opened descriptor is
-    ``fstat``-ed again to catch a swap between the check and the open.
+    The path and every parent component are opened without following symlinks.
+    The target is opened with ``O_NONBLOCK`` so a stat-to-open swap to a FIFO
+    (or another blocking special file) cannot hang the process; the opened
+    descriptor is then ``fstat``-ed and rejected unless it is a regular file.
+    Raises :class:`FileNotFoundError`, :class:`UnsafePathError` or
+    :class:`PathTooLargeError` exactly like :func:`safe_read_bytes`.
     """
     parent_fd, name = _open_parent(path, create=False)
+    fd = -1
     try:
         try:
             info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
@@ -217,41 +223,56 @@ def safe_read_bytes(path: Path, *, max_bytes: int | None = None) -> bytes:
             raise PathTooLargeError(
                 f"file exceeds size limit ({info.st_size} > {max_bytes}): {path}")
         try:
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                         dir_fd=parent_fd)
+            fd = os.open(
+                name,
+                (os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK),
+                dir_fd=parent_fd)
         except FileNotFoundError:
             raise
         except OSError as exc:
             # ELOOP means the file was swapped for a symlink after the lstat.
             raise UnsafePathError(
                 f"cannot safely open {path}: {exc}") from exc
-        try:
-            opened = os.fstat(fd)
-            if not stat_mod.S_ISREG(opened.st_mode):
-                raise UnsafePathError(f"file is not regular: {path}")
-            if max_bytes is not None and opened.st_size > max_bytes:
-                raise PathTooLargeError(
-                    f"file exceeds size limit ({opened.st_size} > "
-                    f"{max_bytes}): {path}")
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                want = 1024 * 1024
-                if max_bytes is not None:
-                    want = min(want, max_bytes + 1 - total)
-                chunk = os.read(fd, want)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                total += len(chunk)
-                if max_bytes is not None and total > max_bytes:
-                    raise PathTooLargeError(
-                        f"file exceeds size limit ({max_bytes}): {path}")
-            return b"".join(chunks)
-        finally:
-            os.close(fd)
+        opened = os.fstat(fd)
+        if not stat_mod.S_ISREG(opened.st_mode):
+            raise UnsafePathError(f"file is not regular: {path}")
+        if max_bytes is not None and opened.st_size > max_bytes:
+            raise PathTooLargeError(
+                f"file exceeds size limit ({opened.st_size} > "
+                f"{max_bytes}): {path}")
+        yield fd, opened.st_size
     finally:
+        if fd >= 0:
+            os.close(fd)
         os.close(parent_fd)
+
+
+def safe_read_bytes(path: Path, *, max_bytes: int | None = None) -> bytes:
+    """Read a regular harness-owned file without following symlinks.
+
+    Raises :class:`FileNotFoundError` when the file is absent,
+    :class:`UnsafePathError` when any component is a symlink or the target is
+    not a regular file, and :class:`PathTooLargeError` when ``max_bytes`` is
+    exceeded.  ``lstat`` is never trusted on its own: the opened descriptor is
+    opened non-blocking and ``fstat``-ed again to catch a swap between the check
+    and the open.
+    """
+    with safe_open_regular(path, max_bytes=max_bytes) as (fd, _size):
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            want = 1024 * 1024
+            if max_bytes is not None:
+                want = min(want, max_bytes + 1 - total)
+            chunk = os.read(fd, want)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise PathTooLargeError(
+                    f"file exceeds size limit ({max_bytes}): {path}")
+        return b"".join(chunks)
 
 
 def safe_read_text(path: Path, encoding: str = "utf-8", *,

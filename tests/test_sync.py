@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -393,6 +394,7 @@ class SnapshotTests(unittest.TestCase):
         paths = ("/etc/passwd", "/usr/local/lib", "/root/.ssh/id_rsa",
                  "/proc/self/cmdline", "/run/secrets/token",
                  "/tmp/alice-private/run42", "/var/lib/gochu/secret-state",
+                 "/home/alice/private-notes",
                  "/opt/private/weights.gguf", "/srv/gochu/state.db",
                  "/mnt/scratch/evidence.txt", "/data/private/notes",
                  r"C:\Users\alice\secret.txt",
@@ -404,12 +406,56 @@ class SnapshotTests(unittest.TestCase):
                                 msg=f"not detected: {path}")
 
     def test_host_prefix_denylist_ignores_url_paths(self) -> None:
+        # Search-result URLs routinely put host-looking absolute paths in the
+        # path or query.  They are URL text, not host-path leaks.
         for url in ("https://example.com/tmp/results",
                     "https://example.com/data/paper.pdf",
-                    "https://example.com/opt/lookalike"):
+                    "https://example.com/opt/lookalike",
+                    "https://example.com/path?file=/tmp/x",
+                    "https://example.com/path?file=/var/lib/foo",
+                    "https://example.com/path?file=/opt/foo",
+                    "https://example.com/path?file=/srv/data",
+                    "https://example.com/Users/alice",
+                    "https://example.com/home/alice",
+                    "https://example.com/?q=C:%5CUsers%5Calice",
+                    r"https://example.com/?q=C:\Users\alice",
+                    "see https://example.com/home/alice for details"):
             with self.subTest(url=url):
                 self.assertFalse(scan_manifest({"value": url}),
                                  msg=f"false positive: {url}")
+        # A real host path outside the URL is still a leak, including one that
+        # follows a JSON-escaped newline in the serialized payload.
+        for value in ("see https://example.com/home/alice and /home/alice",
+                      "https://example.com/x\n/home/alice"):
+            with self.subTest(value=value):
+                self.assertTrue(scan_manifest({"value": value}),
+                                msg=f"not detected: {value!r}")
+
+    def test_url_host_path_components_publish_cleanly(self) -> None:
+        store = Store(self.paths)
+        store.migrate()
+        store.add_note(
+            session_id=self.ids["session"],
+            text=("Sources: https://example.com/path?file=/tmp/x "
+                  "https://example.com/Users/alice "
+                  "https://example.com/home/alice "
+                  "https://example.com/?q=C:%5CUsers%5Calice"))
+        store.close()
+        result = self._build("url-paths")
+        self.assertEqual(result.integrity, "ok")
+
+    def test_url_credentials_still_abort(self) -> None:
+        store = Store(self.paths)
+        store.migrate()
+        store.add_note(
+            session_id=self.ids["session"],
+            text="result https://example.com/?token=AbCd1234")
+        store.close()
+        with self.assertRaises(SanitizationError) as caught:
+            self._build("url-credential")
+        self.assertTrue(any("notes.text" in hit["location"]
+                            for hit in caught.exception.hits),
+                        msg=json.dumps(caught.exception.hits))
 
     def test_ordinary_research_prose_still_publishes(self) -> None:
         store = Store(self.paths)
@@ -629,6 +675,50 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(host.read_text(), "HOST-ONLY-SECRET")
         self.assertEqual(feed.read_text(), "HOST-ONLY-SECRET")
 
+    def test_append_feed_caps_oversized_history(self) -> None:
+        from gochu import status as status_mod
+
+        feed = self.paths.lab_out / "feed.md"
+        feed.write_text("old-line\n" + "A" * 4096 + "\n")
+        with mock.patch.object(status_mod, "MAX_FEED_BYTES", 32):
+            append_feed(self.paths, "new-line")
+        text = feed.read_text()
+        self.assertIn("new-line", text)
+        self.assertLess(len(text), 128)
+
+    def test_safe_read_bytes_does_not_block_on_stat_swap(self) -> None:
+        fifo = Path(self.tmp.name) / "swapped-fifo"
+        os.mkfifo(fifo)
+        real_stat = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+            result = real_stat(path, *args, **kwargs)
+            if (kwargs.get("dir_fd") is not None
+                    and kwargs.get("follow_symlinks") is False
+                    and os.fspath(path) == fifo.name):
+                # Pretend the FIFO is regular so safe_read_bytes proceeds to
+                # the open.  Without O_NONBLOCK that open blocks forever.
+                return os.stat_result(
+                    (stat.S_IFREG | 0o600,) + tuple(result)[1:])
+            return result
+
+        errors: list[BaseException] = []
+
+        def read() -> None:
+            try:
+                util.safe_read_bytes(fifo, max_bytes=8)
+            except BaseException as exc:  # noqa: BLE001 - asserted below
+                errors.append(exc)
+
+        with mock.patch.object(util.os, "stat", side_effect=fake_stat):
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            reader.join(2)
+        self.assertFalse(reader.is_alive(),
+                         "safe_read_bytes blocked on a stat-to-open FIFO swap")
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], util.UnsafePathError)
+
     def test_snapshot_refuses_symlinked_status_file(self) -> None:
         self.paths.status_json.unlink()
         host = Path(self.tmp.name) / "host-status.json"
@@ -682,6 +772,63 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(result.research_counts["sessions"], 2)
         self.assertEqual(result.excluded_counts["sessions"], 2)
 
+    def test_fallback_scope_keeps_null_and_malformed_metadata(self) -> None:
+        from gochu.sync import snapshot as snapshot_mod
+
+        self.paths.status_json.unlink()
+        (self.paths.lab_out / "status.json").unlink(missing_ok=True)
+        store = Store(self.paths)
+        store.migrate()
+        normal = [
+            "{}",
+            "null",
+            "{not valid json",
+            '{ "kind" : "llama" }',
+        ]
+        for meta in normal:
+            sid = store.create_session(
+                mode="open", trigger="cli", config_json="{}",
+                model_meta_json=meta, budget_json="{}")
+            store.update_session(sid, status="finished",
+                                 started_at="2999-01-01T00:00:00Z")
+        excluded = [
+            dict(mode="open", trigger="mock", model_meta_json="{}"),
+            dict(mode="open", trigger="cli",
+                 model_meta_json='{"kind":"mock"}'),
+            dict(mode="open", trigger="cli",
+                 model_meta_json='{ "kind" : "mock" }'),
+            dict(mode="synthetic", trigger="cli", model_meta_json="{}"),
+        ]
+        for fields in excluded:
+            sid = store.create_session(
+                config_json="{}", budget_json="{}", **fields)
+            store.update_session(sid, status="finished",
+                                 started_at="2999-01-01T00:00:00Z")
+        store.close()
+
+        # The raw predicate (before snapshot sanitization rewrites the JSON)
+        # must keep ``{}``, JSON ``null`` and malformed metadata in scope.
+        conn = sqlite3.connect(self.paths.db)
+        try:
+            raw_counts = snapshot_mod._research_counts(conn)
+            raw_excluded = snapshot_mod._excluded_counts(conn)
+        finally:
+            conn.close()
+        # The fixture session plus the four normal metadata variants.
+        self.assertEqual(raw_counts["sessions"], 5)
+        self.assertEqual(raw_excluded["sessions"], 4)
+
+        result = self._build("null-meta")
+        doc = result.status_doc
+        self.assertEqual(doc["source"], "derived-from-snapshot")
+        self.assertIsNotNone(doc["session"])
+        self.assertEqual(doc["state"], "finished")
+        self.assertEqual(doc["counts"]["sessions"], 5)
+        self.assertEqual(doc["counts_scope"]["excluded"]["sessions"], 4)
+        self.assertEqual(result.counts["sessions"], 9)
+        self.assertEqual(result.research_counts["sessions"], 5)
+        self.assertEqual(result.excluded_counts["sessions"], 4)
+
     def test_artifact_symlink_swap_is_rejected(self) -> None:
         from gochu.sync import snapshot as snapshot_mod
 
@@ -731,6 +878,50 @@ class SnapshotTests(unittest.TestCase):
         with mock.patch.object(snapshot_mod, "MAX_ARTIFACT_TOTAL_BYTES", 4):
             with self.assertRaises(SnapshotError):
                 self._build("artifact-total-cap")
+
+    def test_artifact_is_hashed_and_scanned_as_a_stream(self) -> None:
+        from gochu.sync import snapshot as snapshot_mod
+
+        artifact_path = self.paths.lab_artifacts / "EXP-test" / "result.json"
+        real_read = util.safe_read_bytes
+
+        def guard(path, **kwargs):
+            if Path(path) == artifact_path:
+                raise AssertionError("artifact body read into memory at once")
+            return real_read(path, **kwargs)
+
+        with mock.patch.object(util, "safe_read_bytes", side_effect=guard):
+            result = self._build("artifact-stream")
+        by_id = {entry.id: entry for entry in result.artifacts}
+        self.assertEqual(by_id[self.ids["artifact"]].sha256,
+                         util.sha256_bytes(ARTIFACT_BYTES))
+        self.assertEqual(by_id[self.ids["artifact"]].size,
+                         len(ARTIFACT_BYTES))
+        # The chunk size itself is bounded well below both caps.
+        self.assertLessEqual(snapshot_mod._ARTIFACT_CHUNK_BYTES,
+                             snapshot_mod.MAX_ARTIFACT_BYTES)
+
+    def test_artifact_scan_crosses_chunk_boundary(self) -> None:
+        from gochu.sync import snapshot as snapshot_mod
+
+        store = Store(self.paths)
+        store.migrate()
+        chunk = snapshot_mod._ARTIFACT_CHUNK_BYTES
+        payload = (b"A" * (chunk - 4) + b"/home/alice"
+                   + b"B" * 32)
+        path = self.paths.lab_artifacts / "EXP-test" / "boundary.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+        store.add_artifact(
+            session_id=self.ids["session"], name="boundary.txt",
+            path=str(path.relative_to(self.paths.root)), hash=None, size=None)
+        store.close()
+
+        with self.assertRaises(SanitizationError) as caught:
+            self._build("artifact-boundary")
+        self.assertTrue(any(hit["location"].startswith("artifact:")
+                            for hit in caught.exception.hits),
+                        msg=json.dumps(caught.exception.hits))
 
     @unittest.skipUnless((REPO / "state" / "gochu.db").exists(),
                          "canonical real database is not present")
