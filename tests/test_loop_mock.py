@@ -11,12 +11,14 @@ from pathlib import Path
 import _bootstrap  # noqa: F401
 from helpers import REPO, make_paths
 
+from gochu import util
 from gochu.backend import BackendError, ChatResult, MockBackend, ToolCall
 from gochu.config import load as load_config
 from gochu.db import Store
 from gochu.loop import (
     BRIEF_OBSERVATIONS_PER_SOURCE,
     SessionRunner,
+    _git_commit,
     _meaningful_observation_ids,
     _select_brief_observations,
     record_missing_checkpoint,
@@ -385,9 +387,11 @@ class FakeWebWorld:
     description = "fake web"
     trust = "external"
 
-    def __init__(self, content: str = "fake web body " * 20):
+    def __init__(self, content: str = "fake web body " * 20,
+                 raw_bytes: int | None = None):
         self.calls: list[tuple[str, dict]] = []
         self.content = content
+        self.raw_bytes = raw_bytes
 
     def actions(self):
         return [{"name": "search", "params": {"q": "str"}},
@@ -399,7 +403,9 @@ class FakeWebWorld:
             world="web", action=action, content=self.content,
             features={"text_chars": len(self.content)},
             source="https://example.test/page", trust="external",
-            action_params=dict(params or {}))
+            action_params=dict(params or {}),
+            provenance=({"raw_bytes": self.raw_bytes}
+                        if self.raw_bytes is not None else {}))
 
 
 class FakeDiscoveryWorld:
@@ -494,6 +500,64 @@ user_agent = "   "
         self.assertEqual(cfg.get("web.searxng"), "http://192.0.2.22:8080")
         self.assertFalse(cfg.get("synthetic.available_in_open"))
 
+    def test_non_dict_sections_fall_back_to_defaults(self) -> None:
+        (self.paths.config / "gochu.toml").write_text("""
+web = "not a table"
+discovery = "not a table"
+budgets = 7
+session = 5
+sandbox = "on"
+
+[synthetic]
+available_in_open = "true"
+""")
+        cfg = load_config(self.paths)
+        # Full defaults, not just the clamped numeric subset.
+        self.assertEqual(cfg.get("web.searxng"), "http://192.0.2.22:8080")
+        self.assertTrue(cfg.get("web.search_enabled"))
+        self.assertEqual(cfg.get("web.max_download_bytes_per_session"), 52428800)
+        self.assertTrue(cfg.get("discovery.enabled"))
+        self.assertEqual(cfg.get("discovery.sources"), ["wikipedia", "openalex"])
+        self.assertEqual(cfg.get("budgets.model_calls_hard"), 10)
+        self.assertEqual(cfg.get("budgets.tool_calls_hard"), 24)
+        self.assertEqual(cfg.get("session.max_model_turns"), 10)
+        self.assertFalse(cfg.get("sandbox.require_cgroup"))
+        # A non-table section cannot smuggle a malformed consumer value in.
+        self.assertTrue(cfg.get("synthetic.available_in_open"))
+
+    def test_invalid_budgets_are_clamped_instead_of_raising(self) -> None:
+        (self.paths.config / "gochu.toml").write_text("""
+[budgets]
+model_calls_hard = "many"
+tool_calls_hard = -5
+session_wall_hard_s = "soon"
+text_only_retry_tokens = 0
+text_only_turns_hard = 999
+""")
+        cfg = load_config(self.paths)
+        # Unparseable values fall back to their documented defaults; numeric
+        # out-of-range values clamp to the nearest bound.
+        self.assertEqual(cfg.get("budgets.model_calls_hard"), 10)
+        self.assertEqual(cfg.get("budgets.tool_calls_hard"), 1)
+        self.assertEqual(cfg.get("budgets.session_wall_hard_s"), 1800)
+        self.assertEqual(cfg.get("budgets.text_only_retry_tokens"), 64)
+        self.assertEqual(cfg.get("budgets.text_only_turns_hard"), 100)
+        # The loop converts these before its try block; a bad file must not
+        # produce a traceback there.
+        self.assertIsInstance(cfg.get("budgets.tool_calls_hard"), int)
+
+    def test_sandbox_require_cgroup_defaults_false_and_is_consumed(self) -> None:
+        cfg = load_config(self.paths)
+        self.assertFalse(cfg.get("sandbox.require_cgroup"))
+        (self.paths.config / "gochu.toml").write_text("""
+[sandbox]
+require_cgroup = "true"
+""")
+        self.assertTrue(load_config(self.paths).get("sandbox.require_cgroup"))
+        # The shipped configuration documents the knob explicitly.
+        shipped = (REPO / "config" / "gochu.toml").read_text()
+        self.assertIn("require_cgroup = false", shipped)
+
 
 class WebPolicyTests(unittest.TestCase):
     def setUp(self):
@@ -576,6 +640,46 @@ class WebPolicyTests(unittest.TestCase):
         self.assertEqual(len(fake.calls), 1)
         errors = [r.get("error", "") for r in self._step_results("web_fetch")]
         self.assertTrue(any("byte budget exhausted" in e for e in errors), errors)
+
+    def test_web_budget_charges_raw_download_not_extracted_text(self):
+        # A large body that extracts to a tiny amount of text must be charged
+        # at its raw size (provenance.raw_bytes), not at len(content).
+        raw_size = 2 * 1024 * 1024
+        self.cfg.data["web"]["max_download_bytes_per_session"] = 1024 * 1024
+        fake = FakeWebWorld(content="tiny extracted text", raw_bytes=raw_size)
+        self.registry.worlds["web"] = fake
+        runner, _ = self._runner([
+            {"tool_calls": [{"name": "web_fetch",
+                             "arguments": {"url": "https://example.test/big"}}]},
+            {"tool_calls": [{"name": "web_fetch",
+                             "arguments": {"url": "https://example.test/next"}}]},
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "done"}}]},
+        ])
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+        self.assertEqual(result["web"]["downloads"], 1)
+        self.assertEqual(result["web"]["bytes"], raw_size)
+        errors = [r.get("error", "") for r in self._step_results("web_fetch")]
+        self.assertTrue(any("byte budget exhausted" in e for e in errors), errors)
+
+    def test_web_budget_reads_persisted_observation_provenance(self):
+        # world_observe results do not carry provenance in the tool payload;
+        # the accounting path must recover raw_bytes from the stored row.
+        fake = FakeWebWorld(content="tiny extracted text")
+        self.registry.worlds["web"] = fake
+        runner, _ = self._runner([])
+        oid = self.store.add_observation(
+            session_id=None, world="web", action="fetch", action_json={},
+            content="tiny extracted text", features={"text_chars": 19},
+            source="https://example.test/big", trust="external",
+            requested_url="https://example.test/big",
+            final_url="https://example.test/big",
+            provenance={"raw_bytes": 3 * 1024 * 1024})
+        runner._account_web_result(
+            "web_fetch", {}, {"observation_id": oid,
+                              "content": "tiny extracted text",
+                              "features": {"text_chars": 19}})
+        self.assertEqual(runner.web_used["bytes"], 3 * 1024 * 1024)
 
     def test_disabled_search_fails_closed(self):
         self.cfg.data["web"]["search_enabled"] = False
@@ -758,6 +862,9 @@ class SyntheticDemotionTests(unittest.TestCase):
         ids = [row["id"] for row in export["observations"]]
         self.assertIn(local, ids)
         self.assertNotIn(synth, ids)
+        open_status = json.loads(self.paths.status_json.read_text())
+        self.assertFalse(open_status["research_scope"]["include_synthetic"])
+        self.assertEqual(open_status["counts"]["observations"], 1)
 
         runner2, backend2 = self._runner(mode="synthetic")
         runner2.run()
@@ -767,6 +874,12 @@ class SyntheticDemotionTests(unittest.TestCase):
         export2 = json.loads((self.paths.lab_in / "observations.json").read_text())
         ids2 = [row["id"] for row in export2["observations"]]
         self.assertIn(synth, ids2)
+        # The synthetic-mode session's own status export matches the scope of
+        # its brief instead of reporting zero observations.  The default
+        # `gochu status` path (include_synthetic=False) stays archival.
+        synth_status = json.loads(self.paths.status_json.read_text())
+        self.assertTrue(synth_status["research_scope"]["include_synthetic"])
+        self.assertEqual(synth_status["counts"]["observations"], 2)
 
     def test_fallback_episode_omits_synthetic_in_open_mode(self):
         sid = self.store.create_session(
@@ -781,6 +894,79 @@ class SyntheticDemotionTests(unittest.TestCase):
         episode = self.store.one("SELECT * FROM episodes WHERE id=?", (eid,))
         self.assertNotIn("calibration draw beta", episode["summary"])
         self.assertNotIn("synthetic.probe", episode["summary"])
+
+
+class SessionProvenanceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paths = make_paths(self.tmp.name)
+        self.cfg = load_config(self.paths)
+        self.store = Store(self.paths)
+        self.store.migrate()
+        self.registry = build_registry(self.paths, self.cfg)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _run(self, backend=None):
+        backend = backend or MockBackend([
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "done"}}]}])
+        runner = SessionRunner(paths=self.paths, cfg=self.cfg, store=self.store,
+                               backend=backend, registry=self.registry,
+                               mode="open", trigger="test")
+        result = runner.run()
+        return runner, result
+
+    def test_session_records_prompt_config_git_server_and_overrides(self):
+        # Simulate the CLI applying flags after configuration load, including
+        # metadata that must be redacted before it is persisted.
+        class SecretBackend(MockBackend):
+            def describe(self):
+                return {"kind": "mock", "model": "mock",
+                        "api_token": "server-secret",
+                        "binary": "/opt/private/llama-server"}
+
+        backend = SecretBackend([
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "done"}}]}])
+        self.cfg.data["session"]["max_model_turns"] = 3
+        self.cfg.data["server"]["access_token"] = "override-secret"
+        self.cfg.data["server"]["binary"] = "/opt/private/llama-server"
+        runner, result = self._run(backend)
+        self.assertEqual(result["state"], "finished", result)
+
+        session = self.store.get_session(result["session_id"])
+        self.assertEqual(session["prompt_sha256"],
+                         util.sha256_text(runner._system_prompt()))
+        self.assertEqual(session["config_sha256"],
+                         util.sha256_text(util.dumps(self.cfg.as_dict())))
+        self.assertEqual(session["git_commit"], _git_commit())
+
+        server = util.loads(session["server_json"], {})
+        self.assertEqual(server["kind"], "mock")
+        self.assertNotIn("api_token", server)
+        self.assertEqual(server["binary"], "llama-server")
+
+        overrides = util.loads(session["overrides_json"], {})
+        self.assertEqual(overrides["session"]["max_model_turns"], 3)
+        self.assertNotIn("access_token", overrides["server"])
+        self.assertEqual(overrides["server"]["binary"], "llama-server")
+        # The provenance fields populated by the loop contain no credentials
+        # and no absolute host paths.  (The pre-existing model_meta_json is
+        # sanitized at publication time, not here.)
+        for column in ("server_json", "overrides_json"):
+            self.assertNotIn("server-secret", session[column])
+            self.assertNotIn("override-secret", session[column])
+            self.assertNotIn("/opt/private", session[column])
+
+    def test_no_cli_overrides_is_an_empty_object(self):
+        _, result = self._run()
+        session = self.store.get_session(result["session_id"])
+        self.assertEqual(util.loads(session["overrides_json"], None), {})
+
+    def test_git_commit_tolerates_a_non_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(_git_commit(tmp))
 
 
 class MockExclusionTests(unittest.TestCase):
