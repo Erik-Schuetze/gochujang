@@ -560,7 +560,15 @@ The publisher exports only research data:
   host-path patterns are not applied to the contents of an `http(s)` URL (path
   or query): a search-result URL such as `?file=/tmp/x` or
   `https://example.com/home/alice` is normal URL text, not a host-path leak.
-  Credential patterns still apply everywhere, including URL query strings. A
+  A URL span ends at punctuation that is not URL text in this context —
+  `)`, `,`, `;`, `|`, `]`, `}`, quotes, angle brackets and Unicode whitespace
+  such as NBSP — so a real host path following the delimiter (for example
+  `https://example.com/x)/home/alice`) is still scanned. Bracket-balanced URLs
+  are preserved: `https://en.wikipedia.org/wiki/Foo_(bar)` keeps its closing
+  `)` inside the URL, while an unmatched closing or opening bracket ends the
+  span so the following text is scanned (conservatively preferring an aborted
+  publication over a leaked host path). Credential patterns still apply
+  everywhere, including URL query strings. A
   hit aborts publication and reports the pattern and field; nothing is
   uploaded. Row-level scanning always runs even when a whole-file scan is
   clean.
