@@ -733,6 +733,147 @@ class SnapshotTests(unittest.TestCase):
                 self.assertFalse(scan_manifest({"value": url}),
                                  msg=f"false positive: {url}")
 
+    # ------------------------------------------------------ round 7: normalization
+    # POSIX-equivalent spellings, Unicode usernames and broadened sensitive
+    # locations.  Every value must abort, not merely be scrubbed.
+    _ROUND7_LEAKS = (
+        # Collapsed, ``.`` and ``..`` spellings of high-confidence paths.
+        "/etc//passwd", "/etc/./passwd", "/etc/foo/../passwd",
+        "/home//alice", "/home/./alice", "/home/x/../alice",
+        "/Users//alice", "/Users/./alice", "/Users/x/../alice",
+        "/root//.ssh/id_rsa", "/proc//cpuinfo",
+        "/run//secrets/token", "/var/lib//gochu/state.db",
+        "/var/log//auth.log",
+        # Unicode usernames.
+        "/home/álice", "/home/日本語", "/Users/álice", "/Users/Üser",
+        # Broadened sensitive surfaces.
+        "/etc/passwd-", "/etc/shadow-", "/etc/group-", "/etc/gshadow-",
+        "/etc/sudoers", "/etc/ssh/sshd_config", "/etc/hosts",
+        "/proc/cpuinfo", "/proc/self", "/var/log/auth.log",
+        # Trailing-dash backup spellings combined with normalization.
+        "/etc//passwd-", "/etc/./shadow-",
+    )
+
+    def test_round7_leaks_abort_manifest_scan(self) -> None:
+        for value in self._ROUND7_LEAKS:
+            with self.subTest(value=value):
+                self.assertTrue(scan_manifest({"value": value}),
+                                msg=f"not detected: {value}")
+
+    def test_round7_leaks_abort_a_real_build(self) -> None:
+        for index, value in enumerate(self._ROUND7_LEAKS):
+            with self.subTest(value=value):
+                self._build_aborts_with_note(value, f"round7-{index}")
+
+    def test_encoded_normalized_leaks_abort(self) -> None:
+        values = []
+        for raw in ("/etc//passwd", "/home//álice",
+                    "/var/log//auth.log", "/etc/./shadow-"):
+            once = urllib.parse.quote(raw, safe="")
+            values.append(once)
+            values.append(urllib.parse.quote(once, safe=""))  # double-encoded
+        # JSON backslash escapes, including ``\/`` and ``\u002f`` for the
+        # separators that normalization collapses.
+        values += (r"/etc\/\/passwd", r"/home\/\/alice",
+                   r"/etc/\u002fpasswd", r"/var\/log\/auth.log",
+                   r"/etc\/foo\/..\/passwd")
+        for value in values:
+            with self.subTest(value=value):
+                self.assertTrue(scan_manifest({"value": value}),
+                                msg=f"not detected: {value!r}")
+        for index, value in enumerate(values):
+            with self.subTest(real_build=value):
+                self._build_aborts_with_note(value, f"round7-enc-{index}")
+
+    def test_round7_false_positive_controls(self) -> None:
+        # Ordinary research URLs and benign non-ASCII paths still publish.
+        urls = (
+            "https://example.com/etc/passwords",
+            "https://example.com/etc/hostname",
+            "https://example.com/home/",
+            "https://example.com/homepage/alice",
+            "https://example.com/path?file=/tmp/x",
+            "https://example.com/data/paper.pdf",
+            "https://example.com/opt/lookalike",
+            "https://example.com/path?next=/home",
+            "https://example.com/procurement/list",
+            "https://example.com/runway/x",
+            "https://example.com/variable/lib",
+            "https://example.com/a/../b?file=/tmp/x",
+            "https://example.com/café/naïve?file=/tmp/x",
+            "https://example.com/日本語?file=/tmp/x",
+            "https://example.com/emoji/😀?file=/tmp/x",
+            "https://example.com/greek/αβγ?file=/tmp/x",
+            "https://example.com/?q=C:%5CUsers%5Calice",
+            r"https://example.com/?q=C:\Users\alice",
+        )
+        for url in urls:
+            with self.subTest(url=url):
+                self.assertFalse(scan_manifest({"value": url}),
+                                 msg=f"false positive: {url}")
+        store = Store(self.paths)
+        store.migrate()
+        store.add_note(session_id=self.ids["session"],
+                       text="sources: " + " ".join(urls))
+        store.close()
+        result = self._build("round7-fp")
+        self.assertEqual(result.integrity, "ok")
+
+    # Default-ignorable code points that are not Cf/Cc/Zs/Zl/Zp (or that are
+    # invisible modifiers in visible categories).  Each must terminate a URL
+    # span so a following broad-prefix host path is scanned.
+    _DEFAULT_IGNORABLE_SEPARATORS = {
+        "u00ad": "\u00ad", "u034f": "\u034f", "u061c": "\u061c",
+        "u115f": "\u115f", "u1160": "\u1160",
+        "u17b4": "\u17b4", "u17b5": "\u17b5",
+        "u180b": "\u180b", "u180c": "\u180c", "u180d": "\u180d",
+        "u180e": "\u180e", "u180f": "\u180f",
+        "u200b": "\u200b", "u200f": "\u200f",
+        "u202a": "\u202a", "u202e": "\u202e",
+        "u2060": "\u2060", "u206f": "\u206f",
+        "u3164": "\u3164", "ufe00": "\ufe00", "ufe0f": "\ufe0f",
+        "ufeff": "\ufeff", "uffa0": "\uffa0",
+        "ufff0": "\ufff0", "ufff8": "\ufff8",
+        "u1bca0": "\U0001bca0", "u1bca3": "\U0001bca3",
+        "u1d173": "\U0001d173", "u1d17a": "\U0001d17a",
+        "ue0000": "\U000e0000", "ue0fff": "\U000e0fff",
+    }
+
+    def test_default_ignorable_separators_do_not_hide_host_paths(self) -> None:
+        # ``/tmp/alice-private`` is a broad (URL-scoped) prefix: only span
+        # termination, not a high-confidence pattern, can expose it.  The same
+        # separation is checked for a now-high-confidence ``/var/log`` path.
+        for label, separator in self._DEFAULT_IGNORABLE_SEPARATORS.items():
+            for path in ("/tmp/alice-private", "/var/log/private"):
+                value = f"https://example.com/x{separator}{path}"
+                with self.subTest(separator=label, path=path):
+                    self.assertTrue(scan_manifest({"value": value}),
+                                    msg=f"not detected: {label} {path}")
+
+    def test_json_escaped_default_ignorable_separators(self) -> None:
+        for label, separator in self._DEFAULT_IGNORABLE_SEPARATORS.items():
+            escaped = self._json_escape_char(separator)
+            value = f"https://example.com/x{escaped}/tmp/alice-private"
+            with self.subTest(separator=label, escape=escaped):
+                self.assertTrue(scan_manifest({"value": value}),
+                                msg=f"not detected: {label} {escaped}")
+
+    def test_default_ignorable_separators_abort_a_real_build(self) -> None:
+        for label, separator in self._DEFAULT_IGNORABLE_SEPARATORS.items():
+            with self.subTest(separator=label):
+                self._build_aborts_with_note(
+                    f"https://example.com/x{separator}/tmp/alice-private",
+                    f"ignorable-{label}")
+
+    def test_json_escaped_default_ignorable_separators_abort_a_real_build(
+            self) -> None:
+        for label, separator in self._DEFAULT_IGNORABLE_SEPARATORS.items():
+            escaped = self._json_escape_char(separator)
+            with self.subTest(separator=label):
+                self._build_aborts_with_note(
+                    f"https://example.com/x{escaped}/tmp/alice-private",
+                    f"ignorable-escaped-{label}")
+
     def test_json_escaped_host_paths_are_detected_in_manifest(self) -> None:
         # Raw (literal backslash) escapes, as they appear inside a canonical
         # manifest string or a note that stores the escape text itself.

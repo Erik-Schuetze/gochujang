@@ -103,17 +103,29 @@ _DENY_PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
     # as prose or inside a URL path/query.  Prefer flagging over publishing.
     # ``/home/<user>`` and ``/Users/<user>`` require a user segment; a bare
     # ``/home`` or ``/home/`` directory reference stays ordinary URL text.
+    # The user segment accepts any non-slash, non-whitespace, non-delimiter
+    # byte (so Unicode usernames match; quotes and URL punctuation are
+    # excluded so a bare ``/home/`` does not match the following delimiter).
+    # The scan also runs against a POSIX-normalized copy (``//``, ``./`` and
+    # ``../`` spellings are collapsed/resolved).
+    # ``/etc`` covers the sensitive account files and their Debian backup
+    # ``-`` variants, sudoers and the SSH configuration directory; ordinary
+    # lookalikes such as ``/etc/passwords`` or ``/etc/hostname`` stay clean.
     ("high-confidence-host-file", re.compile(
-        rb"/etc/(?:passwd|shadow|hosts|group)(?![A-Za-z0-9_-])")),
+        rb"/etc/(?:(?:passwd|shadow|gshadow|group|sudoers|hosts)-?"
+        rb"(?![A-Za-z0-9_-])|ssh/)")),
     ("high-confidence-home-path", re.compile(
-        rb"/home/[A-Za-z0-9._~%+-]+")),
+        rb"/home/[^/\x00-\x20\x7f\"'<>`\\()\[\]{},;|?#&=]+")),
     ("high-confidence-user-path", re.compile(
-        rb"/Users/[A-Za-z0-9._~%+-]+")),
+        rb"/Users/[^/\x00-\x20\x7f\"'<>`\\()\[\]{},;|?#&=]+")),
     ("high-confidence-root-path", re.compile(rb"/root/")),
+    # ``/proc/<anything>``: pseudo-files such as ``cpuinfo`` and ``self`` as
+    # well as numeric pids.
     ("high-confidence-proc-path", re.compile(
-        rb"/proc/(?:self|[0-9]+)(?![A-Za-z0-9_])")),
+        rb"/proc/[^/\x00-\x20\x7f\"'<>`\\()\[\]{},;|?#&=]+")),
     ("high-confidence-run-path", re.compile(rb"/run/")),
     ("high-confidence-var-lib-path", re.compile(rb"/var/lib/")),
+    ("high-confidence-var-log-path", re.compile(rb"/var/log/")),
     ("api-token-file", re.compile(rb"api\.token")),
     ("private-key", re.compile(
         rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")),
@@ -165,6 +177,18 @@ _URL_SCOPED_PATTERNS = frozenset({
     "absolute-home-path", "absolute-user-path", "absolute-host-path",
     "absolute-windows-path",
 })
+# These patterns stay active everywhere (URL spans included) and are also run
+# against the POSIX-normalized scan copy, so an equivalent spelling (extra ``/``,
+# ``./`` or ``../`` segments, a trailing ``-`` backup suffix, percent/JSON
+# encoding) cannot evade them.  Broad host-prefix patterns remain URL-scoped and
+# are intentionally *not* applied to normalized text: normalizing a URL's host
+# and path could turn ordinary search-result text into a host-path match.
+_HIGH_CONFIDENCE_PATTERNS = frozenset({
+    "high-confidence-host-file", "high-confidence-home-path",
+    "high-confidence-user-path", "high-confidence-root-path",
+    "high-confidence-proc-path", "high-confidence-run-path",
+    "high-confidence-var-lib-path", "high-confidence-var-log-path",
+})
 # Extract complete http(s) URL spans.  NUL/control bytes terminate the span so a
 # URL stored in a SQLite page cannot swallow unrelated bytes (and a real host
 # path elsewhere in that page) into a false URL span.  Backslashes also end the
@@ -199,9 +223,32 @@ _URL_OPENERS = frozenset(b"([{")
 _URL_CLOSERS = {ord(")"): ord("("), ord("]"): ord("["), ord("}"): ord("{")}
 _HOST_PREFIX_BYTES = tuple(prefix.encode("ascii") for prefix in _HOST_PREFIXES)
 _WINDOWS_ABS_BYTES_RE = re.compile(rb"(?i)[A-Za-z]:[\\/]")
-# Unicode variation selectors are category Mn (nonspacing marks), not Cf, but
-# they are invisible modifiers that must not be allowed to extend a URL span.
-_VARIATION_SELECTOR_RANGES = ((0xFE00, 0xFE0F), (0xE0100, 0xE01EF))
+# Invisible code points that are not all in the Cf/Cc/Zs/Zl/Zp categories:
+# default-ignorable combining marks (U+034F, U+17B4/U+17B5, U+180B-U+180D),
+# Hangul fillers (U+115F/U+1160, U+3164, U+FFA0), variation selectors, bidi
+# controls, tag characters and unassigned "special" code points.  They are not
+# visible URL text and must not be usable to extend a URL span over a following
+# host path.  Visible letters, numbers, punctuation, symbols, ordinary combining
+# marks (for example the accent in a decomposed "café") and emoji stay URL text.
+_DEFAULT_IGNORABLE_RANGES = (
+    (0x00AD, 0x00AD),  # soft hyphen (Cf)
+    (0x034F, 0x034F),  # combining grapheme joiner (Mn)
+    (0x061C, 0x061C),  # Arabic letter mark (Cf)
+    (0x115F, 0x1160),  # Hangul choseong/jungseong fillers (Lo)
+    (0x17B4, 0x17B5),  # Khmer vowel inherent (Mn)
+    (0x180B, 0x180F),  # Mongolian free variation selectors + vowel separator
+    (0x200B, 0x200F),  # zero-width space/joiners + bidi marks
+    (0x202A, 0x202E),  # bidi embedding/override controls
+    (0x2060, 0x206F),  # word joiner, invisible operators, bidi isolates
+    (0x3164, 0x3164),  # Hangul filler (Lo)
+    (0xFE00, 0xFE0F),  # variation selectors
+    (0xFEFF, 0xFEFF),  # zero-width no-break space / BOM
+    (0xFFA0, 0xFFA0),  # halfwidth Hangul filler (Lo)
+    (0xFFF0, 0xFFF8),  # unassigned specials
+    (0x1BCA0, 0x1BCA3),  # shorthand format controls
+    (0x1D173, 0x1D17A),  # musical symbol format controls
+    (0xE0000, 0xE0FFF),  # tags and variation selectors supplement
+)
 # Invisible/separator code point categories that cannot be URL text.  Cf covers
 # SOFT HYPHEN, Arabic letter mark, the bidi embedding/isolate controls, word
 # joiner and the like; Cc covers C0/C1 controls; Zs/Zl/Zp cover Unicode
@@ -244,15 +291,15 @@ def _utf8_codepoint_at(text: bytes, index: int) -> tuple[int | None, int]:
 def _is_span_terminator(code_point: int) -> bool:
     """Whether a code point cannot be URL text in this context.
 
-    The category-based check is exhaustive by construction: every Unicode
-    format character, control character and separator ends a span, so adding a
-    new invisible code point cannot reopen the bypass.  Visible letters,
-    numbers, punctuation, symbols and (other) marks remain URL text, including
-    all non-ASCII path code points.  Variation selectors are treated as
-    terminators because they are invisible modifiers even though they are
-    category Mn.
+    The check is exhaustive by construction for the invisible surfaces we care
+    about: every Unicode format character, control character and separator ends
+    a span, and the explicit default-ignorable ranges cover the invisible code
+    points that fall in visible categories (combining marks, Hangul fillers,
+    variation selectors, tag characters and unassigned specials).  Visible
+    letters, numbers, punctuation, symbols, ordinary combining marks and emoji
+    remain URL text, including all non-ASCII path code points.
     """
-    for low, high in _VARIATION_SELECTOR_RANGES:
+    for low, high in _DEFAULT_IGNORABLE_RANGES:
         if low <= code_point <= high:
             return True
     return (unicodedata.category(chr(code_point))
@@ -1165,6 +1212,76 @@ def _decoded_candidates(data: bytes) -> list[bytes]:
     return candidates
 
 
+# --------------------------------------------------------------- normalization
+# Absolute path tokens inside arbitrary text.  A token starts at ``/`` and runs
+# to the next control/whitespace, quote, angle bracket, backtick or backslash.
+# Backslash is excluded so a JSON-escaped or Windows path is not treated as one
+# POSIX token, and quotes/angle brackets keep a path embedded in prose or markup
+# separate.
+_PATH_TOKEN_RE = re.compile(rb"/[^\x00-\x20\"'<>`\\]*")
+# One or more ``-`` directly before a slash or the end of a token is the
+# Debian backup-file spelling of a sensitive name (``/etc/passwd-``).  Scanning
+# a dash-stripped copy keeps the normalized form robust to that variant.
+_PATH_SEGMENT_TRAILING_DASH_RE = re.compile(rb"-+(?=/|$)")
+
+
+def _normalize_path_token(token: bytes) -> bytes:
+    """Return the POSIX-normalized form of an absolute-path token.
+
+    Repeated slashes are collapsed, ``.`` segments removed, ``..`` segments
+    resolved against the preceding segment (never above the root), and a
+    trailing slash dropped.  This is lexical normalization only; it never
+    touches the filesystem.
+    """
+    parts: list[bytes] = []
+    for part in token.split(b"/")[1:]:
+        if part in (b"", b"."):
+            continue
+        if part == b"..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(part)
+    return b"/" + b"/".join(parts)
+
+
+def _normalized_candidates(data: bytes) -> list[bytes]:
+    """Return POSIX-normalized scan copies of ``data`` that differ from it.
+
+    Each absolute-path-looking token is normalized so ``/etc//passwd``,
+    ``/etc/./passwd`` and ``/home/x/../alice`` become the canonical spelling.
+    Additional copies strip a trailing ``-`` from path segments (the Debian
+    backup-file form) and apply Unicode NFC (canonical username spelling).
+
+    Only the always-on high-confidence patterns are scanned against these
+    copies.  Broad host-prefix patterns stay URL-scoped and are deliberately
+    not applied to normalized text, because normalizing a URL's host and path
+    could turn an ordinary search-result URL into a host-path false positive.
+    """
+    if b"/" not in data:
+        return []
+    out: list[bytes] = []
+    seen: set[bytes] = {data}
+
+    def add(value: bytes) -> None:
+        if value not in seen:
+            seen.add(value)
+            out.append(value)
+
+    normalized = _PATH_TOKEN_RE.sub(
+        lambda match: _normalize_path_token(match.group(0)), data)
+    add(normalized)
+    add(_PATH_SEGMENT_TRAILING_DASH_RE.sub(b"", normalized))
+    try:
+        text = normalized.decode("utf-8")
+    except UnicodeDecodeError:
+        return out
+    folded = unicodedata.normalize("NFC", text).encode("utf-8")
+    add(folded)
+    add(_PATH_SEGMENT_TRAILING_DASH_RE.sub(b"", folded))
+    return out
+
+
 def _url_spans(candidate: bytes) -> list[tuple[int, int]]:
     return [(match.start(), _url_span_end(match, candidate))
             for match in _URL_SPAN_RE.finditer(candidate)]
@@ -1210,6 +1327,17 @@ def _pattern_hits(data: bytes, *,
                 hits.append((name, candidate, match.start()))
                 if limit is not None and len(hits) >= limit:
                     return hits
+        # Equivalent spellings of a high-confidence path must not evade the
+        # always-on patterns.  The normalized copies are consumed only here so
+        # URL-scoped broad patterns keep their original semantics.
+        for normalized in _normalized_candidates(candidate):
+            for name, pattern in _DENY_PATTERNS:
+                if name not in _HIGH_CONFIDENCE_PATTERNS:
+                    continue
+                for match in pattern.finditer(normalized):
+                    hits.append((name, normalized, match.start()))
+                    if limit is not None and len(hits) >= limit:
+                        return hits
     return hits
 
 
