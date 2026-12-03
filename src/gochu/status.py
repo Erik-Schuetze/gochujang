@@ -7,24 +7,69 @@ from pathlib import Path
 from typing import Any
 
 from . import util
+from .db import SYNTHETIC_WORLDS, real_session_sql
 from .paths import Paths
 
 
+def _session_clause(*, include_mock: bool, column: str = "session_id") -> str:
+    return real_session_sql(column, include_mock=include_mock)
+
+
+def _scope_clauses(*, include_mock: bool, include_synthetic: bool,
+                   exclude_worlds: tuple[str, ...]) -> tuple[str, list[Any]]:
+    """SQL predicate fragment for the research / raw scope choice."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if not include_mock:
+        clauses.append(_session_clause(include_mock=False))
+    worlds = tuple(exclude_worlds)
+    if include_synthetic:
+        # Explicit inclusion wins over the default synthetic-world exclusion,
+        # while any other caller-supplied excluded worlds still apply.
+        worlds = tuple(w for w in worlds if w not in SYNTHETIC_WORLDS)
+    else:
+        worlds = tuple(dict.fromkeys((*worlds, *SYNTHETIC_WORLDS)))
+    if worlds:
+        clauses.append("(world IS NULL OR world NOT IN (" +
+                       ",".join("?" for _ in worlds) + "))")
+        params.extend(worlds)
+    return ((" AND " + " AND ".join(clauses)) if clauses else ""), params
+
+
 def build_status(paths: Paths, store, *, state: str, session_id: str | None = None,
-                 extra: dict[str, Any] | None = None) -> dict[str, Any]:
+                 extra: dict[str, Any] | None = None, include_mock: bool = False,
+                 include_synthetic: bool = False,
+                 exclude_worlds: tuple[str, ...] = SYNTHETIC_WORLDS) -> dict[str, Any]:
+    """Build the machine-readable status export.
+
+    Research-facing by default: mock sessions and synthetic-world observations
+    are omitted from counts, evidence and recent activity.  Pass
+    ``include_mock=True`` / ``include_synthetic=True`` for raw views.
+    ``research_scope`` always reports the breakdown of what was hidden.
+    """
     session = store.get_session(session_id) if session_id else None
-    stats = store.stats()
+    stats = store.stats(include_mock=include_mock,
+                        include_synthetic=include_synthetic)
     last_step = store.one("SELECT * FROM steps ORDER BY id DESC LIMIT 1")
+    session_clause = _session_clause(include_mock=include_mock)
     open_questions = store.all(
         "SELECT id,text,kind,status,created_at FROM questions WHERE status='open' "
-        "ORDER BY created_at DESC LIMIT 8")
-    last_surprise = store.one("SELECT * FROM surprises ORDER BY created_at DESC LIMIT 1")
-    last_artifact = store.one("SELECT * FROM artifacts ORDER BY created_at DESC LIMIT 1")
+        f"AND {session_clause} ORDER BY created_at DESC LIMIT 8")
+    last_surprise = store.one(
+        f"SELECT * FROM surprises WHERE {session_clause} "
+        "ORDER BY created_at DESC LIMIT 1")
+    last_artifact = store.one(
+        f"SELECT * FROM artifacts WHERE {session_clause} "
+        "ORDER BY created_at DESC LIMIT 1")
     unresolved = store.all(
         "SELECT id,theory_id,target_json,expected_json,created_at FROM predictions "
-        "WHERE resolved=0 ORDER BY created_at DESC LIMIT 5")
+        f"WHERE resolved=0 AND {session_clause} ORDER BY created_at DESC LIMIT 5")
+    scope_sql, scope_params = _scope_clauses(
+        include_mock=include_mock, include_synthetic=include_synthetic,
+        exclude_worlds=exclude_worlds)
     evidence = store.all(
-        "SELECT trust, COUNT(*) AS n FROM observations GROUP BY trust")
+        "SELECT trust, COUNT(*) AS n FROM observations WHERE 1=1" + scope_sql +
+        " GROUP BY trust", tuple(scope_params))
     model_meta = None
     meta_path = paths.server_dir / "server.json"
     if meta_path.exists():
@@ -54,6 +99,16 @@ def build_status(paths: Paths, store, *, state: str, session_id: str | None = No
         "last_artifact": last_artifact,
         "evidence_balance": {row["trust"]: row["n"] for row in evidence},
         "counts": stats,
+        "research_scope": {
+            "include_mock": include_mock,
+            "include_synthetic": include_synthetic,
+            "excluded_worlds": list(exclude_worlds),
+            "worlds": stats.get("worlds", {}),
+            "excluded": stats.get("excluded", {}),
+            "sources": store.source_breakdown(
+                exclude_mock=not include_mock,
+                exclude_worlds=() if include_synthetic else tuple(exclude_worlds)),
+        },
         "model": {
             "owned": bool(model_meta and model_meta.get("owned")),
             "pid": model_meta.get("pid") if model_meta else None,
@@ -69,8 +124,13 @@ def build_status(paths: Paths, store, *, state: str, session_id: str | None = No
 
 
 def write_status(paths: Paths, store, *, state: str, session_id: str | None = None,
-                 extra: dict[str, Any] | None = None) -> dict[str, Any]:
-    status = build_status(paths, store, state=state, session_id=session_id, extra=extra)
+                 extra: dict[str, Any] | None = None, include_mock: bool = False,
+                 include_synthetic: bool = False,
+                 exclude_worlds: tuple[str, ...] = SYNTHETIC_WORLDS) -> dict[str, Any]:
+    status = build_status(
+        paths, store, state=state, session_id=session_id, extra=extra,
+        include_mock=include_mock, include_synthetic=include_synthetic,
+        exclude_worlds=exclude_worlds)
     text = json.dumps(status, indent=2, sort_keys=True, ensure_ascii=False)
     util.atomic_write(paths.status_json, text, mode=0o600)
     paths.lab_out.mkdir(parents=True, exist_ok=True)
