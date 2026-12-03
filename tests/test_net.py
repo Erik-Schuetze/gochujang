@@ -9,14 +9,19 @@ the SearXNG LAN exception is exercised without any seam.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import ipaddress
 import json
 import os
+import shutil
+import signal
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
+import zlib
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -145,7 +150,8 @@ class _NetTestCase(unittest.TestCase):
         self.addCleanup(server.stop)
         return server
 
-    def policy(self, server: _TestServer | None = None,
+    def policy(self, server: _TestServer | None = None, *,
+               searxng: bool = False,
                **overrides: object) -> net.HttpPolicy:
         values: dict[str, object] = {
             "connect_timeout": 1.0,
@@ -154,10 +160,20 @@ class _NetTestCase(unittest.TestCase):
             "cache_ttl_s": 0.0,
             "max_retry_after_s": 1.0,
         }
-        if server is not None:
+        # Fetch tests use the fixture server as an ordinary public target, so
+        # the fixture origin must not double as the reserved SearXNG origin.
+        if server is not None and searxng:
             values["searxng_origin"] = server.origin
         values.update(overrides)
         return net.HttpPolicy(**values)  # type: ignore[arg-type]
+
+    def screening_policy(self) -> net.HttpPolicy:
+        """Policy with a configured SearXNG origin that is never contacted.
+
+        Query screening runs before any socket work, so tests can exercise it
+        without a fixture server.
+        """
+        return self.policy(searxng_origin="http://172.16.5.2:8080")
 
     def allow_local(self, server: _TestServer) -> None:
         """Narrow test seam: loopback is public and this port is allowed."""
@@ -208,7 +224,7 @@ class SearchParsingTests(_NetTestCase):
             ],
         }
         server = self.start_server(lambda _request: _search_response(payload))
-        response = net.search("anything", self.policy(server))
+        response = net.search("anything", self.policy(server, searxng=True))
 
         self.assertEqual(len(response.results), 3)
         first, second, third = response.results
@@ -239,7 +255,7 @@ class SearchParsingTests(_NetTestCase):
             "unresponsive_engines": {"google": "timeout"},
         }
         server = self.start_server(lambda _request: _search_response(payload))
-        response = net.search("question", self.policy(server))
+        response = net.search("question", self.policy(server, searxng=True))
         self.assertEqual(response.results, ())
         self.assertEqual(response.answers, ("forty two",))
         self.assertEqual(response.unresponsive_engines,
@@ -248,7 +264,7 @@ class SearchParsingTests(_NetTestCase):
     def test_search_rejects_non_object_payload(self):
         server = self.start_server(lambda _request: _search_response([]))
         with self.assertRaises(net.BadResponse):
-            net.search("question", self.policy(server))
+            net.search("question", self.policy(server, searxng=True))
 
     def test_search_refuses_redirect_without_following(self):
         def responder(_request):
@@ -256,19 +272,19 @@ class SearchParsingTests(_NetTestCase):
 
         server = self.start_server(responder)
         with self.assertRaises(net.BlockedRedirect):
-            net.search("question", self.policy(server))
+            net.search("question", self.policy(server, searxng=True))
         self.assertEqual(server.paths, ["/search"])
 
     def test_search_requires_json_content_type(self):
         server = self.start_server(
             lambda _request: _text(b"<html>no</html>", "text/html"))
         with self.assertRaises(net.UnsupportedContentType):
-            net.search("question", self.policy(server))
+            net.search("question", self.policy(server, searxng=True))
 
     def test_search_cache_key_separates_query_and_engines(self):
         server = self.start_server(
             lambda _request: _search_response({"results": []}))
-        policy = self.policy(server, cache_ttl_s=60)
+        policy = self.policy(server, searxng=True, cache_ttl_s=60)
         net.search("q", policy)
         net.search("q", policy)
         self.assertEqual(len(server.requests), 1)
@@ -282,7 +298,7 @@ class SearchParsingTests(_NetTestCase):
     def test_search_rejects_bad_engine_filter(self):
         server = self.start_server(
             lambda _request: _search_response({"results": []}))
-        policy = self.policy(server)
+        policy = self.policy(server, searxng=True)
         for engines in ("google, bing", "google;drop", "bad engine"):
             with self.subTest(engines=engines):
                 with self.assertRaises(net.BlockedInput):
@@ -436,6 +452,28 @@ class FetchExtractionTests(_NetTestCase):
         result = net.fetch(server.url("/text"), self.policy(
             server, max_raw_bytes=100_000, max_text_bytes=50))
         self.assertLessEqual(len(result.text.encode("utf-8")), 50)
+
+    def test_content_encoding_is_not_decompressed_or_advertised(self):
+        plain = b"compressed hello"
+        cases = {
+            "gzip": gzip.compress(plain),
+            "deflate": zlib.compress(plain),
+        }
+        for encoding, body in cases.items():
+            with self.subTest(encoding=encoding):
+                server = self.start_server(lambda _request, body=body: _Response(
+                    200, body, {"Content-Type": "text/plain",
+                                "Content-Encoding": encoding}))
+                self.allow_local(server)
+                result = net.fetch(server.url("/encoded"),
+                                   self.policy(server))
+                # The body is surfaced as opaque bytes; it is never inflated.
+                self.assertNotEqual(result.text, "compressed hello")
+                self.assertEqual(result.raw_bytes, len(body))
+                self.assertEqual(result.raw_sha256,
+                                 hashlib.sha256(body).hexdigest())
+                request = server.requests[0][1]
+                self.assertIsNone(request.header("accept-encoding"))
 
     def test_unsupported_content_type(self):
         server = self.start_server(lambda _request: _Response(
@@ -660,6 +698,23 @@ class CacheRateRetryTests(_NetTestCase):
 # --------------------------------------------------------------------------
 
 class PdfTests(_NetTestCase):
+    def _fake_tool(self, script: str) -> str:
+        """Create an executable ``pdftotext`` stand-in and return its path."""
+        directory = tempfile.mkdtemp(prefix="gochu-pdftotext-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, "pdftotext")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n" + script + "\n")
+        os.chmod(path, 0o755)
+        return path
+
+    def _pdf_server(self) -> _TestServer:
+        body = b"%PDF-1.4 fake payload"
+        server = self.start_server(lambda _request: _Response(
+            200, body, {"Content-Type": "application/pdf"}))
+        self.allow_local(server)
+        return server
+
     def test_pdf_without_pdftotext_is_structured(self):
         body = b"%PDF-1.4 fake payload"
         server = self.start_server(lambda _request: _Response(
@@ -675,36 +730,102 @@ class PdfTests(_NetTestCase):
         self.assertEqual(result.text, "")
 
     def test_pdf_uses_pdftotext_with_fixed_argv(self):
-        body = b"%PDF-1.4 fake payload"
-        server = self.start_server(lambda _request: _Response(
-            200, body, {"Content-Type": "application/pdf"}))
-        self.allow_local(server)
-        completed = subprocess.CompletedProcess(
-            args=[], returncode=0, stdout=b"PDF text here", stderr=b"")
+        server = self._pdf_server()
+        executable = self._fake_tool('printf "PDF text here"')
+        real_popen = subprocess.Popen
+        seen: dict[str, object] = {}
+
+        def recording_popen(*args, **kwargs):
+            seen["args"] = args
+            seen["kwargs"] = kwargs
+            return real_popen(*args, **kwargs)
+
         policy = self.policy(server, pdf_timeout_s=3.0, max_pdf_bytes=1000)
-        with mock.patch.object(net.shutil, "which",
-                               return_value="/usr/bin/pdftotext"), \
-                mock.patch.object(net.subprocess, "run",
-                                  return_value=completed) as run:
+        with mock.patch.object(net.shutil, "which", return_value=executable), \
+                mock.patch.object(net.subprocess, "Popen",
+                                  side_effect=recording_popen):
             result = net.fetch(server.url("/doc.pdf"), policy)
         self.assertEqual(result.kind, "ok")
         self.assertEqual(result.text, "PDF text here")
-        argv = run.call_args.args[0]
-        self.assertEqual(argv, ["/usr/bin/pdftotext", "-", "-"])
-        kwargs = run.call_args.kwargs
-        self.assertEqual(kwargs["timeout"], 3.0)
-        self.assertIs(kwargs.get("shell", False), False)
-        self.assertEqual(kwargs["input"], body[:1000])
+        self.assertEqual(seen["args"][0], [executable, "-", "-"])
+        kwargs = seen["kwargs"]
+        self.assertIs(kwargs.get("shell"), False)
+        self.assertEqual(kwargs.get("stdin"), subprocess.PIPE)
+        self.assertEqual(kwargs.get("stdout"), subprocess.PIPE)
+        self.assertEqual(kwargs.get("stderr"), subprocess.DEVNULL)
 
-    def test_pdf_timeout_returns_unavailable(self):
+    def test_pdf_input_is_capped(self):
+        body = b"%PDF-1.4 " + b"x" * 5000
         server = self.start_server(lambda _request: _Response(
-            200, b"%PDF-1.4", {"Content-Type": "application/pdf"}))
+            200, body, {"Content-Type": "application/pdf"}))
         self.allow_local(server)
-        with mock.patch.object(net.shutil, "which",
-                               return_value="/usr/bin/pdftotext"), \
-                mock.patch.object(
-                    net.subprocess, "run",
-                    side_effect=subprocess.TimeoutExpired("pdftotext", 1)):
+        capture = os.path.join(
+            tempfile.mkdtemp(prefix="gochu-pdf-capture-"), "input.bin")
+        self.addCleanup(shutil.rmtree, os.path.dirname(capture), True)
+        executable = self._fake_tool('cat > "$GOCHU_PDF_CAPTURE"')
+        policy = self.policy(
+            server, pdf_timeout_s=3.0, max_raw_bytes=100_000,
+            max_pdf_bytes=1234)
+        with mock.patch.object(net.shutil, "which", return_value=executable), \
+                mock.patch.dict(os.environ,
+                                {"GOCHU_PDF_CAPTURE": capture}):
+            result = net.fetch(server.url("/doc.pdf"), policy)
+        self.assertEqual(result.kind, "ok")
+        with open(capture, "rb") as handle:
+            self.assertEqual(len(handle.read()), 1234)
+
+    def test_pdf_unbounded_output_is_truncated_and_killed(self):
+        server = self._pdf_server()
+        cap = 1000
+        executable = self._fake_tool(
+            "while :; do printf 'AAAAAAAAAAAAAAAA'; done")
+        real_popen = subprocess.Popen
+        procs: list[subprocess.Popen] = []
+
+        def recording_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            procs.append(proc)
+            return proc
+
+        policy = self.policy(server, pdf_timeout_s=5.0, max_text_bytes=cap,
+                             max_pdf_bytes=1_000_000, max_raw_bytes=100_000)
+        with mock.patch.object(net.shutil, "which", return_value=executable), \
+                mock.patch.object(net.subprocess, "Popen",
+                                  side_effect=recording_popen):
+            result = net.fetch(server.url("/doc.pdf"), policy)
+        self.assertEqual(result.kind, "ok")
+        self.assertLessEqual(len(result.text.encode("utf-8")), cap)
+        self.assertTrue(procs)
+        # The child was killed as soon as the cap was exceeded (SIGKILL).
+        self.assertEqual(procs[0].returncode, -signal.SIGKILL)
+
+    def test_pdf_timeout_kills_child_and_returns_unavailable(self):
+        server = self._pdf_server()
+        executable = self._fake_tool("exec sleep 30")
+        real_popen = subprocess.Popen
+        procs: list[subprocess.Popen] = []
+
+        def recording_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            procs.append(proc)
+            return proc
+
+        policy = self.policy(server, pdf_timeout_s=0.3)
+        started = time.monotonic()
+        with mock.patch.object(net.shutil, "which", return_value=executable), \
+                mock.patch.object(net.subprocess, "Popen",
+                                  side_effect=recording_popen):
+            result = net.fetch(server.url("/doc.pdf"), policy)
+        self.assertLess(time.monotonic() - started, 3.0)
+        self.assertEqual(result.kind, "pdf_unavailable")
+        self.assertEqual(result.text, "")
+        self.assertTrue(procs)
+        self.assertEqual(procs[0].returncode, -signal.SIGKILL)
+
+    def test_pdf_nonzero_exit_returns_unavailable(self):
+        server = self._pdf_server()
+        executable = self._fake_tool("exit 3")
+        with mock.patch.object(net.shutil, "which", return_value=executable):
             result = net.fetch(server.url("/doc.pdf"), self.policy(server))
         self.assertEqual(result.kind, "pdf_unavailable")
 
@@ -724,7 +845,9 @@ class SecurityTests(_NetTestCase):
 
     def test_userinfo_is_blocked(self):
         for url in ("http://user:pass@example.com/",
-                    "http://user@example.com/"):
+                    "http://user@example.com/",
+                    "http://user%40host@example.com/",
+                    "http://example.com:443@127.0.0.1/"):
             with self.subTest(url=url):
                 with self.assertRaises(net.BlockedInput):
                     net.fetch(url, self.policy())
@@ -746,6 +869,10 @@ class SecurityTests(_NetTestCase):
             "http://224.0.0.1/",
             "http://[::1]/",
             "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://[::ffff:172.16.5.5]/",
+            "http://[::ffff:169.254.1.1]/",
+            "http://[::ffff:0.0.0.0]/",
             "http://0.0.0.0/",
             "http://198.18.0.1/",
         )
@@ -753,8 +880,11 @@ class SecurityTests(_NetTestCase):
             with self.subTest(url=url):
                 with self.assertRaises(net.BlockedPrivate):
                     net.fetch(url, self.policy())
-        self.assertFalse(net._public_ip("::ffff:127.0.0.1"))
-        self.assertFalse(net._public_ip("::ffff:10.0.0.1"))
+        for address in ("::ffff:127.0.0.1", "::ffff:10.0.0.1",
+                        "::ffff:172.16.5.5", "::ffff:169.254.1.1",
+                        "::ffff:0.0.0.0", "::ffff:224.0.0.1"):
+            with self.subTest(address=address):
+                self.assertFalse(net._public_ip(address))
 
     def test_every_resolved_address_must_be_public(self):
         with mock.patch.object(
@@ -778,21 +908,23 @@ class SecurityTests(_NetTestCase):
         self.assertEqual(result.text, "pinned")
         self.assertEqual(calls, ["rebind.test"])
 
-    def test_searxng_exact_origin_exception_and_isolation(self):
+    def test_searxng_origin_is_reserved_for_search(self):
         server = self.start_server(lambda _request: _search_response(
             {"results": [{"url": "https://example.com/", "title": "T"}]}))
-        policy = self.policy(server)
+        policy = self.policy(server, searxng=True)
         response = net.search("lan query", policy)
         self.assertEqual(len(response.results), 1)
         self.assertEqual(server.requests[0][1].path.split("?")[0], "/search")
 
-        # The same exact origin and /search is also reachable through fetch.
-        fetched = net.fetch(server.url("/search?q=x&format=json"), policy)
-        self.assertEqual(fetched.http_status, 200)
+        # fetch() refuses the exact configured origin on every path,
+        # including /search; search() is the only entry point.
+        for path in ("/search?q=x&format=json", "/search", "/other", "/"):
+            with self.subTest(path=path):
+                with self.assertRaises(net.BlockedInput) as caught:
+                    net.fetch(server.url(path), policy)
+                self.assertIn("search", str(caught.exception).lower())
+        self.assertEqual(server.paths, ["/search"])
 
-        # No other path on the same private origin is reachable.
-        with self.assertRaises(net.BlockedPort):
-            net.fetch(server.url("/other"), policy)
         # A private host on a normal port is still blocked.
         with self.assertRaises(net.BlockedPrivate):
             net.fetch("http://127.0.0.1/", policy)
@@ -801,15 +933,37 @@ class SecurityTests(_NetTestCase):
         # A different private host on the SearXNG port is not exempt.
         with self.assertRaises(net.BlockedPort):
             net.fetch(f"http://172.16.5.5:{server.port}/search", policy)
-        self.assertNotIn("/other", server.paths)
+
+    def test_redirect_to_searxng_origin_is_refused(self):
+        searxng = self.start_server(
+            lambda _request: _search_response({"results": []}))
+        target = searxng.url("/search?q=leak")
+        other = self.start_server(
+            lambda _request: _Response(302, b"", {"Location": target}))
+
+        def responder(request):
+            if urlsplit(request.path).path == "/jump":
+                return _Response(302, b"", {"Location": target})
+            return _text(b"plain")
+
+        other.responder = responder
+        self.allow_local(other)
+        policy = self.policy(searxng, searxng=True)
+        with self.assertRaises(net.BlockedInput):
+            net.fetch(other.url("/jump"), policy)
+        # Neither the redirect source's second hop nor the SearXNG origin
+        # itself was contacted.
+        self.assertEqual(other.paths, ["/jump"])
+        self.assertEqual(searxng.requests, [])
 
     def test_searxng_redirects_are_refused(self):
         server = self.start_server(
             lambda _request: _Response(302, b"", {"Location": "/next"}))
-        policy = self.policy(server)
+        policy = self.policy(server, searxng=True)
         with self.assertRaises(net.BlockedRedirect):
             net.search("query", policy)
-        with self.assertRaises(net.BlockedRedirect):
+        # fetch() refuses the origin outright, before it can see a redirect.
+        with self.assertRaises(net.BlockedInput):
             net.fetch(server.url("/search?q=x"), policy)
         self.assertNotIn("/next", server.paths)
 
@@ -824,7 +978,7 @@ class SecurityTests(_NetTestCase):
         for query in queries:
             with self.subTest(query=query):
                 with self.assertRaises(net.BlockedInput):
-                    net.search(query, self.policy())
+                    net.search(query, self.screening_policy())
         urls = (
             "http://example.com/?api_key=abcdef1234",
             "http://example.com/?token=abcd1234",
@@ -849,7 +1003,51 @@ class SecurityTests(_NetTestCase):
         for query in ("read /home/alice/notes", "show /etc/passwd"):
             with self.subTest(query=query):
                 with self.assertRaises(net.BlockedInput):
-                    net.search(query, self.policy())
+                    net.search(query, self.screening_policy())
+
+    def test_repeatedly_encoded_local_paths_are_rejected(self):
+        urls = (
+            "http://example.com/%2Fhome/alice",
+            "http://example.com/%252Fhome/alice",
+            "http://example.com/%25252Fhome/alice",
+            "http://example.com/?path=%252Fetc/passwd",
+            "http://example.com/?path=%25252Fetc/passwd",
+            "http://example.com/%252FUsers/alice",
+            "http://example.com/%252Fprivate/var/db",
+        )
+        for url in urls:
+            with self.subTest(url=url):
+                with self.assertRaises(net.BlockedInput):
+                    net.fetch(url, self.policy())
+        queries = (
+            "read %252Fhome/alice/notes",
+            "show %25252Fetc/passwd",
+        )
+        for query in queries:
+            with self.subTest(query=query):
+                with self.assertRaises(net.BlockedInput):
+                    net.search(query, self.screening_policy())
+
+    def test_repeatedly_encoded_secrets_are_rejected(self):
+        urls = (
+            "http://example.com/?api_key%3Dabcdef1234",
+            "http://example.com/?api_key%253Dabcdef1234",
+            "http://example.com/?api_key%25253Dabcdef1234",
+            "http://example.com/?token=%2523abcdef1234",
+        )
+        for url in urls:
+            with self.subTest(url=url):
+                with self.assertRaises(net.BlockedInput):
+                    net.fetch(url, self.policy())
+
+    def test_plus_is_treated_as_space_when_screening(self):
+        # Without ``+`` -> space normalisation the bearer pattern would miss
+        # the space-separated credential.
+        with self.assertRaises(net.BlockedInput):
+            net.fetch("http://example.com/?q=Bearer+abcdefghijklmnop",
+                      self.policy())
+        with self.assertRaises(net.BlockedInput):
+            net.fetch("http://example.com/?token%3Dabcd+efgh", self.policy())
 
     def test_screening_errors_do_not_leak_paths(self):
         with self.assertRaises(net.BlockedInput) as caught:
@@ -862,12 +1060,12 @@ class SecurityTests(_NetTestCase):
         with self.assertRaises(net.BlockedInput):
             net.fetch("http://example.com/\r\nX-Injected: yes", self.policy())
         with self.assertRaises(net.BlockedInput):
-            net.search("hello\r\nworld", self.policy())
+            net.search("hello\r\nworld", self.screening_policy())
 
     def test_query_length_cap(self):
         server = self.start_server(
             lambda _request: _search_response({"results": []}))
-        policy = self.policy(server, max_query_chars=10)
+        policy = self.policy(server, searxng=True, max_query_chars=10)
         with self.assertRaises(net.BlockedInput):
             net.search("x" * 11, policy)
         with self.assertRaises(net.BlockedInput):

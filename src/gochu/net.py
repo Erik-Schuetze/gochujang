@@ -35,8 +35,14 @@ Security invariants
   before every hop.
 * The only private-network exception is the exact configured SearXNG origin
   (scheme + host + port) with path ``/search``.  HTTP is permitted for that
-  origin only.  Redirects from it are refused and search never follows a
-  redirect.  No other private host is reachable.
+  origin only, and only through :func:`search`: :func:`fetch` refuses the
+  configured origin entirely (every path), including redirect hops.  Search
+  never follows a redirect.  No other private host is reachable.
+* Percent-encoding in queries and URLs is decoded repeatedly (bounded) before
+  credential and local-path screening, so double/triple-encoded payloads and
+  query ``+`` (space) forms cannot bypass it.
+* PDF extraction streams ``pdftotext`` output under a byte cap and kills the
+  child once the cap is exceeded; it never buffers unbounded output.
 * HTTP environment proxies are ignored by construction: the module uses
   ``socket``/``http.client`` directly and never calls ``urllib.request``.
 * ``Authorization`` headers are never added.  Request headers are limited to
@@ -365,26 +371,66 @@ def _safe_header_value(value: str | None) -> str | None:
     return value
 
 
+#: Percent-decoding is repeated at most this many times while screening.
+#: Three rounds cover double- and triple-encoded payloads without allowing an
+#: adversarial string to make screening loop.
+_MAX_DECODE_ROUNDS = 3
+
+
+def _percent_variants(text: str, *, plus_as_space: bool = False) -> list[str]:
+    """Return ``text`` plus its repeatedly percent-decoded forms.
+
+    ``plus_as_space`` additionally applies form-style ``+`` -> space
+    normalisation, as used for query strings.  Decoding stops as soon as a
+    round makes no change.
+    """
+    variants = [text]
+    current = text
+    for _ in range(_MAX_DECODE_ROUNDS):
+        try:
+            decoded = (urllib.parse.unquote_plus(current) if plus_as_space
+                       else urllib.parse.unquote(current))
+        except (ValueError, UnicodeDecodeError):
+            break
+        if decoded == current:
+            break
+        variants.append(decoded)
+        current = decoded
+    return variants
+
+
+def _screening_variants(text: str) -> list[str]:
+    """All plain and query-style decoding variants used for screening."""
+    variants = _percent_variants(text)
+    variants.extend(_percent_variants(text, plus_as_space=True))
+    return variants
+
+
 def _contains_secret(text: str) -> bool:
-    candidates = {text}
-    try:
-        candidates.add(urllib.parse.unquote(text))
-    except (ValueError, UnicodeDecodeError):
-        pass
     return any(pattern.search(candidate)
-               for candidate in candidates
+               for candidate in _screening_variants(text)
                for pattern in _SECRET_PATTERNS)
 
 
 def _contains_local_path(text: str) -> bool:
-    candidates = {text}
-    try:
-        candidates.add(urllib.parse.unquote(text))
-    except (ValueError, UnicodeDecodeError):
-        pass
-    return any(pattern.search(candidate)
-               for candidate in candidates
-               for pattern in _LOCAL_PATH_PATTERNS)
+    for candidate in _screening_variants(text):
+        # Decoded encoded slashes can produce ``//home``; collapse runs of
+        # slashes so the boundary patterns still recognise the path.
+        candidate = re.sub(r"/{2,}", "/", candidate)
+        if any(pattern.search(candidate)
+               for pattern in _LOCAL_PATH_PATTERNS):
+            return True
+    return False
+
+
+def _path_is_local(path: str) -> bool:
+    """True if any decoded form of a URL path is an absolute local path."""
+    for variant in _percent_variants(path):
+        variant = re.sub(r"/{2,}", "/", variant)
+        if re.match(r"^/(?:home|Users|etc|root|private|var|opt|tmp)(?:/|$)",
+                    variant, re.IGNORECASE):
+            return True
+    return False
 
 
 def screen_query(query: str, policy: HttpPolicy) -> str:
@@ -432,13 +478,9 @@ def screen_url(url: str, policy: HttpPolicy) -> str:
     if _contains_local_path(url):
         raise BlockedInput("URL contains an absolute local path")
     # A URL path such as ``/home/alice`` is preceded by the host, so the
-    # generic boundary regex above cannot see it; check the path directly.
-    try:
-        decoded_path = urllib.parse.unquote(parsed.path)
-    except (ValueError, UnicodeDecodeError):
-        decoded_path = parsed.path
-    if re.match(r"^/(?:home|Users|etc|root|private|var|opt|tmp)(?:/|$)",
-                decoded_path, re.IGNORECASE):
+    # generic boundary regex above cannot see it; check every decoded form of
+    # the path directly (double/triple percent-encoding included).
+    if _path_is_local(parsed.path):
         raise BlockedInput("URL contains an absolute local path")
     return url
 
@@ -528,9 +570,9 @@ def _origin_tuple(value: str) -> tuple[str, str, int]:
     return scheme, host, int(port)
 
 
-def _is_searxng_endpoint(parsed: urllib.parse.SplitResult,
-                         policy: HttpPolicy) -> bool:
-    """True for the exact configured SearXNG origin and ``/search`` path."""
+def _is_searxng_origin(parsed: urllib.parse.SplitResult,
+                       policy: HttpPolicy) -> bool:
+    """True for the exact configured SearXNG origin (any path)."""
     if not policy.searxng_origin:
         return False
     origin_scheme, origin_host, origin_port = _origin_tuple(policy.searxng_origin)
@@ -542,9 +584,15 @@ def _is_searxng_endpoint(parsed: urllib.parse.SplitResult,
         return False
     if port is None:
         port = _default_port(scheme)
-    path = parsed.path or "/"
     return (scheme == origin_scheme and host == origin_host
-            and int(port) == origin_port and path == "/search")
+            and int(port) == origin_port)
+
+
+def _is_searxng_endpoint(parsed: urllib.parse.SplitResult,
+                         policy: HttpPolicy) -> bool:
+    """True for the exact configured SearXNG origin and ``/search`` path."""
+    path = parsed.path or "/"
+    return _is_searxng_origin(parsed, policy) and path == "/search"
 
 
 def _validate_target(url: str, policy: HttpPolicy, *,
@@ -1017,29 +1065,113 @@ def _extract_links(base_url: str, raw_links: Iterable[str],
 # PDF
 # --------------------------------------------------------------------------
 
+def _kill_process(proc: subprocess.Popen) -> None:
+    """Best-effort kill and reap of a child process."""
+    try:
+        proc.kill()
+    except (OSError, ProcessLookupError):
+        pass
+    try:
+        proc.wait(timeout=1.0)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
 def _extract_pdf(raw: bytes, policy: HttpPolicy) -> tuple[str, bool]:
-    """Return ``(text, ok)``; ``ok`` is False when pdftotext is unavailable."""
+    """Return ``(text, ok)``; ``ok`` is False when extraction fails.
+
+    ``pdftotext`` is spawned with a fixed argv (``- -``), no shell, and its
+    output is streamed rather than buffered: at most ``max_text_bytes + 1``
+    bytes are read, after which the child is killed.  This keeps a crafted
+    PDF from exhausting harness memory.  Input is capped at
+    ``max_pdf_bytes`` and the whole operation is bounded by
+    ``pdf_timeout_s``.
+    """
     try:
         executable = shutil.which("pdftotext")
     except (OSError, AttributeError):
         executable = None
     if not executable:
         return "", False
+    cap = max(0, int(policy.max_text_bytes))
+    data = raw[:max(0, int(policy.max_pdf_bytes))]
     try:
-        completed = subprocess.run(
+        proc = subprocess.Popen(
             [executable, "-", "-"],
-            input=raw[:policy.max_pdf_bytes],
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=policy.pdf_timeout_s,
-            check=False,
+            stderr=subprocess.DEVNULL,
+            shell=False,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         return "", False
-    if completed.returncode != 0:
+
+    collected = bytearray()
+    exceeded = threading.Event()
+
+    def feed() -> None:
+        try:
+            if proc.stdin is not None:
+                proc.stdin.write(data)
+                proc.stdin.close()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+
+    def drain() -> None:
+        try:
+            while proc.stdout is not None:
+                chunk = proc.stdout.read1(65536)
+                if not chunk:
+                    break
+                room = cap + 1 - len(collected)
+                if room > 0:
+                    collected.extend(chunk[:room])
+                if len(collected) > cap:
+                    exceeded.set()
+                    break
+        except (OSError, ValueError):
+            pass
+
+    feeder = threading.Thread(target=feed, daemon=True)
+    reader = threading.Thread(target=drain, daemon=True)
+    deadline = time.monotonic() + max(0.0, float(policy.pdf_timeout_s))
+    feeder.start()
+    reader.start()
+
+    timed_out = False
+    try:
+        reader.join(max(0.0, deadline - time.monotonic()))
+        if reader.is_alive():
+            timed_out = True
+        if timed_out or exceeded.is_set():
+            _kill_process(proc)
+        else:
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                _kill_process(proc)
+                timed_out = True
+    finally:
+        if proc.returncode is None:
+            _kill_process(proc)
+        feeder.join(timeout=0.5)
+        reader.join(timeout=0.5)
+        for stream in (proc.stdin, proc.stdout):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+
+    if timed_out:
         return "", False
-    text = completed.stdout.decode("utf-8", "replace")
-    return _truncate_bytes(_normalise_text(text), policy.max_text_bytes), True
+    if exceeded.is_set():
+        text = collected[:cap].decode("utf-8", "replace")
+        return _truncate_bytes(_normalise_text(text), cap), True
+    if proc.returncode != 0:
+        return "", False
+    text = collected.decode("utf-8", "replace")
+    return _truncate_bytes(_normalise_text(text), cap), True
 
 
 # --------------------------------------------------------------------------
@@ -1284,8 +1416,15 @@ def fetch(url: str, policy: HttpPolicy) -> RetrievalResult:
     Raises a typed :class:`NetError` subclass on refusal or failure.  Redirect
     targets are screened and validated before every hop.  The final result's
     ``redirect_chain`` lists the URLs visited before the final response.
+
+    The configured SearXNG origin is refused outright, for every path: it is
+    reachable only through :func:`search`, which applies query screening and
+    honours ``web.search_enabled`` at a higher layer.
     """
     requested_url = screen_url(url, policy)
+    if _is_searxng_origin(urllib.parse.urlsplit(requested_url), policy):
+        raise BlockedInput(
+            "the configured SearXNG origin is reserved for search()")
     current = requested_url
     redirect_chain: list[str] = []
     key = ("url", canonical_url(requested_url))
@@ -1300,10 +1439,14 @@ def fetch(url: str, policy: HttpPolicy) -> RetrievalResult:
     validators = entry
     hop = 0
     while True:
+        # A redirect may not lead back to the reserved SearXNG origin either.
+        if _is_searxng_origin(urllib.parse.urlsplit(current), policy):
+            raise BlockedInput(
+                "the configured SearXNG origin is reserved for search()")
         parsed, port, pinned = _validate_target(current, policy,
-                                                allow_searxng=True)
+                                                allow_searxng=False)
         # Re-check the pinned literal immediately before connecting.
-        if not _is_searxng_endpoint(parsed, policy) and not _is_public_address(pinned):
+        if not _is_public_address(pinned):
             raise BlockedPrivate("validated address is no longer public")
         extra: dict[str, str] = {}
         if hop == 0 and validators is not None:
