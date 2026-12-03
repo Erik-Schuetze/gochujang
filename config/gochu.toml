@@ -66,7 +66,7 @@ fsize_mib = 50
 # new regular files too (including empty files; 0 disables the static bound,
 # while the session's remaining file budget is always applied dynamically).
 dir_mib = 200
-max_files = 5000
+max_files = 2000
 output_bytes = 10485760
 python = "/usr/bin/python3"
 
@@ -114,7 +114,7 @@ max_model_turns = 10
 # Per-session ceiling on new lab files (including zero-byte files).  A byte
 # budget alone does not bound inode use: 20,000 empty files cost zero bytes
 # but can exhaust a filesystem and slow every accounting scan.
-max_files_hard = 5000
+max_files_hard = 2000
 
 [api]
 # Read-only Observatory API.  Loopback-only by default.
