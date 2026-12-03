@@ -537,7 +537,11 @@ The publisher exports only research data:
   research default as the API: the newest non-mock, non-synthetic session is
   reported and `counts`/`evidence_balance` exclude mock sessions and
   synthetic-world observations. The derived document records the exclusion
-  predicates and per-table excluded totals under `counts_scope`.
+  predicates and per-table excluded totals under `counts_scope`. The
+  `include_mock`/`include_synthetic` query flags on `/v1/status` (and the
+  equivalent live flags) select the research scope used by the derived
+  fallback only; when a readable status export exists it is served as written,
+  so those flags do not rewrite already-recorded export counts.
 - Only registered artifacts inside the allowed roots are included, as regular
   files with no symlink component. Logs, `state/server/`, tokens, journal files,
   config, input drop-boxes and unpublished files are never exported. A
@@ -593,11 +597,22 @@ format.
   session and research-scoped counts/evidence, with `counts_scope.excluded`
   recording what was hidden. The replica API applies the existing status
   sanitizer again at serve time.
-- Artifacts are re-hashed at snapshot time; the snapshot database's
-  `artifacts.hash`/`size` are updated to the actual content so replica
-  resolution by hash works. Missing allowed-root files are listed with
-  `"missing": true`; forbidden/outside/symlink paths are omitted and their
-  recorded path is replaced by a safe basename.
+- Artifacts are re-hashed and scanned at snapshot time from a single
+  descriptor opened with `O_NOFOLLOW` and `fstat`-checked as a regular file, so
+  a symlink or content swap between path validation and the read is rejected
+  rather than followed. The snapshot database's `artifacts.hash`/`size` are
+  updated to the actual content so replica resolution by hash works. Missing
+  allowed-root files are listed with `"missing": true`; forbidden/outside/
+  symlink paths are omitted and their recorded path is replaced by a safe
+  basename. Artifacts larger than 100 MiB are omitted, and an aggregate
+  artifact payload above 1 GiB aborts the snapshot; both match the receiver's
+  declared upload limits.
+- Harness-owned exports are written with symlink-safe helpers: every path
+  component is lstat-ed and opened with `O_NOFOLLOW`, new files use
+  `O_CREAT|O_EXCL`, and atomic renames never follow a planted link. A model that
+  replaces `lab/out`, `lab/in`, `lab/out/status.json`, `lab/out/feed.md` or
+  `lab/in/observations.json` with a symlink makes the harness write fail
+  closed instead of reading or overwriting a host file.
 - The denylist is applied row by row to every published database text value,
   then to the status document, each artifact body and the canonical manifest
   (the raw database bytes are a final backstop). Matching considers the raw

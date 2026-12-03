@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .. import util
-from ..db import SYNTHETIC_WORLDS
+from ..db import SYNTHETIC_WORLDS, _legacy_mock_sql
 from ..paths import Paths
 from . import SANITIZATION_RULES, SANITIZATION_VERSION
 from .canonical import canonical_bytes, rfc3339, rfc3339_now
@@ -81,11 +81,15 @@ _PATHISH_KEYS = {
 _DENY_PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
     ("absolute-home-path", re.compile(rb"/home/")),
     ("absolute-user-path", re.compile(rb"/Users/")),
+    # Keep this prefix list aligned with ``_HOST_PREFIXES`` and docs/SYNC.md so
+    # the scrubber and the denylist cannot drift apart.
     ("absolute-host-path", re.compile(
-        rb"(?:^|[\s\"'=(;,\[\]{}<>])/(?:etc|usr|root|proc|run|sbin|bin)/",
+        rb"(?:^|[\s\"'=(;,\[\]{}<>])/"
+        rb"(?:etc|usr|root|proc|run|sbin|bin|tmp|var|opt|srv|mnt|data)/",
         re.MULTILINE)),
     ("absolute-windows-path", re.compile(
-        rb"(?i)\b[A-Za-z]:[\\/]+(?:Users|Windows|Documents and Settings)[\\/]")),
+        rb"(?i)(?:^|[\s\"'=(;,\[\]{}<>])[A-Za-z]:[\\/]",
+        re.MULTILINE)),
     ("api-token-file", re.compile(rb"api\.token")),
     ("private-key", re.compile(
         rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")),
@@ -423,6 +427,13 @@ def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
 
 
 # ------------------------------------------------------------------ artifacts
+# Match the receiver's declared upload limits.  The snapshot hashes and scans
+# each artifact from a single open descriptor, so an unbounded file would be an
+# unbounded read; oversized artifacts are omitted rather than uploaded.
+MAX_ARTIFACT_BYTES = 100 * 1024 * 1024
+MAX_ARTIFACT_TOTAL_BYTES = 1024 * 1024 * 1024
+
+
 @dataclass
 class ResolvedArtifact:
     recorded_path: str
@@ -519,41 +530,82 @@ def resolve_artifact(raw: Any, root: Path,
     return ResolvedArtifact(str(relative).replace(os.sep, "/"), absolute, "ok")
 
 
+def _omit_artifact(conn: sqlite3.Connection, row: Any, name: str,
+                   recorded_path: str) -> None:
+    """Rewrite an excluded artifact row to a safe path and drop its hash."""
+    conn.execute(
+        "UPDATE artifacts SET path=?, hash=NULL, size=NULL WHERE id=?",
+        (recorded_path or name, row[0]))
+
+
 def _collect_artifacts(conn: sqlite3.Connection, root: Path,
-                       allowed_roots: Iterable[Path]) -> list[ArtifactEntry]:
+                       allowed_roots: Iterable[Path],
+                       hits: list[dict[str, Any]] | None = None
+                       ) -> list[ArtifactEntry]:
     rows = conn.execute(
         "SELECT id, name, kind, path FROM artifacts ORDER BY created_at, id"
     ).fetchall()
     entries: list[ArtifactEntry] = []
+    total_bytes = 0
     conn.execute("BEGIN IMMEDIATE")
     try:
         for row in rows:
             resolved = resolve_artifact(row[3], root, allowed_roots)
             name = str(row[1] or Path(str(row[3] or "")).name or "artifact")
             kind = str(row[2] or "file")
+            safe_recorded = resolved.recorded_path or _artifact_safe_name(
+                str(row[3] or name))
             if resolved.status == "forbidden":
-                conn.execute(
-                    "UPDATE artifacts SET path=?, hash=NULL, size=NULL WHERE id=?",
-                    (resolved.recorded_path or name, row[0]))
+                _omit_artifact(conn, row, name, safe_recorded)
                 continue
             if resolved.status == "missing":
                 conn.execute(
                     "UPDATE artifacts SET path=?, hash=NULL, size=NULL WHERE id=?",
-                    (resolved.recorded_path, row[0]))
+                    (safe_recorded, row[0]))
                 entries.append(ArtifactEntry(
                     id=str(row[0]), name=name, kind=kind,
-                    recorded_path=resolved.recorded_path, sha256=None, size=None,
+                    recorded_path=safe_recorded, sha256=None, size=None,
                     missing=True))
                 continue
             assert resolved.path is not None
-            digest = util.sha256_file(resolved.path)
-            size = resolved.path.stat().st_size
+            # The lstat checks in resolve_artifact are advisory only.  Open the
+            # file once with O_NOFOLLOW and hash/scan the bytes from that same
+            # descriptor so a symlink or content swap cannot redirect the read.
+            try:
+                data = util.safe_read_bytes(resolved.path,
+                                            max_bytes=MAX_ARTIFACT_BYTES)
+            except FileNotFoundError:
+                conn.execute(
+                    "UPDATE artifacts SET path=?, hash=NULL, size=NULL WHERE id=?",
+                    (safe_recorded, row[0]))
+                entries.append(ArtifactEntry(
+                    id=str(row[0]), name=name, kind=kind,
+                    recorded_path=safe_recorded, sha256=None, size=None,
+                    missing=True))
+                continue
+            except util.PathTooLargeError:
+                _omit_artifact(conn, row, name, safe_recorded)
+                continue
+            except util.UnsafePathError:
+                # A component was swapped for a symlink (or the target stopped
+                # being a regular file) after resolution: never read it.
+                _omit_artifact(conn, row, name, safe_recorded)
+                continue
+            total_bytes += len(data)
+            if total_bytes > MAX_ARTIFACT_TOTAL_BYTES:
+                raise SnapshotError(
+                    "artifact payload exceeds the publication byte budget "
+                    f"({MAX_ARTIFACT_TOTAL_BYTES} bytes)")
+            digest = util.sha256_bytes(data)
+            size = len(data)
             conn.execute(
                 "UPDATE artifacts SET path=?, hash=?, size=? WHERE id=?",
-                (resolved.recorded_path, digest, size, row[0]))
+                (safe_recorded, digest, size, row[0]))
+            if hits is not None:
+                _scan_bytes(data, f"artifact:{row[0]} sha256={digest}", hits)
             entries.append(ArtifactEntry(
                 id=str(row[0]), name=name, kind=kind,
-                recorded_path=resolved.recorded_path, sha256=digest, size=size,
+                recorded_path=safe_recorded, sha256=digest, size=size,
                 source_path=resolved.path))
         conn.execute("COMMIT")
     except Exception:
@@ -564,14 +616,14 @@ def _collect_artifacts(conn: sqlite3.Connection, root: Path,
 
 # ------------------------------------------------------------------- status
 # A session is outside the research scope when it is scripted (trigger or
-# model_meta kind is ``mock``) or a synthetic-world run.  Mirrors the API's
-# research defaults so the fallback status cannot present mock plumbing as
-# research activity.
+# model_meta kind is ``mock``) or a synthetic-world run.  Use the same
+# JSON1-with-LIKE-fallback predicate as ``db.research_session_sql`` so the
+# derived fallback cannot disagree with the live store about noncanonical but
+# valid JSON such as ``{ "kind" : "mock" }``.
 _EXCLUDED_SESSION_SQL = (
-    "trigger = 'mock' "
-    "OR COALESCE(mode,'') = 'synthetic' "
-    "OR COALESCE(model_meta_json,'') LIKE '%\"kind\":\"mock\"%' "
-    "OR COALESCE(model_meta_json,'') LIKE '%\"kind\": \"mock\"%'"
+    "COALESCE(trigger,'') = 'mock' "
+    f"OR ({_legacy_mock_sql()}) "
+    "OR COALESCE(mode,'') = 'synthetic'"
 )
 _RESEARCH_SESSION_SQL = f"NOT ({_EXCLUDED_SESSION_SQL})"
 _EXCLUDED_SESSION_IDS = (
@@ -629,11 +681,19 @@ def _excluded_counts(conn: sqlite3.Connection) -> dict[str, int]:
 
 def _read_status_file(paths: Paths) -> tuple[Path, dict[str, Any]] | None:
     for path in (paths.status_json, paths.lab_out / "status.json"):
-        if not path.exists():
+        try:
+            # lab/out is model-writable: never follow a planted symlink to a
+            # host file (for example a JSON file outside the repository).
+            text = util.safe_read_text(path, max_bytes=8 * 1024 * 1024)
+        except FileNotFoundError:
+            continue
+        except util.UnsafePathError as exc:
+            raise SnapshotError(f"status export path is unsafe: {exc}") from exc
+        except OSError:
             continue
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            data = json.loads(text)
+        except ValueError:
             continue
         if isinstance(data, dict):
             return path, data
@@ -807,18 +867,6 @@ def _scan_status(doc: dict[str, Any], payload: bytes,
     _scan_bytes(payload, "status bytes", hits)
 
 
-def _scan_artifacts(entries: Iterable[ArtifactEntry],
-                    hits: list[dict[str, Any]]) -> None:
-    for entry in entries:
-        if entry.missing or entry.source_path is None:
-            continue
-        try:
-            data = entry.source_path.read_bytes()
-        except OSError:
-            continue
-        _scan_bytes(data, f"artifact:{entry.id} sha256={entry.sha256}", hits)
-
-
 def scan_manifest(manifest: dict[str, Any],
                   hits: list[dict[str, Any]] | None = None
                   ) -> list[dict[str, Any]]:
@@ -923,7 +971,9 @@ def build_snapshot(paths: Paths, *, artifact_roots: Iterable[Path],
         except Exception:
             conn.execute("ROLLBACK")
             raise
-        artifacts = _collect_artifacts(conn, root, artifact_roots)
+        hits: list[dict[str, Any]] = []
+        # Artifacts are hashed and scanned here, from one descriptor each.
+        artifacts = _collect_artifacts(conn, root, artifact_roots, hits)
         counts = _counts(conn)
         research_counts = _research_counts(conn)
         excluded_counts = {table: max(0, counts[table] - research_counts[table])
@@ -985,7 +1035,6 @@ def build_snapshot(paths: Paths, *, artifact_roots: Iterable[Path],
         foreign_key_violations=tuple(fk_violations),
     )
 
-    hits: list[dict[str, Any]] = []
     scan_conn = sqlite3.connect(f"file:{db_out}?mode=ro", uri=True)
     scan_conn.row_factory = sqlite3.Row
     try:
@@ -993,7 +1042,6 @@ def build_snapshot(paths: Paths, *, artifact_roots: Iterable[Path],
     finally:
         scan_conn.close()
     _scan_status(status_doc, status_bytes, hits)
-    _scan_artifacts(result.artifacts, hits)
     if hits:
         raise SanitizationError(hits)
     return result
