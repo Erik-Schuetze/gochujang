@@ -40,7 +40,23 @@ def build_manifest(result: SnapshotResult, *, source_id: str, sequence: int,
                 status_doc.get("stale_after_seconds") or 900),
         },
         "artifacts": [entry.manifest_entry() for entry in result.artifacts],
+        # ``counts`` is the raw total the receiver verifies against COUNT(*)
+        # in the snapshot database.  ``counts_scope`` records the research
+        # view (mock/synthetic plumbing excluded) and what was hidden, so a
+        # consumer never has to present raw totals as research activity.
         "counts": {key: int(value) for key, value in result.counts.items()},
+        "counts_scope": {
+            "research": {key: int(value)
+                         for key, value in result.research_counts.items()},
+            "excluded": {key: int(value)
+                         for key, value in result.excluded_counts.items()},
+            "excludes": [
+                "sessions.trigger=mock",
+                "sessions.model_meta.kind=mock",
+                "sessions.mode=synthetic",
+                "observations.world=synthetic",
+            ],
+        },
         "validation": {
             "integrity": "ok",
             "foreign_keys": "ok" if result.foreign_keys_ok else "failed",

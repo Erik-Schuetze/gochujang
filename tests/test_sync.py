@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -8,6 +9,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -22,10 +25,11 @@ from gochu.sync.canonical import (canonical_bytes, canonical_text,
                                   generation_id, seal, verify)
 from gochu.sync.config import (PublishConfigError, load_publish_settings,
                                parse_env_file)
+from gochu.sync.manifest import build_manifest
 from gochu.sync.publisher import Publisher, local_status
 from gochu.sync.snapshot import (FOREIGN_KEY_TABLES, SanitizationError,
                                  SnapshotError, build_snapshot,
-                                 resolve_artifact)
+                                 resolve_artifact, scan_manifest)
 from gochu.sync.state import (load_pending, load_state, load_uploaded,
                               publish_root)
 from fake_ingest import TOKEN, FakeIngest, make_cert
@@ -337,6 +341,165 @@ class SnapshotTests(unittest.TestCase):
         hits = caught.exception.hits
         self.assertTrue(any("notes.text" in hit["location"] for hit in hits),
                         msg=json.dumps(hits))
+
+    def test_credential_forms_are_detected(self) -> None:
+        forms = (
+            "sk-proj-AbCdEf1234567890",
+            "sk-ant-api03-AbCdEf1234567890",
+            "gsk_AbCdEf1234567890abcd",
+            "hf_AbCdEf1234567890abcd",
+            "api_key=AbCd1234",
+            "api_key: AbCd1234",
+            '"api_key": "AbCd1234"',
+            "token=AbCd1234",
+            "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+            "Authorization: Bearer abc123def456",
+            "Bearer abc123def4567890",
+            "https://user:hunter2@example.com/resource",
+            "https://example.com/?token=AbCd1234",
+            "https://example.com/?api_key=AbCd1234&x=1",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "AKIAABCDEFGHIJKLMNOP",
+            "ghp_abcdefghijklmnopqrst",
+            "xoxb-1234567890-abcdefghij",
+            "AIza" + "a" * 35,
+            "glpat-abcdefghijklmnopqrst",
+            "npm_abcdefghijklmnopqrst",
+            "pypi-AbCdEf1234567890abcd",
+            "sk_live_abcdefghijklmnop",
+        )
+        for form in forms:
+            with self.subTest(form=form):
+                self.assertTrue(scan_manifest({"value": form}),
+                                msg=f"not detected: {form}")
+
+    def test_percent_and_base64_encoded_secrets_are_detected(self) -> None:
+        raw = "api_key=AbCd1234"
+        encoded = urllib.parse.quote(raw, safe="")
+        self.assertNotEqual(encoded, raw)
+        self.assertTrue(scan_manifest({"value": encoded}))
+        double = urllib.parse.quote(encoded, safe="")
+        self.assertTrue(scan_manifest({"value": double}))
+        token = "sk-proj-AbCdEf1234567890"
+        for encoder in (base64.b64encode, base64.urlsafe_b64encode):
+            blob = encoder(token.encode()).decode()
+            with self.subTest(encoder=encoder.__name__):
+                self.assertTrue(scan_manifest({"value": blob}))
+
+    def test_host_path_prefixes_are_detected(self) -> None:
+        paths = ("/etc/passwd", "/usr/local/lib", "/root/.ssh/id_rsa",
+                 "/proc/self/cmdline", "/run/secrets/token",
+                 r"C:\Users\alice\secret.txt")
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertTrue(scan_manifest({"value": path}),
+                                msg=f"not detected: {path}")
+
+    def test_ordinary_research_prose_still_publishes(self) -> None:
+        store = Store(self.paths)
+        store.migrate()
+        store.add_note(
+            session_id=self.ids["session"],
+            text=("Basic research methods; the token budget was small; "
+                  "a bearer of good news; the secret of success; "
+                  "api keys are discussed conceptually."))
+        store.close()
+        result = self._build("prose")
+        self.assertEqual(result.integrity, "ok")
+
+    def test_encoded_secret_in_published_text_aborts(self) -> None:
+        store = Store(self.paths)
+        store.migrate()
+        blob = base64.b64encode(b"sk-proj-AbCdEf1234567890").decode()
+        store.add_observation(
+            session_id=self.ids["session"], world="local", action="probe",
+            action_json={}, content=f"cached credential {blob}",
+            features={}, trust="harness", source="local:encoded")
+        store.close()
+        with self.assertRaises(SanitizationError) as caught:
+            self._build("encoded")
+        self.assertTrue(any("observations.content" in hit["location"]
+                            for hit in caught.exception.hits),
+                        msg=json.dumps(caught.exception.hits))
+
+    def test_forbidden_traversal_artifact_paths_are_sanitized(self) -> None:
+        store = Store(self.paths)
+        store.migrate()
+        expected = {}
+        for raw in ("../../etc/passwd", "~/secret/id_rsa",
+                    r"..\..\windows\system32\x", r"C:\Users\alice\secret.txt"):
+            artifact_id = store.add_artifact(
+                session_id=self.ids["session"], name="evil", path=raw,
+                hash=None, size=None)
+            expected[artifact_id] = Path(raw.replace("\\", "/")).name
+        store.close()
+        result = self._build("traversal")
+        conn = sqlite3.connect(f"file:{result.db_path}?mode=ro", uri=True)
+        try:
+            rows = {row[0]: row[1] for row in conn.execute(
+                "SELECT id,path FROM artifacts")}
+        finally:
+            conn.close()
+        manifest_ids = {entry.id for entry in result.artifacts}
+        for artifact_id, name in expected.items():
+            with self.subTest(artifact_id=artifact_id):
+                self.assertEqual(rows[artifact_id], name)
+                self.assertNotIn(artifact_id, manifest_ids)
+        for path in rows.values():
+            self.assertNotIn("..", path)
+            self.assertNotIn("~", path)
+            self.assertNotIn("\\", path)
+        raw_db = result.db_path.read_bytes()
+        for marker in (b"/etc/", b"/root/", b"/usr/", b"~/",
+                       b"C:\\Users"):
+            self.assertNotIn(marker, raw_db)
+
+    def test_fallback_status_and_counts_are_research_scoped(self) -> None:
+        self.paths.status_json.unlink()
+        (self.paths.lab_out / "status.json").unlink(missing_ok=True)
+        store = Store(self.paths)
+        store.migrate()
+        mock_sid = store.create_session(
+            mode="open", trigger="mock", config_json="{}",
+            model_meta_json=util.dumps({"kind": "mock"}), budget_json="{}")
+        kind_mock_sid = store.create_session(
+            mode="open", trigger="cli", config_json="{}",
+            model_meta_json=util.dumps({"kind": "mock"}), budget_json="{}")
+        synth_sid = store.create_session(
+            mode="synthetic", trigger="cli", config_json="{}",
+            model_meta_json=util.dumps({"kind": "llama"}), budget_json="{}")
+        for sid in (mock_sid, kind_mock_sid, synth_sid):
+            store.update_session(sid, started_at="2999-01-01T00:00:00Z")
+        store.add_observation(
+            session_id=mock_sid, world="local", action="probe",
+            action_json={}, content="mock observation", features={},
+            trust="mock", source="mock:run")
+        store.close()
+
+        result = self._build("scoped")
+        doc = result.status_doc
+        self.assertEqual(doc["source"], "derived-from-snapshot")
+        self.assertEqual(doc["session"]["id"], self.ids["session"])
+        self.assertEqual(doc["state"], "finished")
+        self.assertNotIn("mock", doc["evidence_balance"])
+        self.assertEqual(doc["counts"]["sessions"], 1)
+        self.assertEqual(doc["counts"]["observations"], 1)
+        self.assertEqual(doc["counts_scope"]["kind"], "research")
+        self.assertEqual(doc["counts_scope"]["excluded"]["sessions"], 3)
+        self.assertEqual(doc["counts_scope"]["excluded"]["observations"], 2)
+
+        # The manifest keeps raw counts for the receiver's COUNT(*) check, but
+        # publishes the research view and what it excluded alongside them.
+        self.assertEqual(result.counts["sessions"], 4)
+        self.assertEqual(result.research_counts["sessions"], 1)
+        self.assertEqual(result.excluded_counts["sessions"], 3)
+        self.assertEqual(result.counts["observations"], 3)
+        self.assertEqual(result.research_counts["observations"], 1)
+        manifest = build_manifest(result, source_id="src-" + "a" * 32,
+                                  sequence=1, source_version="0.1.0")
+        self.assertEqual(manifest["counts"]["sessions"], 4)
+        self.assertEqual(manifest["counts_scope"]["research"]["sessions"], 1)
+        self.assertEqual(manifest["counts_scope"]["excluded"]["sessions"], 3)
 
     def test_artifact_manifest_and_hash_update(self) -> None:
         result = self._build()
@@ -669,6 +832,23 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(outcome.counts["sessions"], 1)
         self.assertEqual(load_state(self.paths)["sequence"], before)
         self.assertIsNone(load_pending(self.paths))
+        self.assertEqual(self.fake.begin_calls, 0)
+
+    def test_publish_aborts_when_manifest_matches_denylist(self) -> None:
+        settings = replace(_settings(self.paths, self.fake),
+                           source_version="sk-proj-AbCdEf1234567890")
+        outcome = Publisher(self.paths, settings).publish()
+        self.assertFalse(outcome.ok)
+        self.assertEqual(outcome.state, "denylist_abort")
+        self.assertEqual(outcome.code, "denylist_hit")
+        self.assertTrue(any(hit["location"] == "manifest"
+                            for hit in outcome.hits),
+                        msg=json.dumps(outcome.hits))
+        self.assertEqual(self.fake.begin_calls, 0)
+        self.assertIsNone(load_pending(self.paths))
+        dry = Publisher(self.paths, settings).publish(dry_run=True)
+        self.assertFalse(dry.ok)
+        self.assertEqual(dry.code, "denylist_hit")
         self.assertEqual(self.fake.begin_calls, 0)
 
     def test_force_abandons_pending(self) -> None:
