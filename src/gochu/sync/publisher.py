@@ -15,7 +15,7 @@ from .client import IngestClient, IngestError
 from .config import PublishSettings
 from .manifest import build_manifest
 from .snapshot import (SanitizationError, SnapshotError, build_snapshot,
-                       remove_build_dir, resolve_artifact)
+                       remove_build_dir, resolve_artifact, scan_manifest)
 from .state import (PublishLocked, abandon_pending, clear_pending,
                     load_pending, load_state, load_uploaded,
                     pending_generation_dir, publish_root, publisher_lock,
@@ -166,6 +166,14 @@ class Publisher:
             return PublishOutcome(ok=False, state="manifest_invalid",
                                   error="manifest identity did not verify",
                                   code="manifest_invalid")
+        manifest_hits = scan_manifest(manifest)
+        if manifest_hits:
+            remove_build_dir(build_dir)
+            return PublishOutcome(
+                ok=False, state="denylist_abort",
+                error=("publication aborted: manifest still matches the "
+                       f"denylist ({len(manifest_hits)} hit(s))"),
+                code="denylist_hit", hits=manifest_hits)
         generation = str(manifest["generation_id"])
         staging = pending_generation_dir(self.paths, generation)
         staging.parent.mkdir(parents=True, exist_ok=True)
@@ -408,6 +416,13 @@ class Publisher:
                 return PublishOutcome(ok=False, state="manifest_invalid",
                                       error="manifest identity did not verify",
                                       code="manifest_invalid")
+            manifest_hits = scan_manifest(manifest)
+            if manifest_hits:
+                return PublishOutcome(
+                    ok=False, state="denylist_abort", dry_run=True,
+                    error=("publication aborted: manifest still matches the "
+                           f"denylist ({len(manifest_hits)} hit(s))"),
+                    code="denylist_hit", hits=manifest_hits)
             return PublishOutcome(
                 ok=True, state="dry_run", dry_run=True,
                 generation_id=str(manifest["generation_id"]),

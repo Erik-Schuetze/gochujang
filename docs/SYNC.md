@@ -113,14 +113,44 @@ whitespace, no trailing newline. All timestamps are RFC 3339 UTC
     "theories": 0, "predictions": 0, "experiments": 0, "experiment_runs": 0,
     "episodes": 2, "artifacts": 0, "notes": 2, "retrieval_log": 1
   },
+  "counts_scope": {
+    "research": {
+      "sessions": 1, "steps": 60, "observations": 12, "observation_sources": 5,
+      "questions": 1, "question_events": 3, "theories": 0, "predictions": 0,
+      "experiments": 0, "experiment_runs": 0, "episodes": 2, "artifacts": 0,
+      "notes": 2, "retrieval_log": 1
+    },
+    "excluded": {
+      "sessions": 2, "steps": 6, "observations": 27,
+      "observation_sources": 7, "questions": 0, "question_events": 0,
+      "theories": 0, "predictions": 0, "experiments": 0,
+      "experiment_runs": 0, "episodes": 0, "artifacts": 0, "notes": 0,
+      "retrieval_log": 0
+    },
+    "excludes": [
+      "sessions.trigger=mock",
+      "sessions.model_meta.kind=mock",
+      "sessions.mode=synthetic",
+      "observations.world=synthetic"
+    ]
+  },
   "validation": {
     "integrity": "ok",
     "foreign_keys": "ok",
     "foreign_key_tables": ["observation_sources", "question_events"]
   },
   "sanitization": {
-    "version": 1,
-    "rules": ["drop-session-pid", "strip-model-host-port", "redact-absolute-paths"]
+    "version": 2,
+    "rules": [
+      "drop-session-pid",
+      "strip-model-host-port",
+      "redact-absolute-paths",
+      "sanitize-traversal-paths",
+      "scan-all-database-text",
+      "scan-manifest",
+      "decode-percent-and-base64-secrets",
+      "research-scoped-status"
+    ]
   }
 }
 ```
@@ -129,10 +159,25 @@ whitespace, no trailing newline. All timestamps are RFC 3339 UTC
 removed. The receiver recomputes `manifest_sha256` and `generation_id` and
 rejects a mismatch with `422 manifest_checksum_mismatch`.
 
+`counts` is the raw total of every row in the snapshot database. It exists for
+the receiver's integrity check (`COUNT(*)` per table must match) and for
+archival completeness. It is not a research-activity total. `counts_scope`
+records the research view: `research` omits scripted (`sessions.trigger=mock`),
+mock-provenance (`sessions.model_meta.kind=mock`), synthetic-mode
+(`sessions.mode=synthetic`) sessions and synthetic-world observations, and
+`excluded` is the per-table difference. Consumers that render research activity
+must use `counts_scope.research`; `counts_scope.excludes` lists the exact
+predicates so the subtraction is auditable. Both blocks are additive v1
+fields; a v1 receiver that only verifies `counts` remains compatible.
+
 `artifacts` lists only registered `artifacts` rows whose recorded path resolves
 to a regular file inside Gochu's allowed roots, with no symlink component. A
 registered artifact whose file is missing is listed with `"missing": true` and
-is not uploaded; the API then reports it as not retrievable.
+is not uploaded; the API then reports it as not retrievable. A path containing
+`..` or `~`, a Windows drive path, or control characters is forbidden: the
+snapshot rewrites that row's `path` to its basename (never the traversal string)
+and omits the row from `artifacts`, so a rejected path cannot leak back into the
+published database.
 
 Schema v2 adds provenance and lifecycle data to the snapshot: observation
 columns `requested_url`, `final_url`, `retrieved_at`, `http_status`,
@@ -272,10 +317,11 @@ The receiver, in order:
    and hash.
 3. Opens the staged database read-only and runs `PRAGMA integrity_check`
    (must be `ok`), checks required tables exist, reads `schema_migrations`
-   (`max(version)` must equal `schema_version`), confirms row counts match
-   the manifest, and runs `PRAGMA foreign_key_check` (no dangling
-   `observation_sources` or `question_events` edges). Unknown/higher schema
-   versions are rejected.
+   (`max(version)` must equal `schema_version`), confirms raw `COUNT(*)` per
+   table matches `manifest.counts` (the research view is `counts_scope` and is
+   not the receiver's consistency check), and runs `PRAGMA
+   foreign_key_check` (no dangling `observation_sources` or `question_events`
+   edges). Unknown/higher schema versions are rejected.
 4. Rejects any staged path that is not a regular file, is a symlink, or escapes
    the generation's staging directory.
 5. Atomically activates: `rename` the fully validated staging directory to
@@ -468,26 +514,47 @@ The publisher exports only research data:
 - `sessions.pid` is removed; `sessions.model_meta_json` keeps `kind`, `model`
   and `stream` but drops `host` and `port`. `sessions.server_json` and
   `sessions.overrides_json` are sanitized before export: secret-like keys
-  (`token`, `password`, `secret`, credentials, environment/argv fields) are
-  dropped, and absolute host paths are reduced to repository-relative or
-  basename form.
+  (`token`, `api_key`/`apikey`, `access_token`, `refresh_token`, `id_token`,
+  `private_key`, `authorization`, `password`, `secret`, credentials,
+  environment/argv fields and variants containing those tokens) are dropped,
+  and absolute host paths are reduced to repository-relative or basename form.
 - The same JSON scrubbing applies to `observations.provenance_json`,
   `question_events.evidence_json` and `predictions.context_json`. URLs,
   titles, snippets, engine names, hashes, timestamps and status transitions
   are preserved because they are the research provenance being replicated.
 - Absolute filesystem paths in host-metadata fields (`model`, `config`,
   `provenance`, experiment paths, artifact `path`) are redacted or made
-  repository-relative. Model reasoning and research text are preserved.
+  repository-relative. The host prefixes recognised by the scrubber and by the
+  denylist include `/home/`, `/Users/`, `/root/`, `/etc/`, `/usr/`, `/proc/`,
+  `/run/`, `/var/`, `/opt/`, `/srv/`, `/mnt/`, `/data/`, `/tmp/`, `/sbin/`,
+  `/bin/` and Windows drive paths. Relative paths containing `..` or `~` are
+  reduced to their basename. Model reasoning and ordinary research text are
+  preserved.
 - `status.json` drops process ids, host paths, model binary/model/template
   paths, `owned`, and argv details; it keeps the honest research state,
-  timestamps, counts and evidence balance.
+  timestamps, counts and evidence balance. If no readable status export exists,
+  the publisher derives the status from the snapshot and applies the same
+  research default as the API: the newest non-mock, non-synthetic session is
+  reported and `counts`/`evidence_balance` exclude mock sessions and
+  synthetic-world observations. The derived document records the exclusion
+  predicates and per-table excluded totals under `counts_scope`.
 - Only registered artifacts inside the allowed roots are included, as regular
   files with no symlink component. Logs, `state/server/`, tokens, journal files,
-  config, input drop-boxes and unpublished files are never exported.
-- Before upload, the publisher scans the sanitized database, status and artifact
-  bytes for a denylist (`/home/`, `/Users/`, `api.token`, private-key markers,
-  common credential prefixes). A hit aborts publication and reports the field;
-  it does not silently publish.
+  config, input drop-boxes and unpublished files are never exported. A
+  forbidden artifact path is replaced by its basename in the snapshot rather
+  than written back verbatim.
+- Before upload, the publisher scans every text value in the sanitized
+  database (including observation content, step `detail_json`, URLs,
+  provenance and redirect fields), the canonical manifest, the status document,
+  and each artifact body. A value is scanned raw, percent-decoded (up to two
+  levels) and after bounded base64 decoding, so encoded credentials are not a
+  bypass. High-signal denylist patterns cover private-key markers, common
+  credential prefixes (`sk-`, `sk-proj-`, `sk-ant-`, `gsk_`, `hf_`, AWS
+  `AKIA`, GitHub, Slack, Google, GitLab, npm, PyPI), `Authorization: Basic`/
+  `Bearer` headers, bearer tokens, URL userinfo, query-string tokens, and
+  `api_key`/`token`/`password`/`secret`/`private_key` assignments. A hit aborts
+  publication and reports the pattern and field; nothing is uploaded. Row-level
+  scanning always runs even when a whole-file scan is clean.
 
 The replica API applies its existing status sanitizer again at serve time as
 defense in depth.
@@ -521,15 +588,22 @@ format.
 - Snapshot creation uses `sqlite3.Connection.backup()` on a read-only source
   connection. The copy is sanitized, vacuumed with `secure_delete=ON`, forced to
   `journal_mode=delete`, and checked with `PRAGMA integrity_check`.
-- The status export is sanitized before it enters the generation. The replica
-  API applies the existing status sanitizer again at serve time.
+- The status export is sanitized before it enters the generation. When no
+  readable export exists, the derived fallback reports only a research-scoped
+  session and research-scoped counts/evidence, with `counts_scope.excluded`
+  recording what was hidden. The replica API applies the existing status
+  sanitizer again at serve time.
 - Artifacts are re-hashed at snapshot time; the snapshot database's
   `artifacts.hash`/`size` are updated to the actual content so replica
   resolution by hash works. Missing allowed-root files are listed with
-  `"missing": true`; forbidden/outside/symlink paths are omitted.
-- The denylist is applied to the sanitized database bytes, status bytes, each
-  artifact body and the canonical manifest. A hit aborts the whole publication
-  with a precise location; nothing is uploaded.
+  `"missing": true`; forbidden/outside/symlink paths are omitted and their
+  recorded path is replaced by a safe basename.
+- The denylist is applied row by row to every published database text value,
+  then to the status document, each artifact body and the canonical manifest
+  (the raw database bytes are a final backstop). Matching considers the raw
+  value, percent-decoded values and bounded base64 decodings. A hit aborts the
+  whole publication with a precise location; nothing is uploaded. Row-level
+  scanning is not skipped just because a whole-file scan is clean.
 - Triggers: manual, the `gochu-publish.timer` systemd unit (~5 minutes), and a
   best-effort detached process after a completed or interrupted `gochu run`.
   The research loop never waits for the publisher and makes no network call on

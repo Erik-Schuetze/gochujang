@@ -12,11 +12,16 @@ from __future__ import annotations
 PROTOCOL_VERSION = 1
 FORMAT = "gochu-research-snapshot"
 FORMAT_VERSION = 1
-SANITIZATION_VERSION = 1
+SANITIZATION_VERSION = 2
 SANITIZATION_RULES = (
     "drop-session-pid",
     "strip-model-host-port",
     "redact-absolute-paths",
+    "sanitize-traversal-paths",
+    "scan-all-database-text",
+    "scan-manifest",
+    "decode-percent-and-base64-secrets",
+    "research-scoped-status",
 )
 SOURCE_ID_PREFIX = "src-"
 

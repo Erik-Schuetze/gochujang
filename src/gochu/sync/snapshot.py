@@ -8,17 +8,21 @@ redacted values), and scanned against the publication denylist.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import os
 import re
 import shutil
 import sqlite3
 import stat as stat_mod
+import urllib.parse
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
 
 from .. import util
+from ..db import SYNTHETIC_WORLDS
 from ..paths import Paths
 from . import SANITIZATION_RULES, SANITIZATION_VERSION
 from .canonical import canonical_bytes, rfc3339, rfc3339_now
@@ -40,8 +44,28 @@ _SECRET_KEYS = {
     "token", "api_token", "access_token", "password", "passwd", "secret",
     "credential", "credentials", "env", "environment", "argv", "argv_hash",
     "cmdline", "command_line",
+    # Common credential spellings found in config, provenance and headers.
+    "api_key", "apikey", "api-key", "secret_key", "secretkey", "access_key",
+    "accesskey", "refresh_token", "id_token", "session_token", "private_key",
+    "privatekey", "client_secret", "authorization", "auth", "bearer",
 }
 _STATUS_DROP_KEYS = _SECRET_KEYS | {"pid", "owned", "host", "port"}
+# Substrings that make a JSON key secret-like even when it carries a suffix or
+# prefix (for example ``openai_api_key`` or ``aws_secret_access_key``).
+_SECRET_KEY_TOKENS = (
+    "secret", "password", "passwd", "credential", "api_token", "api_key",
+    "apikey", "access_token", "refresh_token", "id_token", "session_token",
+    "private_key", "privatekey", "client_secret", "authorization",
+)
+
+
+def _is_secret_key(key: str) -> bool:
+    low = str(key).lower()
+    if low in _SECRET_KEYS:
+        return True
+    return any(token in low for token in _SECRET_KEY_TOKENS)
+
+
 _MODEL_DROP_KEYS = {
     "binary", "executable", "path", "template", "model_path", "cwd", "root",
     "dir", "directory", "file", "location", "frozen_dir", "entrypoint",
@@ -57,18 +81,58 @@ _PATHISH_KEYS = {
 _DENY_PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
     ("absolute-home-path", re.compile(rb"/home/")),
     ("absolute-user-path", re.compile(rb"/Users/")),
+    ("absolute-host-path", re.compile(
+        rb"(?:^|[\s\"'=(;,\[\]{}<>])/(?:etc|usr|root|proc|run|sbin|bin)/",
+        re.MULTILINE)),
+    ("absolute-windows-path", re.compile(
+        rb"(?i)\b[A-Za-z]:[\\/]+(?:Users|Windows|Documents and Settings)[\\/]")),
     ("api-token-file", re.compile(rb"api\.token")),
     ("private-key", re.compile(
         rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")),
     ("credential-prefix", re.compile(
-        rb"\b(?:sk-[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|"
-        rb"gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
-        rb"AIza[0-9A-Za-z_\-]{35})")),
-    ("bearer-token", re.compile(rb"Bearer[ \t]+[A-Za-z0-9._\-]{20,}")),
+        rb"\b(?:sk-(?:proj|ant|or|live|test)-[A-Za-z0-9_\-]{8,}"
+        rb"|sk-[A-Za-z0-9]{20,}"
+        rb"|AKIA[0-9A-Z]{16}"
+        rb"|gh[pousr]_[A-Za-z0-9]{20,}"
+        rb"|xox[baprs]-[A-Za-z0-9\-]{10,}"
+        rb"|AIza[0-9A-Za-z_\-]{35}"
+        rb"|gsk_[A-Za-z0-9]{20,}"
+        rb"|hf_[A-Za-z0-9]{20,}"
+        rb"|glpat-[A-Za-z0-9_\-]{20,}"
+        rb"|sk_live_[A-Za-z0-9]{16,}"
+        rb"|npm_[A-Za-z0-9]{20,}"
+        rb"|pypi-[A-Za-z0-9_\-]{20,})")),
+    ("authorization-header", re.compile(
+        rb"(?i)\b(?:authorization|proxy-authorization)\s*[:=]\s*"
+        rb"(?:basic|bearer|token|digest)\s+\S{4,}")),
+    # A bare bearer credential must contain a digit to avoid matching ordinary
+    # prose such as "bearer of good news".
+    ("bearer-token", re.compile(
+        rb"(?i)\bbearer\s+(?=[A-Za-z0-9._~+/=\-]*\d)[A-Za-z0-9._~+/=\-]{12,}")),
+    ("url-userinfo", re.compile(
+        rb"(?i)\b[a-z][a-z0-9+.\-]*://[^/\s:@]{1,64}:[^/\s@]{1,128}@")),
+    ("secret-assignment", re.compile(
+        rb"(?i)\b(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|"
+        rb"refresh[_-]?token|id[_-]?token|session[_-]?token|token|secret|"
+        rb"password|passwd|private[_-]?key|client[_-]?secret)"
+        rb"(?:\\?[\"'])?\s*[=:]\s*(?:\\?[\"'])?[^\s&\"'<>]{4,}")),
+    ("query-string-token", re.compile(
+        rb"(?i)[?&](?:token|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|"
+        rb"refresh[_-]?token|id[_-]?token|secret|password|passwd|sig|signature|"
+        rb"client[_-]?secret|key)=[^&\s#\"']{3,}")),
 )
 
 _HOST_PREFIXES = ("/home/", "/Users/", "/root/", "/tmp/", "/var/", "/opt/",
-                  "/srv/", "/mnt/", "/data/")
+                  "/srv/", "/mnt/", "/data/", "/etc/", "/usr/", "/proc/",
+                  "/run/", "/sbin/", "/bin/")
+_WINDOWS_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+# Bounded decoding before pattern matching: secrets are frequently
+# percent-encoded in URLs or base64-encoded in headers and payloads.  Decoding
+# is deliberately capped so scanning published bytes stays cheap.
+_BASE64_BLOB_RE = re.compile(rb"[A-Za-z0-9+/_-]{16,}={0,2}")
+_MAX_DECODE_BYTES = 4096
+_MAX_BASE64_CANDIDATES = 32
 
 
 class SnapshotError(RuntimeError):
@@ -119,6 +183,8 @@ class SnapshotResult:
     status_generated_at: str
     artifacts: list[ArtifactEntry]
     counts: dict[str, int]
+    research_counts: dict[str, int]
+    excluded_counts: dict[str, int]
     schema_version: int
     snapshot_sha256: str
     snapshot_size: int
@@ -146,14 +212,23 @@ class SnapshotResult:
 
 # --------------------------------------------------------------- sanitization
 def _looks_absolute_host_path(value: str) -> bool:
+    if _WINDOWS_ABS_RE.match(value):
+        return True
     if not value.startswith("/"):
         return False
     return value.startswith(_HOST_PREFIXES)
 
 
 def _repo_relative(value: str, root: Path) -> str:
-    """Reduce an absolute path to repo-relative, otherwise to its basename."""
-    text = os.path.normpath(value)
+    """Reduce an absolute path to repo-relative, otherwise to its basename.
+
+    Relative paths containing ``..`` or a leading ``~`` are never written back
+    verbatim: they could escape the repository or resolve to a home directory
+    on the reader's machine.
+    """
+    if _WINDOWS_ABS_RE.match(value):
+        return Path(value.replace("\\", "/")).name
+    text = os.path.normpath(value.replace("\\", "/"))
     root_resolved = root.resolve()
     try:
         candidate = Path(text)
@@ -162,9 +237,18 @@ def _repo_relative(value: str, root: Path) -> str:
                 return str(candidate.relative_to(root_resolved)).replace(os.sep, "/")
             except ValueError:
                 return candidate.name
+        if any(part in ("..", "~") for part in candidate.parts):
+            return candidate.name
         return str(candidate).replace(os.sep, "/")
     except OSError:
         return Path(text).name
+
+
+def _artifact_safe_name(value: str) -> str:
+    """Return a benign, non-traversing artifact path fragment for publication."""
+    name = Path(os.path.normpath(value.replace("\\", "/"))).name
+    name = "".join(ch for ch in name if ord(ch) >= 32 and ch != "\x7f").strip()
+    return name or "artifact"
 
 
 def _scrub_json(value: Any, root: Path, *, in_model: bool = False) -> Any:
@@ -176,8 +260,7 @@ def _scrub_json(value: Any, root: Path, *, in_model: bool = False) -> Any:
                 continue
             if in_model and low in _MODEL_DROP_KEYS:
                 continue
-            if any(token in low for token in ("secret", "password", "credential",
-                                              "api_token")):
+            if _is_secret_key(low):
                 continue
             child_in_model = in_model or low in ("model", "provenance", "model_meta")
             if isinstance(item, str) and low in _PATHISH_KEYS:
@@ -239,9 +322,7 @@ def _redact_json_paths(value: Any, root: Path) -> Any:
         out: dict[str, Any] = {}
         for key, item in value.items():
             low = str(key).lower()
-            if low in _SECRET_KEYS or any(token in low for token in
-                                          ("secret", "password", "credential",
-                                           "api_token")):
+            if _is_secret_key(low):
                 continue
             if isinstance(item, str) and low in _PATHISH_KEYS:
                 out[key] = _repo_relative(item, root)
@@ -386,18 +467,23 @@ def resolve_artifact(raw: Any, root: Path,
     if not isinstance(raw, str) or not raw.strip():
         return ResolvedArtifact("", None, "forbidden", "artifact has no recorded path")
     if any(ord(ch) < 32 or ch == "\x7f" for ch in raw):
-        return ResolvedArtifact(raw, None, "forbidden",
+        return ResolvedArtifact(_artifact_safe_name(raw), None, "forbidden",
                                 "artifact path contains control characters")
-    candidate = Path(os.path.normpath(raw))
+    if _WINDOWS_ABS_RE.match(raw):
+        return ResolvedArtifact(_artifact_safe_name(raw.replace("\\", "/")),
+                                None, "forbidden",
+                                "absolute artifact path is outside the repository")
+    candidate = Path(os.path.normpath(raw.replace("\\", "/")))
     if candidate.is_absolute():
         try:
             relative = candidate.relative_to(root)
         except ValueError:
-            return ResolvedArtifact(Path(raw).name, None, "forbidden",
+            return ResolvedArtifact(_artifact_safe_name(raw), None, "forbidden",
                                     "absolute artifact path is outside the repository")
     else:
         if any(part in ("..", "~") for part in candidate.parts):
-            return ResolvedArtifact(raw, None, "forbidden",
+            # Never write the traversal path into the published database.
+            return ResolvedArtifact(_artifact_safe_name(raw), None, "forbidden",
                                     "artifact path contains a disallowed component")
         relative = candidate
     absolute = root / relative
@@ -477,6 +563,70 @@ def _collect_artifacts(conn: sqlite3.Connection, root: Path,
 
 
 # ------------------------------------------------------------------- status
+# A session is outside the research scope when it is scripted (trigger or
+# model_meta kind is ``mock``) or a synthetic-world run.  Mirrors the API's
+# research defaults so the fallback status cannot present mock plumbing as
+# research activity.
+_EXCLUDED_SESSION_SQL = (
+    "trigger = 'mock' "
+    "OR COALESCE(mode,'') = 'synthetic' "
+    "OR COALESCE(model_meta_json,'') LIKE '%\"kind\":\"mock\"%' "
+    "OR COALESCE(model_meta_json,'') LIKE '%\"kind\": \"mock\"%'"
+)
+_RESEARCH_SESSION_SQL = f"NOT ({_EXCLUDED_SESSION_SQL})"
+_EXCLUDED_SESSION_IDS = (
+    f"(SELECT id FROM sessions WHERE {_EXCLUDED_SESSION_SQL})")
+_SYNTHETIC_MARKS = ",".join("?" for _ in SYNTHETIC_WORLDS)
+_SESSION_SCOPED_COUNT_TABLES = (
+    "steps", "questions", "theories", "predictions", "experiments",
+    "episodes", "artifacts", "notes", "retrieval_log",
+)
+
+
+def _research_session_row(column: str = "session_id") -> str:
+    return f"({column} IS NULL OR {column} NOT IN {_EXCLUDED_SESSION_IDS})"
+
+
+def _research_observation_where() -> str:
+    return (f"{_research_session_row('session_id')} "
+            f"AND (world IS NULL OR world NOT IN ({_SYNTHETIC_MARKS}))")
+
+
+def _research_counts(conn: sqlite3.Connection) -> dict[str, int]:
+    """Research-scoped counts with the same keys as :func:`_counts`."""
+    obs_where = _research_observation_where()
+    research = _research_session_row("session_id")
+    counts: dict[str, int] = {
+        "sessions": int(conn.execute(
+            f"SELECT COUNT(*) FROM sessions WHERE {_RESEARCH_SESSION_SQL}"
+        ).fetchone()[0]),
+    }
+    for table in _SESSION_SCOPED_COUNT_TABLES:
+        counts[table] = int(conn.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE {research}").fetchone()[0])
+    counts["observations"] = int(conn.execute(
+        f"SELECT COUNT(*) FROM observations WHERE {obs_where}",
+        SYNTHETIC_WORLDS).fetchone()[0])
+    counts["observation_sources"] = int(conn.execute(
+        "SELECT COUNT(*) FROM observation_sources WHERE observation_id IN "
+        f"(SELECT id FROM observations WHERE {obs_where})",
+        SYNTHETIC_WORLDS).fetchone()[0])
+    counts["question_events"] = int(conn.execute(
+        "SELECT COUNT(*) FROM question_events WHERE question_id IN "
+        f"(SELECT id FROM questions WHERE {research})").fetchone()[0])
+    counts["experiment_runs"] = int(conn.execute(
+        "SELECT COUNT(*) FROM experiment_runs WHERE experiment_id IN "
+        f"(SELECT id FROM experiments WHERE {research})").fetchone()[0])
+    return {table: counts[table] for table in COUNT_TABLES}
+
+
+def _excluded_counts(conn: sqlite3.Connection) -> dict[str, int]:
+    raw = _counts(conn)
+    research = _research_counts(conn)
+    return {table: max(0, raw[table] - research[table])
+            for table in COUNT_TABLES}
+
+
 def _read_status_file(paths: Paths) -> tuple[Path, dict[str, Any]] | None:
     for path in (paths.status_json, paths.lab_out / "status.json"):
         if not path.exists():
@@ -492,11 +642,15 @@ def _read_status_file(paths: Paths) -> tuple[Path, dict[str, Any]] | None:
 
 def _derive_status(conn: sqlite3.Connection) -> dict[str, Any]:
     session = conn.execute(
-        "SELECT * FROM sessions ORDER BY started_at DESC, id DESC LIMIT 1"
+        f"SELECT * FROM sessions WHERE {_RESEARCH_SESSION_SQL} "
+        "ORDER BY started_at DESC, id DESC LIMIT 1"
     ).fetchone()
-    counts = _counts(conn)
+    counts = _research_counts(conn)
+    excluded = _excluded_counts(conn)
     evidence = {str(row[0]): int(row[1]) for row in conn.execute(
-        "SELECT trust, COUNT(*) FROM observations GROUP BY trust")}
+        f"SELECT trust, COUNT(*) FROM observations "
+        f"WHERE {_research_observation_where()} GROUP BY trust",
+        SYNTHETIC_WORLDS)}
     return {
         "generated_at": rfc3339_now(),
         "state": str(session["status"]) if session is not None else "unknown",
@@ -506,6 +660,16 @@ def _derive_status(conn: sqlite3.Connection) -> dict[str, Any]:
                     if session is not None else None),
         "counts": counts,
         "evidence_balance": evidence,
+        "counts_scope": {
+            "kind": "research",
+            "excludes": [
+                "sessions.trigger=mock",
+                "sessions.model_meta.kind=mock",
+                "sessions.mode=synthetic",
+                "observations.world=synthetic",
+            ],
+            "excluded": excluded,
+        },
         "source": "derived-from-snapshot",
     }
 
@@ -522,11 +686,48 @@ def _status_document(paths: Paths, conn: sqlite3.Connection, root: Path,
 
 
 # ------------------------------------------------------------------ scanning
-def _find_patterns(data: bytes) -> list[tuple[str, int]]:
-    hits: list[tuple[str, int]] = []
-    for name, pattern in _DENY_PATTERNS:
-        for match in pattern.finditer(data):
-            hits.append((name, match.start()))
+def _decoded_candidates(data: bytes) -> list[bytes]:
+    """Return the original bytes plus bounded percent/base64 decodings."""
+    candidates: list[bytes] = [data]
+    current = data
+    for _ in range(2):  # also catch double percent-encoding
+        try:
+            decoded = urllib.parse.unquote_to_bytes(current)
+        except (ValueError, UnicodeDecodeError):
+            break
+        if decoded == current or decoded in candidates:
+            break
+        candidates.append(decoded)
+        current = decoded
+    found = 0
+    for match in _BASE64_BLOB_RE.finditer(data):
+        if found >= _MAX_BASE64_CANDIDATES:
+            break
+        blob = match.group(0)
+        if len(blob) > _MAX_DECODE_BYTES:
+            continue
+        padded = blob + b"=" * (-len(blob) % 4)
+        try:
+            decoded = base64.b64decode(padded, altchars=b"-_", validate=True)
+        except (binascii.Error, ValueError):
+            continue
+        if len(decoded) < 6 or decoded in candidates:
+            continue
+        printable = sum(1 for byte in decoded
+                        if byte in (9, 10, 13) or 32 <= byte < 127)
+        if printable < len(decoded) * 0.85:
+            continue
+        candidates.append(decoded)
+        found += 1
+    return candidates
+
+
+def _pattern_hits(data: bytes) -> list[tuple[str, bytes, int]]:
+    hits: list[tuple[str, bytes, int]] = []
+    for candidate in _decoded_candidates(data):
+        for name, pattern in _DENY_PATTERNS:
+            for match in pattern.finditer(candidate):
+                hits.append((name, candidate, match.start()))
     return hits
 
 
@@ -549,16 +750,19 @@ def _json_string_paths(value: Any, prefix: str = "$") -> Iterable[tuple[str, str
 
 def _scan_bytes(data: bytes, location: str,
                 hits: list[dict[str, Any]]) -> None:
-    for name, offset in _find_patterns(data):
+    for name, candidate, offset in _pattern_hits(data):
         hits.append({"pattern": name, "location": location,
-                     "excerpt": _excerpt(data, offset)})
+                     "excerpt": _excerpt(candidate, offset)})
 
 
 def _scan_database(conn: sqlite3.Connection, db_path: Path,
                    hits: list[dict[str, Any]]) -> None:
-    raw = db_path.read_bytes()
-    if not _find_patterns(raw):
-        return
+    """Scan every published text value, then the raw database as a backstop.
+
+    Row-level scanning always runs: a clean whole-file scan does not prove that
+    a value is safe once decodings are considered, and offsets inside a SQLite
+    page image are not a useful publication location.
+    """
     localized = 0
     tables = [row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' "
@@ -569,36 +773,37 @@ def _scan_database(conn: sqlite3.Connection, db_path: Path,
             continue
         id_column = "id" if "id" in columns else None
         for row in conn.execute(f"SELECT * FROM {table}"):
+            row_id = row[columns.index(id_column)] if id_column else "?"
             for index, column in enumerate(columns):
                 value = row[index]
                 if not isinstance(value, str):
                     continue
                 payload = value.encode("utf-8", "replace")
-                if not _find_patterns(payload):
-                    continue
-                row_id = row[columns.index(id_column)] if id_column else "?"
-                for name, offset in _find_patterns(payload):
+                for name, candidate, offset in _pattern_hits(payload):
                     hits.append({
                         "pattern": name,
                         "location": f"database:{table}.{column} id={row_id}",
-                        "excerpt": _excerpt(payload, offset),
+                        "excerpt": _excerpt(candidate, offset),
                     })
                     localized += 1
                 if len(hits) >= 50:
                     return
     if localized == 0:
-        for name, offset in _find_patterns(raw):
+        raw = db_path.read_bytes()
+        for name, candidate, offset in _pattern_hits(raw):
             hits.append({"pattern": name, "location": "snapshot bytes",
-                         "excerpt": _excerpt(raw, offset)})
+                         "excerpt": _excerpt(candidate, offset)})
+            if len(hits) >= 50:
+                return
 
 
 def _scan_status(doc: dict[str, Any], payload: bytes,
                  hits: list[dict[str, Any]]) -> None:
     for path, text in _json_string_paths(doc):
         data = text.encode("utf-8", "replace")
-        for name, offset in _find_patterns(data):
+        for name, candidate, offset in _pattern_hits(data):
             hits.append({"pattern": name, "location": f"status:{path}",
-                         "excerpt": _excerpt(data, offset)})
+                         "excerpt": _excerpt(candidate, offset)})
     _scan_bytes(payload, "status bytes", hits)
 
 
@@ -611,8 +816,16 @@ def _scan_artifacts(entries: Iterable[ArtifactEntry],
             data = entry.source_path.read_bytes()
         except OSError:
             continue
-        if _find_patterns(data):
-            _scan_bytes(data, f"artifact:{entry.id} sha256={entry.sha256}", hits)
+        _scan_bytes(data, f"artifact:{entry.id} sha256={entry.sha256}", hits)
+
+
+def scan_manifest(manifest: dict[str, Any],
+                  hits: list[dict[str, Any]] | None = None
+                  ) -> list[dict[str, Any]]:
+    """Scan the canonical manifest bytes (artifact names included)."""
+    hits = hits if hits is not None else []
+    _scan_bytes(canonical_bytes(manifest), "manifest", hits)
+    return hits
 
 
 # ---------------------------------------------------------------- snapshot
@@ -712,6 +925,9 @@ def build_snapshot(paths: Paths, *, artifact_roots: Iterable[Path],
             raise
         artifacts = _collect_artifacts(conn, root, artifact_roots)
         counts = _counts(conn)
+        research_counts = _research_counts(conn)
+        excluded_counts = {table: max(0, counts[table] - research_counts[table])
+                           for table in COUNT_TABLES}
         fk_violations = _foreign_key_check(conn)
         if fk_violations:
             tables = ", ".join(sorted({str(item["table"])
@@ -756,6 +972,8 @@ def build_snapshot(paths: Paths, *, artifact_roots: Iterable[Path],
         status_generated_at=status_generated_at,
         artifacts=artifacts,
         counts=counts,
+        research_counts=research_counts,
+        excluded_counts=excluded_counts,
         schema_version=schema_version,
         snapshot_sha256=snapshot_sha,
         snapshot_size=db_out.stat().st_size,
