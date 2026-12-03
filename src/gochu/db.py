@@ -380,18 +380,96 @@ def _json_or_text(value: Any) -> str | None:
     return value if isinstance(value, str) else util.dumps(value)
 
 
-def real_session_sql(column: str = "session_id", *,
-                     include_mock: bool = False) -> str:
-    """SQL predicate matching rows tied to a real (non-mock) session.
+_SESSION_COLUMN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?$")
 
-    A NULL session is a harness-level record and counts as real.  This is the
-    single predicate shared by the store and the status exporter so research
-    surfaces cannot drift apart.
+# ``json_extract`` is available in the SQLite builds shipped with supported
+# Python versions.  Detect it once so a build without JSON1 still gets a
+# (slightly less precise) LIKE-based legacy-mock check instead of an error.
+_JSON_EXTRACT_AVAILABLE: bool | None = None
+
+
+def _json_extract_available() -> bool:
+    global _JSON_EXTRACT_AVAILABLE
+    if _JSON_EXTRACT_AVAILABLE is None:
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(":memory:")
+            conn.execute("SELECT json_extract('{\"kind\":\"mock\"}', '$.kind')")
+            _JSON_EXTRACT_AVAILABLE = True
+        except sqlite3.Error:
+            _JSON_EXTRACT_AVAILABLE = False
+        finally:
+            if conn is not None:
+                conn.close()
+    return _JSON_EXTRACT_AVAILABLE
+
+
+def _legacy_mock_sql() -> str:
+    """SQL condition matching a legacy mock session.
+
+    The API provenance classifier has always treated ``model_meta.kind='mock'``
+    as mock even when ``trigger`` is not ``'mock'``.  Research reads must agree,
+    otherwise legacy scripted rows leak into default lists.  Use JSON1 when the
+    runtime provides it and fall back to a whitespace-tolerant LIKE scan over
+    the serialized column.
     """
-    if include_mock:
+    if _json_extract_available():
+        return ("(model_meta_json IS NOT NULL AND json_valid(model_meta_json) "
+                "AND json_extract(model_meta_json,'$.kind')='mock')")
+    return ("(COALESCE(model_meta_json,'') LIKE '%\"kind\":\"mock\"%' "
+            "OR COALESCE(model_meta_json,'') LIKE '%\"kind\": \"mock\"%')")
+
+
+def _validate_session_column(column: str) -> None:
+    if not _SESSION_COLUMN_RE.match(str(column)):
+        raise ValueError(f"invalid session column {column!r}")
+
+
+def research_session_sql(column: str = "session_id", *,
+                         include_mock: bool = False,
+                         include_synthetic_sessions: bool = False) -> str:
+    """SQL predicate matching rows in the default research scope.
+
+    ``column`` names a session-id column on the row being filtered.  A NULL
+    session is a harness-level record and stays in scope.
+
+    The excluded sessions are:
+
+    * mock plumbing: ``trigger='mock'`` or ``model_meta.kind='mock'`` (the
+      latter covers legacy scripted sessions that predate the trigger column);
+    * calibration/synthetic sessions: ``mode='synthetic'`` unless
+      ``include_synthetic_sessions=True``.
+
+    This is the single predicate shared by the store, the status exporter and
+    the read-only API so research surfaces cannot drift apart.  Explicit
+    ``include_mock`` / ``include_synthetic_sessions`` flags restore the hidden
+    rows; historical records are never deleted.
+    """
+    _validate_session_column(column)
+    excluded: list[str] = []
+    if not include_mock:
+        excluded.append("COALESCE(trigger,'')='mock'")
+        excluded.append(_legacy_mock_sql())
+    if not include_synthetic_sessions:
+        excluded.append("COALESCE(mode,'')='synthetic'")
+    if not excluded:
         return "1=1"
     return (f"({column} IS NULL OR {column} NOT IN "
-            "(SELECT id FROM sessions WHERE COALESCE(trigger,'')='mock'))")
+            "(SELECT id FROM sessions WHERE " + " OR ".join(excluded) + "))")
+
+
+def real_session_sql(column: str = "session_id", *,
+                     include_mock: bool = False) -> str:
+    """Backwards-compatible alias for the research session predicate.
+
+    ``include_mock=True`` preserves the historical "raw" meaning and returns
+    ``1=1`` (it restores legacy mock and synthetic-mode sessions too).  New
+    code should call :func:`research_session_sql` with explicit flags so the
+    synthetic-session choice is visible at the call site.
+    """
+    return research_session_sql(
+        column, include_mock=include_mock,
+        include_synthetic_sessions=include_mock)
 
 
 def _domain_of(value: str | None) -> str:
@@ -682,6 +760,18 @@ class Store:
             )
         return oid
 
+    def observation_exists(self, oid: str) -> bool:
+        """True when an observation id exists (history is never deleted)."""
+        return self.one("SELECT 1 FROM observations WHERE id=?", (oid,)) is not None
+
+    def episode_exists(self, eid: str) -> bool:
+        """True when an episode id exists, for evidence-reference validation."""
+        return self.one("SELECT 1 FROM episodes WHERE id=?", (eid,)) is not None
+
+    def experiment_exists(self, eid: str) -> bool:
+        """True when an experiment id exists, for evidence-reference validation."""
+        return self.one("SELECT 1 FROM experiments WHERE id=?", (eid,)) is not None
+
     def get_observation(self, oid: str) -> dict[str, Any] | None:
         return self.one("SELECT * FROM observations WHERE id=?", (oid,))
 
@@ -731,12 +821,15 @@ class Store:
     def recent_observations(self, limit: int = 24, *, exclude_heldout: bool = True,
                             exclude_session: str | None = None,
                             exclude_mock: bool = True,
-                            exclude_worlds: Iterable[str] = ()) -> list[dict[str, Any]]:
+                            exclude_worlds: Iterable[str] = (),
+                            include_synthetic_sessions: bool = False
+                            ) -> list[dict[str, Any]]:
         """Newest observations first.  Held-out probes and mock plumbing runs
         are excluded by default so a cross-session brief cannot leak calibration
         targets or confuse scripted runs with research evidence.  ``exclude_worlds``
         lets research-facing callers hide calibration worlds such as ``synthetic``
-        without deleting the rows."""
+        without deleting the rows, and ``include_synthetic_sessions=True`` restores
+        rows recorded by a ``sessions.mode='synthetic'`` session."""
         clauses: list[str] = []
         params: list[Any] = []
         if exclude_heldout:
@@ -744,8 +837,10 @@ class Store:
         if exclude_session:
             clauses.append("(session_id IS NULL OR session_id != ?)")
             params.append(exclude_session)
-        if exclude_mock:
-            clauses.append(real_session_sql())
+        if exclude_mock or not include_synthetic_sessions:
+            clauses.append(research_session_sql(
+                include_mock=not exclude_mock,
+                include_synthetic_sessions=include_synthetic_sessions))
         worlds = tuple(dict.fromkeys(exclude_worlds))
         if worlds:
             clauses.append("(world IS NULL OR world NOT IN (" +
@@ -763,11 +858,14 @@ class Store:
     def recent_activity(self, sessions: int = 3, *, exclude_session: str | None = None,
                         exclude_mock: bool = True,
                         exclude_worlds: Iterable[str] = (),
-                        limit: int = 8) -> list[dict[str, Any]]:
+                        limit: int = 8,
+                        include_synthetic_sessions: bool = False
+                        ) -> list[dict[str, Any]]:
         """Observation counts by world.action over the most recent sessions.
 
         Diagnostic only: it makes repetition visible without scoring it.  Mock
-        sessions and named calibration worlds are hidden by default.
+        and synthetic-mode sessions, plus named calibration worlds, are hidden
+        by default.
         """
         sub = "SELECT id FROM sessions"
         conds: list[str] = []
@@ -775,8 +873,10 @@ class Store:
         if exclude_session:
             conds.append("id != ?")
             params.append(exclude_session)
-        if exclude_mock:
-            conds.append("COALESCE(trigger,'') != 'mock'")
+        if exclude_mock or not include_synthetic_sessions:
+            conds.append(research_session_sql(
+                "id", include_mock=not exclude_mock,
+                include_synthetic_sessions=include_synthetic_sessions))
         if conds:
             sub += " WHERE " + " AND ".join(conds)
         sub += " ORDER BY started_at DESC, rowid DESC LIMIT ?"
@@ -794,17 +894,22 @@ class Store:
             tuple(params))
 
     def source_breakdown(self, *, limit: int = 25, exclude_mock: bool = True,
-                         exclude_worlds: Iterable[str] = ()) -> dict[str, Any]:
+                         exclude_worlds: Iterable[str] = (),
+                         include_synthetic_sessions: bool = False
+                         ) -> dict[str, Any]:
         """Aggregate observation sources by domain and provenance metadata.
 
         Domains come from ``source``/``requested_url``/``final_url``; engines,
         cache hits and PDFs come from ``provenance_json``.  Counts are returned
-        highest-first so API status can show what evidence exists.
+        highest-first so API status can show what evidence exists.  Research
+        scope hides mock and synthetic-mode sessions unless asked for.
         """
         clauses: list[str] = []
         params: list[Any] = []
-        if exclude_mock:
-            clauses.append(real_session_sql())
+        if exclude_mock or not include_synthetic_sessions:
+            clauses.append(research_session_sql(
+                include_mock=not exclude_mock,
+                include_synthetic_sessions=include_synthetic_sessions))
         worlds = tuple(dict.fromkeys(exclude_worlds))
         if worlds:
             clauses.append("(world IS NULL OR world NOT IN (" +
@@ -858,18 +963,21 @@ class Store:
         }
 
     def recent_artifacts(self, limit: int = 8, *,
-                         exclude_mock: bool = True) -> list[dict[str, Any]]:
-        if exclude_mock:
+                         exclude_mock: bool = True,
+                         include_synthetic_sessions: bool = False
+                         ) -> list[dict[str, Any]]:
+        limit = max(1, min(100, int(limit)))
+        if exclude_mock or not include_synthetic_sessions:
+            pred = research_session_sql(
+                "a.session_id", include_mock=not exclude_mock,
+                include_synthetic_sessions=include_synthetic_sessions)
             return self.all(
                 "SELECT a.id,a.name,a.kind,a.path,a.hash,a.size,a.created_at "
-                "FROM artifacts a LEFT JOIN sessions s ON a.session_id=s.id "
-                "WHERE s.trigger IS NULL OR s.trigger != 'mock' "
-                "ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?",
-                (max(1, min(100, int(limit))),))
+                "FROM artifacts a WHERE " + pred +
+                " ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?", (limit,))
         return self.all(
             "SELECT id,name,kind,path,hash,size,created_at FROM artifacts "
-            "ORDER BY created_at DESC, rowid DESC LIMIT ?",
-            (max(1, min(100, int(limit))),))
+            "ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,))
 
     # --------------------------------------------------------------- questions
     def add_question(self, *, session_id: str | None, text: str, kind: str = "exploratory",
@@ -1324,19 +1432,32 @@ class Store:
             experiment_run_id=experiment_run_id,
             resolved_by_session_id=resolved_by_session_id, note=note)
 
-    def unresolved_predictions(self, session_id: str | None = None) -> list[dict[str, Any]]:
-        """Return unresolved predictions.
+    def unresolved_predictions(self, session_id: str | None = None, *,
+                               include_mock: bool = False,
+                               include_synthetic: bool = False
+                               ) -> list[dict[str, Any]]:
+        """Return unresolved predictions in research scope by default.
 
-        ``None`` means every session, so a prediction registered in session A
-        can still be discovered and resolved from session B.  Passing a session
-        id keeps the original per-session filter.
+        ``None`` means every research session, so a prediction registered in
+        session A can still be discovered and resolved from session B; that
+        cross-session discovery applies the research predicate.  An explicit
+        ``session_id`` is a deliberate single-session scope (the running
+        session needs its own working predictions even when it is a scripted
+        harness), so it is returned as-is.  Explicit include flags restore
+        mock/legacy-mock or synthetic-mode sessions in the unscoped view.
         """
         if session_id:
             return self.all(
-                "SELECT * FROM predictions WHERE resolved=0 AND session_id=? ORDER BY created_at",
+                "SELECT * FROM predictions WHERE resolved=0 AND session_id=? "
+                "ORDER BY created_at",
                 (session_id,),
             )
-        return self.all("SELECT * FROM predictions WHERE resolved=0 ORDER BY created_at")
+        scope = research_session_sql(
+            include_mock=include_mock,
+            include_synthetic_sessions=include_synthetic)
+        return self.all(
+            f"SELECT * FROM predictions WHERE resolved=0 AND {scope} "
+            "ORDER BY created_at")
 
     # --------------------------------------------------------------- revisions
     def add_revision(self, *, session_id: str | None, theory_id: str, from_version: int,
@@ -1549,13 +1670,31 @@ class Store:
         return eid
 
     def recent_episodes(self, limit: int = 5, *,
-                        exclude_mock: bool = False) -> list[dict[str, Any]]:
+                        exclude_mock: bool = False,
+                        include_synthetic_sessions: bool = False
+                        ) -> list[dict[str, Any]]:
+        """Newest episodes, newest first.
+
+        Synthetic-mode sessions are hidden unless
+        ``include_synthetic_sessions=True``.  ``exclude_mock=True`` keeps the
+        historical journal semantics of hiding only ``trigger='mock'`` runs:
+        the loop's scripted test harness uses an explicit non-mock trigger and
+        must still be able to restore its own prior episodes.  Research-facing
+        lists that need legacy ``model_meta.kind='mock'`` exclusion use
+        :func:`research_session_sql` directly.
+        """
         limit = max(1, min(100, int(limit)))
+        clauses: list[str] = []
         if exclude_mock:
+            clauses.append("COALESCE(trigger,'')='mock'")
+        if not include_synthetic_sessions:
+            clauses.append("COALESCE(mode,'')='synthetic'")
+        if clauses:
+            pred = ("(e.session_id IS NULL OR e.session_id NOT IN "
+                    "(SELECT id FROM sessions WHERE " + " OR ".join(clauses) + "))")
             return self.all(
-                "SELECT e.* FROM episodes e LEFT JOIN sessions s ON e.session_id=s.id "
-                "WHERE s.trigger IS NULL OR s.trigger != 'mock' "
-                "ORDER BY e.created_at DESC, e.rowid DESC LIMIT ?", (limit,))
+                "SELECT e.* FROM episodes e WHERE " + pred +
+                " ORDER BY e.created_at DESC, e.rowid DESC LIMIT ?", (limit,))
         return self.all(
             "SELECT * FROM episodes ORDER BY created_at DESC, rowid DESC LIMIT ?",
             (limit,))
@@ -1577,14 +1716,17 @@ class Store:
         return aid
 
     def list_artifacts(self, limit: int = 50, *, registered: bool | None = None,
-                       exclude_mock: bool = False,
-                       session_id: str | None = None) -> list[dict[str, Any]]:
-        """List artifact rows with their v2 metadata.
+                       exclude_mock: bool = True,
+                       session_id: str | None = None,
+                       include_synthetic_sessions: bool = False
+                       ) -> list[dict[str, Any]]:
+        """List artifact rows with their v2 metadata in research scope.
 
         ``registered`` is accepted for symmetry with the lab-file scanner: the
         database only contains registered artifacts, so ``None``/``True`` return
         rows and ``False`` returns an empty list (used to state that no
         unregistered artifacts can be described from the database alone).
+        Mock/legacy-mock and synthetic-mode sessions are hidden by default.
         """
         if registered is False:
             return []
@@ -1593,9 +1735,10 @@ class Store:
         if session_id is not None:
             clauses.append("a.session_id=?")
             params.append(session_id)
-        if exclude_mock:
-            clauses.append("(a.session_id IS NULL OR a.session_id NOT IN "
-                           "(SELECT id FROM sessions WHERE trigger='mock'))")
+        if exclude_mock or not include_synthetic_sessions:
+            clauses.append(research_session_sql(
+                "a.session_id", include_mock=not exclude_mock,
+                include_synthetic_sessions=include_synthetic_sessions))
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         params.append(max(1, min(500, int(limit))))
         return self.all(
@@ -1605,20 +1748,24 @@ class Store:
             " ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?", tuple(params))
 
     def registered_artifact_paths(self, *, session_id: str | None = None,
-                                  exclude_mock: bool = False) -> set[str]:
+                                  exclude_mock: bool = True,
+                                  include_synthetic_sessions: bool = False
+                                  ) -> set[str]:
         """Return the set of paths already registered in the database.
 
         Tools comparing scanned lab files against this set can surface
         unregistered files without the store needing filesystem access.
+        Research scope is the default.
         """
         clauses: list[str] = []
         params: list[Any] = []
         if session_id is not None:
             clauses.append("session_id=?")
             params.append(session_id)
-        if exclude_mock:
-            clauses.append("(session_id IS NULL OR session_id NOT IN "
-                           "(SELECT id FROM sessions WHERE trigger='mock'))")
+        if exclude_mock or not include_synthetic_sessions:
+            clauses.append(research_session_sql(
+                include_mock=not exclude_mock,
+                include_synthetic_sessions=include_synthetic_sessions))
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         return {str(row["path"]) for row in
                 self.all("SELECT path FROM artifacts" + where, tuple(params))}
@@ -1639,7 +1786,15 @@ class Store:
     # --------------------------------------------------------------- retrieval
     def search(self, query: str, kinds: tuple[str, ...] = ("observations", "questions",
                                                           "theories", "episodes", "notes"),
-               limit: int = 8) -> list[dict[str, Any]]:
+               limit: int = 8, *, include_mock: bool = False,
+               include_synthetic: bool = False) -> list[dict[str, Any]]:
+        """Full-text memory search in research scope by default.
+
+        Mock/legacy-mock sessions and synthetic-mode sessions (plus
+        ``synthetic``-world observations) are filtered before ranking, so a
+        scripted or calibration row never displaces a research hit.  Pass the
+        include flags for raw recall; nothing is deleted.
+        """
         match = _fts_query(query)
         if not match:
             return []
@@ -1652,15 +1807,28 @@ class Store:
             "notes": ("notes_fts", "n_id", "notes", "id"),
         }
         per = max(2, limit)
+        scope_sql = research_session_sql(
+            "b.session_id", include_mock=include_mock,
+            include_synthetic_sessions=include_synthetic)
         for kind in kinds:
             if kind not in tables:
                 continue
             fts, idcol, base, base_id = tables[kind]
+            conds = [f"{fts} MATCH ?", scope_sql]
+            params: list[Any] = [match]
+            if kind == "observations" and not include_synthetic:
+                marks = ",".join("?" for _ in SYNTHETIC_WORLDS)
+                conds.append(f"(b.world IS NULL OR b.world NOT IN ({marks}))")
+                params.extend(SYNTHETIC_WORLDS)
+            params.append(per)
             try:
                 rows = self.all(
-                    f"SELECT {idcol} AS item_id, bm25({fts}) AS score, snippet({fts},0,'[',']','…',12) AS snip "
-                    f"FROM {fts} WHERE {fts} MATCH ? ORDER BY score LIMIT ?",
-                    (match, per),
+                    f"SELECT {fts}.{idcol} AS item_id, bm25({fts}) AS score, "
+                    f"snippet({fts},0,'[',']','…',12) AS snip "
+                    f"FROM {fts} JOIN {base} b ON b.{base_id}={fts}.{idcol} "
+                    "WHERE " + " AND ".join(conds) +
+                    " ORDER BY score LIMIT ?",
+                    tuple(params),
                 )
             except sqlite3.OperationalError:
                 continue
@@ -1686,39 +1854,44 @@ class Store:
 
     # ------------------------------------------------------------------ stats
     def _real_session_condition(self, column: str, include_mock: bool) -> str:
-        """SQL predicate for objects tied to a real (non-mock) session.
-
-        Rows with no session are harness-level records and count as real.
-        """
-        return real_session_sql(column, include_mock=include_mock)
+        """SQL predicate for research-scope rows (kept for compatibility)."""
+        return research_session_sql(column, include_mock=include_mock)
 
     def stats(self, *, include_mock: bool = False, include_synthetic: bool = False,
               raw: bool = False) -> dict[str, Any]:
         """Counts for the research surface.
 
-        By default mock sessions and synthetic-world observations are omitted
-        from every table count, while ``raw=True`` restores all-inclusive
-        counts.  ``worlds`` and ``excluded`` are always populated so consumers
-        can see what the filter hid.
+        By default mock sessions (including legacy ``model_meta.kind='mock'``
+        rows), synthetic-mode sessions and synthetic-world observations are
+        omitted from every table count.  ``include_synthetic=True`` restores
+        both synthetic worlds and synthetic-mode sessions consistently, and
+        ``raw=True`` restores all-inclusive counts.  ``worlds`` and ``excluded``
+        are always populated so consumers can see what the filter hid.
         """
         if raw:
             include_mock = True
             include_synthetic = True
         conn = self.connect()
         out: dict[str, Any] = {}
-        where = "" if include_mock else " WHERE COALESCE(trigger,'') != 'mock'"
-        out["sessions"] = int(
-            conn.execute(f"SELECT COUNT(*) FROM sessions{where}").fetchone()[0])
+        session_scope = research_session_sql(
+            "id", include_mock=include_mock,
+            include_synthetic_sessions=include_synthetic)
+        out["sessions"] = int(conn.execute(
+            f"SELECT COUNT(*) FROM sessions WHERE {session_scope}"
+        ).fetchone()[0])
         tables = ("steps", "observations", "questions", "theories", "predictions",
                   "revisions", "actions", "surprises", "experiments", "experiment_runs",
                   "episodes", "artifacts", "notes")
+        scope_sql = research_session_sql(
+            include_mock=include_mock,
+            include_synthetic_sessions=include_synthetic)
         for table in tables:
             if table == "experiment_runs":
-                cond = ("1=1" if include_mock else
+                cond = ("1=1" if include_mock and include_synthetic else
                         "experiment_id IN (SELECT id FROM experiments WHERE " +
-                        self._real_session_condition("session_id", False) + ")")
+                        scope_sql + ")")
             else:
-                cond = self._real_session_condition("session_id", include_mock)
+                cond = scope_sql
             if table == "observations" and not include_synthetic:
                 marks = ",".join("?" for _ in SYNTHETIC_WORLDS)
                 cond += f" AND world NOT IN ({marks})"
@@ -1727,9 +1900,8 @@ class Store:
                 params = ()
             out[table] = int(conn.execute(
                 f"SELECT COUNT(*) FROM {table} WHERE {cond}", params).fetchone()[0])
-        pred_cond = self._real_session_condition("session_id", include_mock)
         out["unresolved_predictions"] = int(conn.execute(
-            f"SELECT COUNT(*) FROM predictions WHERE resolved=0 AND {pred_cond}"
+            "SELECT COUNT(*) FROM predictions WHERE resolved=0 AND " + scope_sql
         ).fetchone()[0])
         out["db_bytes"] = self.path.stat().st_size if self.path.exists() else 0
         out["worlds"] = {
@@ -1737,12 +1909,20 @@ class Store:
                 "SELECT world, COUNT(*) AS n FROM observations "
                 "GROUP BY world ORDER BY n DESC, world")
         }
+        mock_cond = ("COALESCE(trigger,'')='mock' OR " + _legacy_mock_sql())
         mock_sessions = int(conn.execute(
-            "SELECT COUNT(*) FROM sessions WHERE COALESCE(trigger,'')='mock'"
+            f"SELECT COUNT(*) FROM sessions WHERE {mock_cond}"
         ).fetchone()[0])
         mock_observations = int(conn.execute(
             "SELECT COUNT(*) FROM observations WHERE session_id IN "
-            "(SELECT id FROM sessions WHERE COALESCE(trigger,'')='mock')"
+            f"(SELECT id FROM sessions WHERE {mock_cond})"
+        ).fetchone()[0])
+        synthetic_sessions = int(conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE COALESCE(mode,'')='synthetic'"
+        ).fetchone()[0])
+        synthetic_session_observations = int(conn.execute(
+            "SELECT COUNT(*) FROM observations WHERE session_id IN "
+            "(SELECT id FROM sessions WHERE COALESCE(mode,'')='synthetic')"
         ).fetchone()[0])
         marks = ",".join("?" for _ in SYNTHETIC_WORLDS)
         synthetic_observations = int(conn.execute(
@@ -1751,6 +1931,8 @@ class Store:
         out["excluded"] = {
             "mock_sessions": mock_sessions,
             "mock_observations": mock_observations,
+            "synthetic_sessions": synthetic_sessions,
+            "synthetic_session_observations": synthetic_session_observations,
             "synthetic_observations": synthetic_observations,
         }
         out["filters"] = {
