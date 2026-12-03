@@ -9,6 +9,7 @@ not record.
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -192,6 +193,25 @@ _SECRET_KEYS = {
 }
 _PATH_KEYS = {"path", "binary", "executable"}
 
+# Absolute host paths under system roots that must never reach a LAN client.
+# Only these roots are rewritten inside arbitrary string values; research prose
+# that happens to mention other paths is left untouched.
+_SENSITIVE_ROOT_PATH = re.compile(
+    r"(?<![\w.-])/(?:etc|usr|proc|run)/[^\s\"'<>)]*")
+
+
+def _redact_host_paths(text: str) -> str:
+    """Reduce sensitive absolute paths in ``text`` to their basenames."""
+    def replace(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        trailing = ""
+        while raw and raw[-1] in ".,;:":
+            trailing = raw[-1] + trailing
+            raw = raw[:-1]
+        name = raw.rsplit("/", 1)[-1]
+        return (name or "[redacted]") + trailing
+    return _SENSITIVE_ROOT_PATH.sub(replace, text)
+
 
 def sanitize_public(value: Any) -> Any:
     """Recursively remove secrets and absolute host paths from status metadata.
@@ -217,6 +237,8 @@ def sanitize_public(value: Any) -> Any:
         return [sanitize_public(item) for item in value]
     if isinstance(value, tuple):
         return [sanitize_public(item) for item in value]
+    if isinstance(value, str):
+        return _redact_host_paths(value)
     return value
 
 
