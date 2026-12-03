@@ -7,13 +7,16 @@ records observations, scores predictions, freezes experiments, and writes memory
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import mimetypes
 import os
-import shutil
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, Iterator
 
 from . import util
 from .sandbox import SandboxError, run as sandbox_run
@@ -88,6 +91,273 @@ def _lab_rel(raw: Any) -> str:
     return text
 
 
+# ---------------------------------------------------------------------------
+# Symlink-safe filesystem helpers
+#
+# Model code runs with a writable /lab and can create symlinks there (and in an
+# experiment's writable frozen directory).  Every path the harness reads,
+# copies, or writes must therefore be checked component-by-component with
+# lstat, and files must be opened with O_NOFOLLOW.  A single implementation is
+# used by all tools so the policy cannot drift between operations.
+# ---------------------------------------------------------------------------
+
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+# Harness-owned directories directly under /lab.  Model code must never be able
+# to redirect these at a host directory; the sandbox path repairs them after a
+# run and every writer verifies them again.
+HARNESS_LAB_DIRS: tuple[str, ...] = (
+    "in", "out", "notes", "theories", "experiments", "artifacts", "skills",
+    "portfolio",
+)
+
+
+def _rel_parts(rel: Any) -> tuple[str, ...]:
+    """Split a lab-relative path, rejecting absolute/escaping/ambiguous input."""
+    if not isinstance(rel, str) or "\x00" in rel:
+        raise ToolError("invalid path")
+    candidate = Path(rel)
+    if candidate.is_absolute():
+        raise ToolError("absolute paths are not allowed")
+    parts = tuple(part for part in candidate.parts if part not in ("", "."))
+    if any(part == ".." for part in parts):
+        raise ToolError("path escapes the allowed root")
+    return parts
+
+
+def _checked_path(base: Path, rel: Any, *, label: str = "path") -> Path:
+    """Return ``base/rel`` without ever following a symlink in the path.
+
+    The harness-owned base itself is resolved once (it may legitimately live
+    under a symlinked parent such as a temp directory).  Every model-controlled
+    component below it is inspected with lstat; a symlink anywhere in an
+    existing component fails closed.
+    """
+    parts = _rel_parts(rel)
+    root = base.resolve()
+    current = root
+    for index, part in enumerate(parts):
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            break  # deeper components cannot exist or be symlinks
+        except OSError as exc:
+            raise ToolError(f"cannot inspect {label}: {exc}") from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise ToolError(f"refusing to follow a symlink in {label}")
+        if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+            raise ToolError(f"{label} path contains a non-directory component")
+    return root.joinpath(*parts)
+
+
+def _ensure_dir(base: Path, rel: Any, *, label: str = "directory") -> Path:
+    """Create and verify a directory chain without traversing any symlink."""
+    parts = _rel_parts(rel)
+    current = base.resolve()
+    for part in parts:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            try:
+                os.mkdir(current, 0o755)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise ToolError(f"cannot create {label}: {exc}") from exc
+            info = os.lstat(current)
+        except OSError as exc:
+            raise ToolError(f"cannot inspect {label}: {exc}") from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise ToolError(f"refusing to use a symlink as {label}")
+        if not stat.S_ISDIR(info.st_mode):
+            raise ToolError(f"{label} exists and is not a directory")
+    return current
+
+
+def _existing_regular_file(base: Path, rel: Any, *, label: str = "file") -> Path:
+    """Resolve a lab-relative path that must be an existing regular file."""
+    path = _checked_path(base, rel, label=label)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        raise ToolError(f"{label} does not exist") from None
+    except OSError as exc:
+        raise ToolError(f"cannot inspect {label}: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise ToolError(f"refusing to follow a symlink in {label}")
+    if not stat.S_ISREG(info.st_mode):
+        raise ToolError(f"{label} is not a regular file")
+    return path
+
+
+def _read_text_nofollow(path: Path, *, limit: int | None = None,
+                        label: str = "file") -> str:
+    """Read text through an O_NOFOLLOW descriptor (final component only)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    except OSError as exc:
+        raise ToolError(f"cannot open {label}: {exc}") from exc
+    try:
+        with os.fdopen(fd, "r", errors="replace") as handle:
+            return handle.read() if limit is None else handle.read(limit)
+    finally:
+        # os.fdopen owns the descriptor once wrapped; this close is idempotent.
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _write_text_checked(path: Path, data: str, *, mode: int = 0o644) -> int:
+    """Atomically write text after rejecting a symlink at the destination.
+
+    ``util.atomic_write`` creates a fresh temp file in the (verified) parent and
+    renames it into place, which replaces rather than follows a planted symlink.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        info = None
+    except OSError as exc:
+        raise ToolError(f"cannot inspect output path: {exc}") from exc
+    if info is not None:
+        if stat.S_ISLNK(info.st_mode):
+            raise ToolError("refusing to write through a symlink")
+        if not stat.S_ISREG(info.st_mode):
+            raise ToolError("output path is not a regular file")
+    util.atomic_write(path, data, mode=mode)
+    return len(data.encode("utf-8", "replace"))
+
+
+def _append_nofollow(path: Path, payload: bytes) -> None:
+    """Append through an O_NOFOLLOW descriptor (parent already verified)."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | _NOFOLLOW,
+                     0o644)
+    except OSError as exc:
+        raise ToolError(f"cannot open output file: {exc}") from exc
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _create_private_file(path: Path, payload: bytes) -> None:
+    """Create a new file exclusively (O_EXCL) and without following symlinks.
+
+    O_EXCL guarantees we never write through a pre-existing path, so even a
+    raced or planted symlink at the random probe name cannot redirect a host
+    write.  The caller has already verified the parent component chain.
+    """
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
+    except OSError as exc:
+        raise ToolError(f"cannot create private file: {exc}") from exc
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _hash_file_nofollow(path: Path) -> str:
+    try:
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    except OSError as exc:
+        raise ToolError(f"cannot open file for hashing: {exc}") from exc
+    digest = hashlib.sha256()
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return digest.hexdigest()
+
+
+def _copy_file_nofollow(source: Path, dest: Path) -> tuple[str, int]:
+    """Copy one regular file without following symlinks; return (sha256, size)."""
+    src_info = os.lstat(source)
+    if stat.S_ISLNK(src_info.st_mode) or not stat.S_ISREG(src_info.st_mode):
+        raise ToolError("refusing to copy a non-regular file")
+    try:
+        src_fd = os.open(source, os.O_RDONLY | _NOFOLLOW)
+    except OSError as exc:
+        raise ToolError(f"cannot open source file: {exc}") from exc
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        try:
+            dst_fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW,
+                             0o644)
+        except OSError as exc:
+            raise ToolError(f"cannot open destination file: {exc}") from exc
+        try:
+            while True:
+                chunk = os.read(src_fd, 1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                size += len(chunk)
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(dst_fd, view)
+                    view = view[written:]
+            os.fsync(dst_fd)
+        finally:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
+    return digest.hexdigest(), size
+
+
+def _iter_regular_files(root: Path, *,
+                        skip_dirs: frozenset[str] = frozenset()) -> Iterator[Path]:
+    """Yield regular files under ``root`` without following symlinks.
+
+    Symlinked files and directories are skipped entirely: they are never
+    opened, copied, or treated as evidence.  Recursion only descends into real
+    directories, so every yielded path has a symlink-free component chain.
+    """
+    root = root.resolve()
+    stack: list[Path] = [root]
+    while stack:
+        directory = stack.pop()
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                if entry.name in skip_dirs:
+                    continue
+                stack.append(Path(entry.path))
+            elif stat.S_ISREG(info.st_mode):
+                yield Path(entry.path)
+
+
 def _tool(name: str, description: str, properties: dict[str, Any],
           required: list[str] | None = None) -> dict[str, Any]:
     return {
@@ -114,7 +384,8 @@ def tool_schemas() -> list[dict[str, Any]]:
               {"world": {"type": "string"},
                "action": {"type": "string"},
                "params": {"type": "object", "description": "action parameters"},
-               "heldout": {"type": "boolean", "description": "harness evaluation only"}},
+               "heldout": {"type": "boolean",
+                           "description": "ignored; held-out marking is harness/evaluation-only"}},
               ["world", "action"]),
         _tool("research_note",
               "Record an informal thought, observation interpretation, or tinkering "
@@ -273,8 +544,11 @@ def tool_schemas() -> list[dict[str, Any]]:
               "List files in durable /lab/artifacts directories: unregistered files "
               "with size/type/mtime and already-registered lab paths, so a later "
               "session can discover earlier scripts. Inventory is not publication "
-              "and only inspects the lab artifact tree.",
-              {"limit": {"type": "integer"}},
+              "and only inspects the lab artifact tree. Mock-session artifacts are "
+              "hidden unless include_mock=true.",
+              {"limit": {"type": "integer"},
+               "include_mock": {"type": "boolean",
+                                "description": "include mock-session files; default false"}},
               []),
         _tool("fs_read", "Read a UTF-8 file under /lab.",
               {"path": {"type": "string"}, "max_bytes": {"type": "integer"}},
@@ -285,17 +559,21 @@ def tool_schemas() -> list[dict[str, Any]]:
                "append": {"type": "boolean"}},
               ["path", "content"]),
         _tool("fs_list", "List a directory under /lab.",
-              {"path": {"type": "string"}}),
+              {"path": {"type": "string"},
+               "include_mock": {"type": "boolean",
+                                "description": "include mock-session files; default false"}}),
         _tool("python_run",
               "Run a short Python snippet in the sandbox (no network, no host home, "
               "no GPU). Prefer path= for code longer than about 2 KB: write it with "
               "fs_write(append=true), then run the file. Returns exit code, timing, "
-              "bounded stdout/stderr.",
+              "bounded stdout/stderr. timeout_s is clamped to the configured sandbox "
+              "wall limit; non-positive values are rejected.",
               {"code": {"type": "string"}, "path": {"type": "string"},
                "timeout_s": {"type": "number"}}),
         _tool("shell_run",
               "Run a short shell snippet in the sandbox (no network). Prefer path= for "
-              "long scripts written with fs_write(append=true).",
+              "long scripts written with fs_write(append=true). timeout_s is clamped "
+              "to the configured sandbox wall limit; non-positive values are rejected.",
               {"code": {"type": "string"}, "path": {"type": "string"},
                "timeout_s": {"type": "number"}}),
         _tool("web_search", "Search the public web via the configured SearXNG. "
@@ -388,6 +666,119 @@ class SessionTools:
                 "embedding the data.")
         self.counters["written_bytes"] = used + amount
 
+    # ------------------------------------------------------- artifact scope
+    def _real_artifact_paths(self) -> set[str]:
+        """Registered artifact paths from non-mock sessions (research scope)."""
+        return self.store.registered_artifact_paths(exclude_mock=True)
+
+    def _mock_artifact_paths(self) -> set[str]:
+        """Registered artifact paths owned by mock sessions (plumbing scope)."""
+        return (self.store.registered_artifact_paths(exclude_mock=False)
+                - self.store.registered_artifact_paths(exclude_mock=True))
+
+    # ------------------------------------------------------- write accounting
+    def sandbox_wall_limit(self) -> float:
+        """Configured maximum sandbox wall time, in seconds."""
+        raw = self.cfg.get("sandbox.timeout_s", None)
+        if raw is None:
+            raw = self.cfg.get("sandbox.wall_s", 300)
+        value = util.coerce_float(raw, 300.0)
+        if value is None or not math.isfinite(value) or value <= 0:
+            return 300.0
+        return float(value)
+
+    def clamp_timeout(self, raw: Any, *, default: float = 120.0) -> float:
+        """Clamp a model-supplied timeout to the sandbox wall maximum.
+
+        Non-positive, non-finite, or non-numeric values fail closed.  Values
+        above the configured maximum are clamped rather than rejected so a
+        model cannot extend the wall/CPU limits by asking for a huge timeout.
+        """
+        limit = self.sandbox_wall_limit()
+        if raw is None:
+            return min(default, limit)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise ToolError("timeout_s must be a positive number") from None
+        if not math.isfinite(value) or value <= 0:
+            raise ToolError("timeout_s must be a positive finite number")
+        return min(value, limit)
+
+    def _lab_snapshot(self, root: Path | None = None, *,
+                      skip_dirs: frozenset[str] = frozenset()
+                      ) -> dict[str, tuple[int, int, int]]:
+        """Symlink-safe signature of regular files under ``root`` (default lab)."""
+        base = (root or self.paths.lab).resolve()
+        snapshot: dict[str, tuple[int, int, int]] = {}
+        for path in _iter_regular_files(base, skip_dirs=skip_dirs):
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                snapshot[str(path)] = (info.st_ino, info.st_size,
+                                       info.st_mtime_ns)
+        return snapshot
+
+    def _charge_lab_delta(self, before: dict[str, tuple[int, int, int]],
+                          *, root: Path | None = None,
+                          label: str = "lab",
+                          skip_dirs: frozenset[str] = frozenset()) -> int:
+        """Charge bytes created or grown under ``root`` since ``before``.
+
+        Uses a post-operation, symlink-safe walk.  Charge decisions are based
+        on inode/size/mtime so overwrites and appends are accounted for.
+        """
+        after = self._lab_snapshot(root, skip_dirs=skip_dirs)
+        written = 0
+        changed: list[str] = []
+        for path, signature in after.items():
+            previous = before.get(path)
+            if previous == signature:
+                continue
+            if previous is not None and previous[0] == signature[0]:
+                amount = max(0, int(signature[1]) - int(previous[1]))
+            else:
+                amount = int(signature[1])
+            written += amount
+            changed.append(path)
+        if written:
+            self._charge_written_bytes(written)
+        self._session_written_paths.update(changed)
+        return written
+
+    def repair_harness_lab_dirs(self) -> list[str]:
+        """Replace model-planted symlinks/files at harness-owned /lab dirs.
+
+        Sandboxed code is the only way the model can create symlinks in the
+        lab.  After every sandbox run we fail closed by unlinking a redirected
+        entry and recreating the real directory, so later harness writes (for
+        example status output) cannot be redirected at host paths.
+        """
+        repaired: list[str] = []
+        lab = self.paths.lab.resolve()
+        for name in HARNESS_LAB_DIRS:
+            target = lab / name
+            try:
+                info = os.lstat(target)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(target, 0o755)
+                except OSError:
+                    continue
+                continue
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                try:
+                    os.unlink(target)
+                    os.mkdir(target, 0o755)
+                    repaired.append(name)
+                except OSError:
+                    continue
+        return repaired
+
     # ------------------------------------------------------------ dispatch
     def dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         args = args if isinstance(args, dict) else {}
@@ -420,12 +811,25 @@ class SessionTools:
         world = str(args.get("world", ""))
         action = str(args.get("action", ""))
         params = _as_dict(args.get("params"))
-        heldout = bool(args.get("heldout", False))
-        obs = self.registry.observe(world, action, params, heldout=heldout)
+        # Held-out marking is harness/evaluation-only.  A model-supplied value
+        # is ignored so the model cannot label its own evidence as held out.
+        if world in ("web", "discover"):
+            # External worlds carry retrieval provenance; use the same
+            # persistence path as web_search/web_fetch/discover so no fields
+            # are dropped when observed through the generic tool.
+            result = self._external_observe(world, action, params)
+            # Preserve world_observe's prediction-resolution semantics.
+            observation_stub = SimpleNamespace(
+                world=result["world"], action=result["action"],
+                action_params=params, features=result["features"])
+            result["predictions_resolved"] = self._resolve_observation_predictions(
+                observation_stub)
+            return result
+        obs = self.registry.observe(world, action, params, heldout=False)
         oid = self.store.add_observation(
             session_id=self.session_id, world=obs.world, action=obs.action,
             action_json=obs.action_params, content=obs.content, features=obs.features,
-            noise_estimate=obs.noise_estimate, is_heldout=obs.is_heldout,
+            noise_estimate=obs.noise_estimate, is_heldout=False,
             source=obs.source, trust=obs.trust,
         )
         self.last_observation_id = oid
@@ -511,13 +915,49 @@ class SessionTools:
             view["event"] = {**event, "authored_by": "model"}
         return view
 
+    def _stamp_question_event(self, event: dict[str, Any]) -> dict[str, Any]:
+        """Attach the acting session to a lifecycle event's stored evidence.
+
+        The store approves or declines transitions; this adds audit metadata to
+        the event the harness just created.  The model-authored note is never
+        changed, and cross-session evidence remains allowed but attributable.
+        """
+        evidence = dict(event.get("evidence") or {})
+        evidence.setdefault("acting_session_id", self.session_id)
+        evidence.setdefault("authored_by", "model")
+        try:
+            with self.store.tx() as conn:
+                conn.execute(
+                    "UPDATE question_events SET evidence_json=? WHERE id=?",
+                    (util.dumps(evidence), event.get("id")),
+                )
+        except Exception:  # noqa: BLE001 - never lose the accepted transition
+            return event
+        event["evidence"] = evidence
+        return event
+
+    def _validate_evidence_ids(self, store_table: str, ids: list[Any],
+                               label: str) -> list[str]:
+        """Require every evidence id to name an existing row before storing it."""
+        cleaned: list[str] = []
+        for raw in ids:
+            value = str(raw).strip()
+            if not value:
+                raise ToolError(f"{label} ids must be non-empty strings")
+            row = self.store.one(f"SELECT id FROM {store_table} WHERE id=?", (value,))
+            if row is None:
+                raise ToolError(f"unknown {label} id {value!r}; evidence must reference "
+                                "records that already exist")
+            cleaned.append(value)
+        return cleaned
+
     def _t_question_park(self, args: dict) -> dict:
         qid = str(args.get("question_id", "")).strip()
         if not qid:
             raise ToolError("question_id is required")
         note = str(args.get("note") or "").strip() or None
         event = self.store.park_question(qid, note=note)
-        return self._question_view(qid, event=event)
+        return self._question_view(qid, event=self._stamp_question_event(event))
 
     def _t_question_conclude(self, args: dict) -> dict:
         qid = str(args.get("question_id", "")).strip()
@@ -526,13 +966,19 @@ class SessionTools:
         note = str(args.get("note") or "").strip()
         if not note:
             raise ToolError("concluding a question requires an explicit note")
+        episode_ids = self._validate_evidence_ids(
+            "episodes", _as_list(args.get("episode_ids")), "episode")
+        experiment_ids = self._validate_evidence_ids(
+            "experiments", _as_list(args.get("experiment_ids")), "experiment")
+        observation_ids = self._validate_evidence_ids(
+            "observations", _as_list(args.get("observation_ids")), "observation")
         event = self.store.conclude_question(
             qid, note=note,
-            episode_ids=_as_list(args.get("episode_ids")) or None,
-            experiment_ids=_as_list(args.get("experiment_ids")) or None,
-            observation_ids=_as_list(args.get("observation_ids")) or None,
+            episode_ids=episode_ids or None,
+            experiment_ids=experiment_ids or None,
+            observation_ids=observation_ids or None,
         )
-        return self._question_view(qid, event=event)
+        return self._question_view(qid, event=self._stamp_question_event(event))
 
     def _t_question_reopen(self, args: dict) -> dict:
         qid = str(args.get("question_id", "")).strip()
@@ -540,7 +986,7 @@ class SessionTools:
             raise ToolError("question_id is required")
         note = str(args.get("note") or "").strip() or None
         event = self.store.reopen_question(qid, note=note)
-        return self._question_view(qid, event=event)
+        return self._question_view(qid, event=self._stamp_question_event(event))
 
     def _t_question_history(self, args: dict) -> dict:
         qid = str(args.get("question_id", "")).strip()
@@ -564,11 +1010,15 @@ class SessionTools:
         model_hash = None
         code = args.get("model_code")
         if code:
-            d = self.paths.lab_theories / tid
-            d.mkdir(parents=True, exist_ok=True)
+            before = self._lab_snapshot()
+            # Verify (and repair only harness-created) directory components;
+            # fail closed if the model redirected lab/theories at a host path.
+            d = _ensure_dir(self.paths.lab, f"theories/{tid}",
+                            label="theory directory")
             p = d / "model.py"
-            util.atomic_write(p, str(code))
-            model_path = str(p.relative_to(self.paths.root))
+            _write_text_checked(p, str(code), mode=0o600)
+            self._charge_lab_delta(before, label="theory")
+            model_path = f"lab/theories/{tid}/model.py"
             model_hash = util.sha256_text(str(code))
             with self.store.tx() as c:
                 c.execute("UPDATE theories SET model_kind='executable',model_path=?,model_hash=? WHERE id=?",
@@ -596,7 +1046,8 @@ class SessionTools:
                 theory_id=theory_id, question_id=question_id,
                 probability=util.coerce_float(pred.get("probability")),
                 tolerance=util.coerce_float(pred.get("tolerance")),
-                is_heldout=bool(pred.get("is_heldout", False)),
+                # Held-out marking is reserved for the harness/evaluator.
+                is_heldout=False,
             ))
         return ids
 
@@ -680,7 +1131,8 @@ class SessionTools:
             "expected": expected,
             "probability": util.coerce_float(spec.get("probability")),
             "tolerance": util.coerce_float(spec.get("tolerance")),
-            "is_heldout": bool(spec.get("is_heldout", False)),
+            # Model input cannot mark a prediction held out.
+            "is_heldout": False,
         }
 
     def _t_experiment_propose(self, args: dict) -> dict:
@@ -690,10 +1142,9 @@ class SessionTools:
         code = str(args.get("code", "") or "")
         code_path = args.get("code_path")
         if not code.strip() and code_path:
-            src = util.safe_child(self.paths.lab, _lab_rel(code_path))
-            if not src.is_file():
-                raise ToolError(f"code_path is not a file in lab: {code_path}")
-            code = src.read_text(errors="replace")
+            src = _existing_regular_file(self.paths.lab, _lab_rel(code_path),
+                                         label="code_path")
+            code = _read_text_nofollow(src, label="code_path")
         if not title or not code.strip():
             raise ToolError("title and code (or code_path) are required")
         mode = str(args.get("mode", "exploratory"))
@@ -717,29 +1168,38 @@ class SessionTools:
             else:
                 prediction_spec = self._confirmatory_prediction_spec(args)
         entrypoint = str(args.get("entrypoint") or "run.py")
-        if "/" in entrypoint or ".." in entrypoint:
+        if ("/" in entrypoint or "\\" in entrypoint
+                or entrypoint in (".", "..") or "\x00" in entrypoint):
             raise ToolError("entrypoint must be a bare filename")
+        timeout_s = self.clamp_timeout(args.get("timeout_s"), default=120.0)
+        protocol = str(args.get("protocol") or "")
         eid = util.new_id("EXP")
-        frozen = self.paths.experiments_state / eid
-        frozen.mkdir(parents=True, exist_ok=False)
-        (frozen / entrypoint).write_text(code)
-        (frozen / "protocol.md").write_text(str(args.get("protocol") or ""))
+        # The frozen copy lives outside the mutable lab; it is still created
+        # through the no-symlink helper so a stale/planted link cannot redirect
+        # the harness' writes.
+        frozen = _ensure_dir(self.paths.root, f"state/experiments/{eid}",
+                             label="frozen experiment directory")
+        _write_text_checked(frozen / entrypoint, code)
+        _write_text_checked(frozen / "protocol.md", protocol)
         criteria = _as_list(args.get("criteria"))
-        util.atomic_write(frozen / "criteria.json", util.dumps(criteria))
+        _write_text_checked(frozen / "criteria.json", util.dumps(criteria))
         code_hash = util.sha256_text(code)
         manifest = {
             "experiment_id": eid, "title": title, "mode": mode,
             "entrypoint": entrypoint, "code_hash": code_hash,
-            "seed": int(args.get("seed", 1)), "timeout_s": float(args.get("timeout_s", 120)),
+            "seed": int(args.get("seed", 1)), "timeout_s": timeout_s,
             "criteria": criteria, "created_at": util.now_iso(),
         }
-        util.atomic_write(frozen / "manifest.json", util.dumps(manifest))
-        # an inspectable copy in the agent-owned lab
-        lab_copy = self.paths.lab_experiments / eid
-        lab_copy.mkdir(parents=True, exist_ok=True)
-        (lab_copy / entrypoint).write_text(code)
-        (lab_copy / "protocol.md").write_text(str(args.get("protocol") or ""))
-        frozen_dir = str(frozen.relative_to(self.paths.root))
+        _write_text_checked(frozen / "manifest.json", util.dumps(manifest))
+        # an inspectable copy in the agent-owned lab; charged to the session
+        # write budget just like any other model-visible output.
+        lab_before = self._lab_snapshot()
+        lab_copy = _ensure_dir(self.paths.lab, f"experiments/{eid}",
+                               label="lab experiment directory")
+        _write_text_checked(lab_copy / entrypoint, code)
+        _write_text_checked(lab_copy / "protocol.md", protocol)
+        self._charge_lab_delta(lab_before, label="experiment proposal")
+        frozen_dir = str(frozen.relative_to(self.paths.root.resolve()))
         prediction_id: str | None = legacy_prediction_id
         prediction_atomic = False
         if mode == "confirmatory" and prediction_spec is not None:
@@ -779,7 +1239,12 @@ class SessionTools:
         if exp is None:
             raise ToolError("unknown experiment_id")
         seed = 1
-        manifest = util.loads((self.paths.root / exp["frozen_dir"] / "manifest.json").read_text(), {})
+        frozen = _checked_path(self.paths.root, exp["frozen_dir"],
+                               label="frozen experiment")
+        manifest_path = _existing_regular_file(frozen, "manifest.json",
+                                               label="experiment manifest")
+        manifest = util.loads(_read_text_nofollow(manifest_path,
+                                                  label="experiment manifest"), {})
         seed = int(manifest.get("seed", 1))
         intent_key = util.sha256_text(f"{eid}:{exp['code_hash']}:{seed}")
         cached = self.store.completed_run(eid, intent_key)
@@ -792,24 +1257,30 @@ class SessionTools:
                 "wall_time": cached["wall_time"],
                 "note": "identical run already completed; result returned from record",
             }
-        frozen = self.paths.root / exp["frozen_dir"]
-        run_dir = frozen / "runs" / util.new_id("R")
-        run_dir.mkdir(parents=True, exist_ok=True)
+        # Refuse to create run output through a directory the experiment may
+        # have replaced with a symlink on an earlier run.
+        run_dir = _ensure_dir(frozen, f"runs/{util.new_id('R')}",
+                              label="experiment run directory")
         stdout_path = run_dir / "stdout.txt"
         stderr_path = run_dir / "stderr.txt"
         rid = self.store.begin_run(
             experiment_id=eid, intent_key=intent_key, seed=seed,
             env_hash=util.sha256_text(util.dumps({"python": "/usr/bin/python3"})),
-            stdout_path=str(stdout_path.relative_to(self.paths.root)),
-            stderr_path=str(stderr_path.relative_to(self.paths.root)),
+            stdout_path=str(stdout_path.relative_to(self.paths.root.resolve())),
+            stderr_path=str(stderr_path.relative_to(self.paths.root.resolve())),
         )
         entry = exp["entrypoint"]
         if entry.endswith(".sh"):
             command = ["/bin/sh", f"/lab/{entry}"]
         else:
             command = ["/usr/bin/python3", "-I", f"/lab/{entry}"]
-        timeout = min(float(args.get("timeout_s", manifest.get("timeout_s", 120))),
-                      float(self.cfg.get("sandbox.wall_s", 300)))
+        requested = args.get("timeout_s")
+        if requested is None:
+            requested = manifest.get("timeout_s", 120)
+        timeout = self.clamp_timeout(requested, default=120.0)
+        # Snapshot before the run so all model-produced files are measured,
+        # excluding harness-captured stdout/stderr under runs/.
+        frozen_before = self._lab_snapshot(frozen, skip_dirs=frozenset({"runs"}))
         self.store.update_experiment(eid, status="running")
         try:
             result = sandbox_run(
@@ -823,10 +1294,24 @@ class SessionTools:
             self.store.update_experiment(eid, status="failed",
                                          result_json=util.dumps({"error": str(exc)}))
             raise
-        metrics = self._read_metrics(frozen, result.stdout)
-        criteria = util.loads(exp["criteria_json"], [])
-        verdicts = _evaluate_criteria(criteria, metrics)
-        artifacts = self._collect_experiment_artifacts(eid, frozen)
+        # Count everything the experiment wrote into its writable frozen lab
+        # (excluding harness-captured run output).  Copies into the inspectable
+        # lab tree are charged via this single source measurement, not twice.
+        try:
+            metrics = self._read_metrics(frozen, result.stdout)
+            criteria = util.loads(exp["criteria_json"], [])
+            verdicts = _evaluate_criteria(criteria, metrics)
+            artifacts = self._collect_experiment_artifacts(eid, frozen)
+            self._charge_lab_delta(frozen_before, root=frozen,
+                                   skip_dirs=frozenset({"runs"}),
+                                   label="experiment output")
+        except ToolError:
+            self.store.finish_run(rid, exit_code=-1, metrics={}, artifacts=[],
+                                  wall_time=result.wall_time, status="failed")
+            self.store.update_experiment(
+                eid, status="failed",
+                result_json=util.dumps({"error": "integrity check failed"}))
+            raise
         self.store.finish_run(rid, exit_code=result.exit_code, metrics=metrics,
                               artifacts=artifacts, wall_time=result.wall_time,
                               stdout_sha=util.sha256_text(result.stdout),
@@ -848,14 +1333,28 @@ class SessionTools:
         }
 
     def _read_metrics(self, frozen: Path, stdout: str) -> dict[str, Any]:
-        p = frozen / "result.json"
-        if p.exists():
-            try:
-                data = json.loads(p.read_text())
+        candidate = _checked_path(frozen, "result.json", label="experiment metrics")
+        try:
+            info = os.lstat(candidate)
+        except FileNotFoundError:
+            info = None
+        except OSError:
+            info = None
+        if info is not None:
+            if stat.S_ISLNK(info.st_mode):
+                raise ToolError(
+                    "experiment result.json is a symlink; refusing to read metrics "
+                    "through it")
+            if stat.S_ISREG(info.st_mode):
+                try:
+                    data = json.loads(_read_text_nofollow(
+                        candidate, label="experiment metrics"))
+                except ToolError:
+                    raise
+                except (OSError, ValueError):
+                    data = None
                 if isinstance(data, dict):
                     return data
-            except (OSError, ValueError):
-                pass
         for line in reversed(stdout.splitlines()):
             line = line.strip()
             if line.startswith("{") and line.endswith("}"):
@@ -870,24 +1369,33 @@ class SessionTools:
     def _collect_experiment_artifacts(self, eid: str, frozen: Path) -> list[dict[str, Any]]:
         skip = {"run.py", "protocol.md", "criteria.json", "manifest.json", "result.json"}
         out: list[dict[str, Any]] = []
-        for p in sorted(frozen.rglob("*")):
-            if not p.is_file() or p.name in skip:
-                continue
-            if "runs" in p.parts:
+        # Walk with lstat semantics: symlinked files/directories are skipped
+        # entirely, so a planted link to /etc/passwd or state/api.token is never
+        # opened or copied.
+        for p in sorted(_iter_regular_files(frozen, skip_dirs=frozenset({"runs"}))):
+            if p.name in skip:
                 continue
             rel = p.relative_to(frozen)
-            dest = self.paths.lab_artifacts / eid / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(p, dest)
-            h = util.sha256_file(dest)
+            dest_dir = f"artifacts/{eid}"
+            if rel.parent.parts:
+                dest_dir += "/" + rel.parent.as_posix()
+            destination_dir = _ensure_dir(self.paths.lab, dest_dir,
+                                          label="artifact directory")
+            dest = destination_dir / rel.name
+            h, size = _copy_file_nofollow(p, dest)
+            # The source bytes were already charged from the experiment's
+            # writable tree; registering the copy must not charge again.
+            self._session_written_paths.add(str(dest))
             aid = self.store.add_artifact(
-                session_id=self.session_id, name=str(rel), path=str(dest.relative_to(self.paths.root)),
-                hash=h, size=dest.stat().st_size, kind="experiment_output",
+                session_id=self.session_id, name=rel.as_posix(),
+                path=f"lab/artifacts/{eid}/{rel.as_posix()}",
+                hash=h, size=size, kind="experiment_output",
                 manifest={"experiment_id": eid},
             )
             self.last_artifact_id = aid
-            out.append({"artifact_id": aid, "path": str(dest.relative_to(self.paths.root)),
-                        "hash": h, "size": dest.stat().st_size})
+            out.append({"artifact_id": aid,
+                        "path": f"lab/artifacts/{eid}/{rel.as_posix()}",
+                        "hash": h, "size": size})
         return out
 
     def _resolve_experiment_predictions(self, eid: str, metrics: dict[str, Any]) -> list[dict]:
@@ -996,10 +1504,13 @@ class SessionTools:
 
     # ----------------------------------------------------------- artifacts
     def _register_fs_write_artifact(self, path: Path) -> str:
-        rel = path.relative_to(self.paths.lab).as_posix()
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise ToolError("refusing to register a non-regular file")
+        rel = path.relative_to(self.paths.lab.resolve()).as_posix()
         aid = self.store.add_artifact(
             session_id=self.session_id, name=path.name, path=f"lab/{rel}",
-            hash=util.sha256_file(path), size=path.stat().st_size, kind="file",
+            hash=_hash_file_nofollow(path), size=info.st_size, kind="file",
             manifest={"written_by": "fs_write"},
             content_type=_content_type(path), step_id=self._current_step_id(),
             source="fs_write",
@@ -1009,16 +1520,18 @@ class SessionTools:
 
     def _t_artifact_register(self, args: dict) -> dict:
         rel = _lab_rel(args.get("path"))
-        path = util.safe_child(self.paths.lab, rel)
-        if not path.is_file():
-            raise ToolError("artifact path is not a file")
-        size = path.stat().st_size
+        path = _existing_regular_file(self.paths.lab, rel, label="artifact")
+        size = os.lstat(path).st_size
         if size > 200 * 1024 * 1024:
             raise ToolError("artifact exceeds 200 MiB")
-        logical = f"lab/{path.relative_to(self.paths.lab)}"
+        logical = f"lab/{Path(rel).as_posix()}"
+        if logical in self._mock_artifact_paths():
+            raise ToolError(
+                "artifact was produced by a mock session; mock lab output is not "
+                "registerable as research evidence")
         if str(path) not in self._session_written_paths:
             self._charge_written_bytes(size)
-        h = util.sha256_file(path)
+        h = _hash_file_nofollow(path)
         content_type = str(args.get("content_type") or "") or _content_type(path)
         manifest: dict[str, Any] = {"registered_via": "artifact_register"}
         for key in ("title", "description", "purpose"):
@@ -1038,34 +1551,42 @@ class SessionTools:
 
     def _t_artifact_inventory(self, args: dict) -> dict:
         limit = max(1, min(500, int(args.get("limit", 200) or 200)))
-        registered = self.store.registered_artifact_paths()
+        include_mock = bool(args.get("include_mock", False))
+        registered = (self.store.registered_artifact_paths(exclude_mock=False)
+                      if include_mock else self._real_artifact_paths())
+        mock_paths = set() if include_mock else self._mock_artifact_paths()
         unregistered: list[dict[str, Any]] = []
         durable_dirs: list[str] = []
         for dirname in DURABLE_ARTIFACT_DIRS:
-            base = util.safe_child(self.paths.lab, dirname)
             durable_dirs.append(f"lab/{dirname}")
-            if not base.is_dir():
+            try:
+                base = _checked_path(self.paths.lab, dirname, label="artifact root")
+            except ToolError:
+                continue  # a redirected artifact root is never scanned
+            try:
+                base_info = os.lstat(base)
+            except OSError:
                 continue
-            for path in sorted(base.rglob("*")):
+            if stat.S_ISLNK(base_info.st_mode) or not stat.S_ISDIR(base_info.st_mode):
+                continue
+            for path in sorted(_iter_regular_files(base)):
                 if len(unregistered) >= limit:
                     break
                 try:
-                    if path.is_symlink() or not path.is_file():
-                        continue
-                    if not util.is_within(path, self.paths.lab):
-                        continue
-                    logical = f"lab/{path.relative_to(self.paths.lab).as_posix()}"
-                    stat = path.stat()
+                    info = os.lstat(path)
+                    logical = (f"lab/{path.relative_to(self.paths.lab.resolve()).as_posix()}")
                 except OSError:
                     continue
-                if logical in registered:
+                if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                    continue
+                if logical in registered or logical in mock_paths:
                     continue
                 unregistered.append({
                     "path": logical,
-                    "size": stat.st_size,
+                    "size": info.st_size,
                     "content_type": _content_type(path),
                     "mtime": datetime.fromtimestamp(
-                        stat.st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
+                        info.st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
                     "registered": False,
                 })
         prefixes = tuple(f"lab/{d}" for d in DURABLE_ARTIFACT_DIRS)
@@ -1079,41 +1600,55 @@ class SessionTools:
             "unregistered_count": len(unregistered),
             "registered": registered_paths[:limit],
             "registered_count": len(registered_paths),
+            "include_mock": include_mock,
             "note": ("Inventory is not publication. Paths are lab-relative; "
-                     "arbitrary sandbox or host files are never scanned."),
+                     "arbitrary sandbox or host files are never scanned. "
+                     "Mock-session files are excluded unless include_mock=true."),
         }
 
     # ------------------------------------------------------------- files
     def _t_fs_read(self, args: dict) -> dict:
-        path = util.safe_child(self.paths.lab, _lab_rel(args.get("path")))
+        rel = _lab_rel(args.get("path"))
+        path = _existing_regular_file(self.paths.lab, rel, label="file")
         cap = max(1, min(200_000, int(args.get("max_bytes", 100_000))))
-        with open(path, "r", errors="replace") as fh:
-            text = fh.read(cap + 1)
-        return {"path": f"lab/{path.relative_to(self.paths.lab)}",
+        text = _read_text_nofollow(path, limit=cap + 1, label="file")
+        return {"path": f"lab/{Path(rel).as_posix()}",
                 "content": util.truncate(text, cap), "truncated": len(text) > cap}
 
     def _t_fs_write(self, args: dict) -> dict:
         rel = _lab_rel(args.get("path"))
-        path = util.safe_child(self.paths.lab, rel)
+        parts = _rel_parts(rel)
+        if not parts:
+            raise ToolError("cannot write to the lab root")
+        parent_rel = Path(*parts[:-1]).as_posix() if len(parts) > 1 else "."
+        _ensure_dir(self.paths.lab, parent_rel, label="output directory")
+        path = _checked_path(self.paths.lab, rel, label="output file")
         content = str(args.get("content", ""))
         payload = content.encode()
         if len(payload) > 5 * 1024 * 1024:
             raise ToolError("file exceeds 5 MiB")
-        existing = path.stat().st_size if path.exists() else 0
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            info = None
+        except OSError as exc:
+            raise ToolError(f"cannot inspect output file: {exc}") from exc
+        if info is not None:
+            if stat.S_ISLNK(info.st_mode):
+                raise ToolError("refusing to write through a symlink")
+            if not stat.S_ISREG(info.st_mode):
+                raise ToolError("output path is not a regular file")
+        existing = info.st_size if info is not None else 0
         if existing + len(payload) > 5 * 1024 * 1024:
             raise ToolError("append would exceed 5 MiB")
         self._charge_written_bytes(len(payload))
         if args.get("append"):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with open(path, "ab") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
+            _append_nofollow(path, payload)
         else:
-            util.atomic_write(path, content, mode=0o644)
-        total = path.stat().st_size
+            _write_text_checked(path, content, mode=0o644)
+        total = os.lstat(path).st_size
         self._session_written_paths.add(str(path))
-        logical = f"lab/{path.relative_to(self.paths.lab).as_posix()}"
+        logical = f"lab/{Path(rel).as_posix()}"
         artifact_id = None
         if _durable_artifact_rel(rel):
             artifact_id = self._register_fs_write_artifact(path)
@@ -1125,74 +1660,119 @@ class SessionTools:
                 "session_written_bytes_budget": self.written_bytes_budget()}
 
     def _t_fs_list(self, args: dict) -> dict:
-        base = util.safe_child(self.paths.lab, _lab_rel(args.get("path", ".")))
-        if not base.is_dir():
+        rel = _lab_rel(args.get("path", "."))
+        include_mock = bool(args.get("include_mock", False))
+        base = _checked_path(self.paths.lab, rel, label="directory")
+        try:
+            base_info = os.lstat(base)
+        except OSError:
+            raise ToolError("not a directory") from None
+        if stat.S_ISLNK(base_info.st_mode) or not stat.S_ISDIR(base_info.st_mode):
             raise ToolError("not a directory")
+        mock_paths = set() if include_mock else self._mock_artifact_paths()
+        prefix = "lab" if Path(rel).as_posix() == "." else f"lab/{Path(rel).as_posix()}"
         entries = []
-        for p in sorted(base.iterdir())[:200]:
+        try:
+            scanned = sorted(os.scandir(base), key=lambda e: e.name)[:200]
+        except OSError as exc:
+            raise ToolError(f"cannot list directory: {exc}") from exc
+        for entry in scanned:
             try:
-                entries.append({"name": p.name, "dir": p.is_dir(),
-                                "size": p.stat().st_size if p.is_file() else None})
+                info = entry.stat(follow_symlinks=False)
             except OSError:
-                pass
-        return {"path": f"lab/{base.relative_to(self.paths.lab)}" if base != self.paths.lab else "lab",
-                "entries": entries}
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                continue  # never advertise a link and its host target
+            logical = f"{prefix}/{entry.name}"
+            if logical in mock_paths:
+                continue
+            entries.append({
+                "name": entry.name,
+                "dir": stat.S_ISDIR(info.st_mode),
+                "size": info.st_size if stat.S_ISREG(info.st_mode) else None,
+            })
+        return {"path": prefix, "entries": entries, "include_mock": include_mock}
 
     # -------------------------------------------------------------- compute
     def _run_sandbox(self, language: str, code: str, timeout_s: float | None) -> dict:
         if not code.strip():
             raise ToolError("empty code")
-        if language == "python":
-            inner = self.paths.lab / f".tool_{util.new_id('run')}.py"
-            inner.write_text(code)
-            command = ["/usr/bin/python3", "-I", f"/lab/{inner.name}"]
-        else:
-            inner = self.paths.lab / f".tool_{util.new_id('run')}.sh"
-            inner.write_text(code)
-            command = ["/bin/sh", f"/lab/{inner.name}"]
+        timeout = self.clamp_timeout(timeout_s)
+        lab = _ensure_dir(self.paths.lab, ".", label="lab directory")
+        suffix = ".py" if language == "python" else ".sh"
+        inner = lab / f".tool_{util.new_id('run')}{suffix}"
+        # O_CREAT|O_EXCL|O_NOFOLLOW: even a raced/planted symlink at this
+        # random name cannot redirect the harness' write outside the lab.
+        _create_private_file(inner, code.encode("utf-8", "replace"))
+        command = (["/usr/bin/python3", "-I", f"/lab/{inner.name}"]
+                   if language == "python" else ["/bin/sh", f"/lab/{inner.name}"])
+        before = self._lab_snapshot()
         try:
-            result = sandbox_run(command, lab=self.paths.lab, cfg=self.cfg.get("sandbox", {}),
-                                 timeout_s=timeout_s or 120)
+            result = sandbox_run(command, lab=self.paths.lab,
+                                 cfg=self.cfg.get("sandbox", {}),
+                                 timeout_s=timeout)
         finally:
             try:
-                inner.unlink()
+                info = os.lstat(inner)
+                # unlink() removes the probe itself (or a symlink planted in
+                # its place); it never follows the link.
+                if not stat.S_ISDIR(info.st_mode):
+                    os.unlink(inner)
             except OSError:
                 pass
-        return {"exit_code": result.exit_code, "timed_out": result.timed_out,
-                "wall_time": round(result.wall_time, 3),
-                "stdout": util.truncate(result.stdout, 8000),
-                "stderr": util.truncate(result.stderr, 3000)}
-
-    def _run_sandbox_file(self, language: str, rel: str,
-                          timeout_s: float | None) -> dict:
-        path = util.safe_child(self.paths.lab, _lab_rel(rel))
-        if not path.is_file():
-            raise ToolError(f"no such file in lab: {rel}")
-        if language == "python":
-            command = ["/usr/bin/python3", "-I", f"/lab/{path.relative_to(self.paths.lab)}"]
-        else:
-            command = ["/bin/sh", f"/lab/{path.relative_to(self.paths.lab)}"]
-        result = sandbox_run(command, lab=self.paths.lab, cfg=self.cfg.get("sandbox", {}),
-                             timeout_s=timeout_s or 120)
+            repaired = self.repair_harness_lab_dirs()
+        written = self._charge_lab_delta(before, label="sandbox run")
         return {"exit_code": result.exit_code, "timed_out": result.timed_out,
                 "wall_time": round(result.wall_time, 3),
                 "stdout": util.truncate(result.stdout, 8000),
                 "stderr": util.truncate(result.stderr, 3000),
-                "path": f"lab/{path.relative_to(self.paths.lab)}"}
+                "timeout_s": timeout,
+                "session_written_bytes": self.counters["written_bytes"],
+                "written_bytes": written,
+                "lab_dirs_repaired": repaired}
+
+    def _run_sandbox_file(self, language: str, rel: str,
+                          timeout_s: float | None) -> dict:
+        rel = _lab_rel(rel)
+        # Never execute (or open) a symlinked script: it could point at a host
+        # file or state/api.token outside the intended lab tree.
+        path = _existing_regular_file(self.paths.lab, rel, label="code file")
+        timeout = self.clamp_timeout(timeout_s)
+        inner_rel = Path(rel).as_posix()
+        if language == "python":
+            command = ["/usr/bin/python3", "-I", f"/lab/{inner_rel}"]
+        else:
+            command = ["/bin/sh", f"/lab/{inner_rel}"]
+        before = self._lab_snapshot()
+        try:
+            result = sandbox_run(command, lab=self.paths.lab,
+                                 cfg=self.cfg.get("sandbox", {}),
+                                 timeout_s=timeout)
+        finally:
+            repaired = self.repair_harness_lab_dirs()
+        written = self._charge_lab_delta(before, label="sandbox run")
+        return {"exit_code": result.exit_code, "timed_out": result.timed_out,
+                "wall_time": round(result.wall_time, 3),
+                "stdout": util.truncate(result.stdout, 8000),
+                "stderr": util.truncate(result.stderr, 3000),
+                "path": f"lab/{inner_rel}", "timeout_s": timeout,
+                "session_written_bytes": self.counters["written_bytes"],
+                "written_bytes": written,
+                "lab_dirs_repaired": repaired}
 
     def _t_python_run(self, args: dict) -> dict:
         if args.get("path"):
             return self._run_sandbox_file("python", str(args["path"]),
-                                          util.coerce_float(args.get("timeout_s")))
+                                          args.get("timeout_s"))
         return self._run_sandbox("python", str(args.get("code", "")),
-                                 util.coerce_float(args.get("timeout_s")))
+                                 args.get("timeout_s"))
 
     def _t_shell_run(self, args: dict) -> dict:
         if args.get("path"):
             return self._run_sandbox_file("shell", str(args["path"]),
-                                          util.coerce_float(args.get("timeout_s")))
+                                          args.get("timeout_s"))
         return self._run_sandbox("shell", str(args.get("code", "")),
-                                 util.coerce_float(args.get("timeout_s")))
+                                 args.get("timeout_s"))
 
     # ------------------------------------------------------------------ web
     @staticmethod
