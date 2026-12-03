@@ -19,7 +19,8 @@ from types import SimpleNamespace
 from typing import Any, Iterator
 
 from . import util
-from .sandbox import (SandboxError, resolve_timeout as sandbox_resolve_timeout,
+from .sandbox import (SandboxError, growth_cap as sandbox_growth_cap,
+                      resolve_timeout as sandbox_resolve_timeout,
                       run as sandbox_run)
 from .worlds import Observation, WorldError, WorldRegistry
 
@@ -623,6 +624,11 @@ class SessionTools:
         self.last_observation_id: str | None = None
         self.last_artifact_id: str | None = None
         self._session_written_paths: set[str] = set()
+        # Set once observed lab growth pushes the session past its write
+        # budget.  Once set, every further model file write is rejected; the
+        # outputs already produced are kept (never silently deleted).
+        self.quota_exceeded = False
+        self.quota_excess_bytes = 0
 
     # ----------------------------------------------------------- bookkeeping
     def _current_step_id(self) -> int | None:
@@ -655,7 +661,35 @@ class SessionTools:
             return DEFAULT_WRITTEN_BYTES_BUDGET
         return max(0, value)
 
+    def remaining_write_budget(self) -> int:
+        """Bytes this session may still write before its hard cap is reached."""
+        return max(0, self.written_bytes_budget()
+                   - int(self.counters.get("written_bytes", 0)))
+
+    def _quota_exceeded_error(self) -> ToolError:
+        budget = self.written_bytes_budget()
+        used = int(self.counters.get("written_bytes", 0))
+        excess = max(0, used - budget)
+        return ToolError(
+            f"session write budget exceeded: {used} bytes written against the "
+            f"{budget}-byte limit ({excess} bytes over). The excess was recorded, "
+            "not deleted, but further file writes, artifacts and sandbox runs "
+            "are disabled for this session. Record a pointer to the existing "
+            "outputs instead of writing more data.")
+
+    def _reject_if_quota_exceeded(self) -> None:
+        if self.quota_exceeded:
+            raise self._quota_exceeded_error()
+
     def _charge_written_bytes(self, n: int) -> None:
+        """Pre-flight charge: refuse before writing when the cap would be hit.
+
+        This path never writes data before raising, so a refused write does not
+        exhaust the quota.  Actual over-budget growth measured after a run is
+        handled by :meth:`_account_written_bytes`, which always accounts for
+        what was written.
+        """
+        self._reject_if_quota_exceeded()
         budget = self.written_bytes_budget()
         used = int(self.counters.get("written_bytes", 0))
         amount = max(0, int(n))
@@ -666,6 +700,23 @@ class SessionTools:
                 "smaller artifact, append less, or record a pointer instead of "
                 "embedding the data.")
         self.counters["written_bytes"] = used + amount
+
+    def _account_written_bytes(self, n: int) -> bool:
+        """Post-hoc accounting for bytes already written, never refusing.
+
+        Returns ``True`` when the session is over budget (or already was).
+        The counter records the real growth, including any excess, so the
+        limit cannot be bypassed by growing a file first and failing later.
+        """
+        amount = max(0, int(n))
+        total = int(self.counters.get("written_bytes", 0)) + amount
+        self.counters["written_bytes"] = total
+        budget = self.written_bytes_budget()
+        if total > budget:
+            self.quota_exceeded = True
+            self.quota_excess_bytes = max(self.quota_excess_bytes,
+                                          total - budget)
+        return self.quota_exceeded
 
     # ------------------------------------------------------- artifact scope
     def _real_artifact_paths(self) -> set[str]:
@@ -720,11 +771,16 @@ class SessionTools:
     def _charge_lab_delta(self, before: dict[str, tuple[int, int, int]],
                           *, root: Path | None = None,
                           label: str = "lab",
-                          skip_dirs: frozenset[str] = frozenset()) -> int:
-        """Charge bytes created or grown under ``root`` since ``before``.
+                          skip_dirs: frozenset[str] = frozenset()
+                          ) -> tuple[int, bool]:
+        """Account for bytes created or grown under ``root`` since ``before``.
 
         Uses a post-operation, symlink-safe walk.  Charge decisions are based
-        on inode/size/mtime so overwrites and appends are accounted for.
+        on inode/size/mtime so overwrites and appends are accounted for.  The
+        caller is expected to invoke this exactly once, from a ``finally``
+        block, so growth from failed runs is still charged.  Returns
+        ``(written_bytes, over_budget)`` and never raises for a quota overrun;
+        the caller decides how to surface it.
         """
         after = self._lab_snapshot(root, skip_dirs=skip_dirs)
         written = 0
@@ -739,10 +795,9 @@ class SessionTools:
                 amount = int(signature[1])
             written += amount
             changed.append(path)
-        if written:
-            self._charge_written_bytes(written)
+        over = self._account_written_bytes(written)
         self._session_written_paths.update(changed)
-        return written
+        return written, over
 
     def repair_harness_lab_dirs(self) -> list[str]:
         """Replace model-planted symlinks/files under harness-owned /lab dirs.
@@ -867,16 +922,35 @@ class SessionTools:
         repaired: list[str] = []
         before: dict[str, tuple[int, int, int]] | None = None
         if is_compute:
+            self._reject_if_quota_exceeded()
             repaired.extend(self.repair_harness_lab_dirs())
             before = self._lab_snapshot()
+        obs = None
+        error: BaseException | None = None
+        written = 0
+        over = False
         try:
-            obs = self.registry.observe(world, action, params, heldout=False)
+            if is_compute:
+                # Cap this run's lab growth at the bytes the session may still
+                # write.  The sandbox poller terminates the run near that cap.
+                with sandbox_growth_cap(self.remaining_write_budget()):
+                    obs = self.registry.observe(world, action, params,
+                                                heldout=False)
+            else:
+                obs = self.registry.observe(world, action, params, heldout=False)
+        except BaseException as exc:
+            error = exc
         finally:
             if is_compute:
                 repaired.extend(self.repair_harness_lab_dirs())
-        written = 0
-        if is_compute:
-            written = self._charge_lab_delta(before or {}, label="compute run")
+                # Charge exactly once, whether the run succeeded or raised.
+                written, over = self._charge_lab_delta(
+                    before or {}, label="compute run")
+        if over:
+            raise self._quota_exceeded_error() from error
+        if error is not None:
+            raise error
+        assert obs is not None
         oid = self.store.add_observation(
             session_id=self.session_id, world=obs.world, action=obs.action,
             action_json=obs.action_params, content=obs.content, features=obs.features,
@@ -1072,6 +1146,7 @@ class SessionTools:
         return self._question_view(qid)
 
     def _t_research_theory(self, args: dict) -> dict:
+        self._reject_if_quota_exceeded()
         statement = str(args.get("statement", "")).strip()
         if not statement:
             raise ToolError("empty theory statement")
@@ -1094,7 +1169,9 @@ class SessionTools:
                             label="theory directory")
             p = d / "model.py"
             _write_text_checked(p, str(code), mode=0o600)
-            self._charge_lab_delta(before, label="theory")
+            _written, over = self._charge_lab_delta(before, label="theory")
+            if over:
+                raise self._quota_exceeded_error()
             model_path = f"lab/theories/{tid}/model.py"
             model_hash = util.sha256_text(str(code))
             with self.store.tx() as c:
@@ -1213,6 +1290,7 @@ class SessionTools:
         }
 
     def _t_experiment_propose(self, args: dict) -> dict:
+        self._reject_if_quota_exceeded()
         if self.counters["experiments"] >= int(self.budgets.get("experiments_hard", 2)):
             raise ToolError("experiment budget exhausted for this session")
         title = str(args.get("title", "")).strip()
@@ -1275,7 +1353,10 @@ class SessionTools:
                                label="lab experiment directory")
         _write_text_checked(lab_copy / entrypoint, code)
         _write_text_checked(lab_copy / "protocol.md", protocol)
-        self._charge_lab_delta(lab_before, label="experiment proposal")
+        _written, over = self._charge_lab_delta(
+            lab_before, label="experiment proposal")
+        if over:
+            raise self._quota_exceeded_error()
         frozen_dir = str(frozen.relative_to(self.paths.root.resolve()))
         prediction_id: str | None = legacy_prediction_id
         prediction_atomic = False
@@ -1311,6 +1392,7 @@ class SessionTools:
                 "lab_copy": f"lab/experiments/{eid}"}
 
     def _t_experiment_run(self, args: dict) -> dict:
+        self._reject_if_quota_exceeded()
         eid = str(args.get("experiment_id", ""))
         exp = self.store.get_experiment(eid)
         if exp is None:
@@ -1359,38 +1441,54 @@ class SessionTools:
         # excluding harness-captured stdout/stderr under runs/.
         frozen_before = self._lab_snapshot(frozen, skip_dirs=frozenset({"runs"}))
         self.store.update_experiment(eid, status="running")
+        result = None
+        error: BaseException | None = None
+        written = 0
+        over = False
         try:
             # stdout/stderr are captured through sandbox-private descriptors,
             # never through ``run_dir`` inside the experiment's writable lab.
             # The model could otherwise unlink and symlink them at host files
-            # or FIFOs after the harness created the directory.
-            result = sandbox_run(
-                command, lab=frozen, cfg=self.cfg.get("sandbox", {}),
-                timeout_s=timeout,
-                extra_ro_binds=[(self.paths.lab, "/lab/input")],
-            )
-        except Exception as exc:
+            # or FIFOs after the harness created the directory.  The per-run
+            # growth cap is the session's remaining write budget.
+            with sandbox_growth_cap(self.remaining_write_budget()):
+                result = sandbox_run(
+                    command, lab=frozen, cfg=self.cfg.get("sandbox", {}),
+                    timeout_s=timeout,
+                    extra_ro_binds=[(self.paths.lab, "/lab/input")],
+                )
+        except BaseException as exc:
+            error = exc
+        finally:
+            # Count everything the experiment wrote into its writable frozen
+            # lab (excluding harness-captured run output), exactly once and
+            # even when the run failed.  Copies into the inspectable lab tree
+            # are not charged again.
+            written, over = self._charge_lab_delta(
+                frozen_before, root=frozen, skip_dirs=frozenset({"runs"}),
+                label="experiment output")
+        if error is not None:
             self.store.finish_run(rid, exit_code=-1, metrics={}, artifacts=[],
                                   wall_time=0.0, status="failed")
             self.store.update_experiment(eid, status="failed",
-                                         result_json=util.dumps({"error": str(exc)}))
-            raise
+                                         result_json=util.dumps({"error": str(error)}))
+            if over:
+                raise self._quota_exceeded_error() from error
+            raise error
+        assert result is not None
         # Best-effort persistence for human inspection.  The captured text is
         # already in ``result``; this write is re-verified component by
         # component and skipped if the child redirected the run directory.
         self._persist_experiment_output(frozen, run_dir.name,
                                         result.stdout, result.stderr)
-        # Count everything the experiment wrote into its writable frozen lab
-        # (excluding harness-captured run output).  Copies into the inspectable
-        # lab tree are charged via this single source measurement, not twice.
         try:
             metrics = self._read_metrics(frozen, result.stdout)
             criteria = util.loads(exp["criteria_json"], [])
             verdicts = _evaluate_criteria(criteria, metrics)
-            artifacts = self._collect_experiment_artifacts(eid, frozen)
-            self._charge_lab_delta(frozen_before, root=frozen,
-                                   skip_dirs=frozenset({"runs"}),
-                                   label="experiment output")
+            # Once over budget, stop copying outputs into the lab; the frozen
+            # outputs remain inspectable and are never deleted.
+            artifacts = ([] if over
+                         else self._collect_experiment_artifacts(eid, frozen))
         except ToolError:
             self.store.finish_run(rid, exit_code=-1, metrics={}, artifacts=[],
                                   wall_time=result.wall_time, status="failed")
@@ -1407,6 +1505,8 @@ class SessionTools:
             result_json=util.dumps({"metrics": metrics, "criteria": verdicts,
                                     "exit_code": result.exit_code,
                                     "timed_out": result.timed_out}))
+        if over:
+            raise self._quota_exceeded_error()
         resolved = self._resolve_experiment_predictions(eid, metrics)
         return {
             "experiment_id": eid, "cached": False,
@@ -1625,6 +1725,7 @@ class SessionTools:
         return aid
 
     def _t_artifact_register(self, args: dict) -> dict:
+        self._reject_if_quota_exceeded()
         rel = _lab_rel(args.get("path"))
         path = _existing_regular_file(self.paths.lab, rel, label="artifact")
         size = os.lstat(path).st_size
@@ -1722,6 +1823,7 @@ class SessionTools:
                 "content": util.truncate(text, cap), "truncated": len(text) > cap}
 
     def _t_fs_write(self, args: dict) -> dict:
+        self._reject_if_quota_exceeded()
         rel = _lab_rel(args.get("path"))
         parts = _rel_parts(rel)
         if not parts:
@@ -1803,6 +1905,7 @@ class SessionTools:
     def _run_sandbox(self, language: str, code: str, timeout_s: float | None) -> dict:
         if not code.strip():
             raise ToolError("empty code")
+        self._reject_if_quota_exceeded()
         timeout = self.clamp_timeout(timeout_s)
         lab = _ensure_dir(self.paths.lab, ".", label="lab directory")
         suffix = ".py" if language == "python" else ".sh"
@@ -1813,10 +1916,17 @@ class SessionTools:
         command = (["/usr/bin/python3", "-I", f"/lab/{inner.name}"]
                    if language == "python" else ["/bin/sh", f"/lab/{inner.name}"])
         before = self._lab_snapshot()
+        result = None
+        error: BaseException | None = None
+        written = 0
+        over = False
         try:
-            result = sandbox_run(command, lab=self.paths.lab,
-                                 cfg=self.cfg.get("sandbox", {}),
-                                 timeout_s=timeout)
+            with sandbox_growth_cap(self.remaining_write_budget()):
+                result = sandbox_run(command, lab=self.paths.lab,
+                                     cfg=self.cfg.get("sandbox", {}),
+                                     timeout_s=timeout)
+        except BaseException as exc:
+            error = exc
         finally:
             try:
                 info = os.lstat(inner)
@@ -1827,7 +1937,14 @@ class SessionTools:
             except OSError:
                 pass
             repaired = self.repair_harness_lab_dirs()
-        written = self._charge_lab_delta(before, label="sandbox run")
+            # Charge exactly once, even when the run raised: bytes already
+            # written are still part of the session's data footprint.
+            written, over = self._charge_lab_delta(before, label="sandbox run")
+        if over:
+            raise self._quota_exceeded_error() from error
+        if error is not None:
+            raise error
+        assert result is not None
         return {"exit_code": result.exit_code, "timed_out": result.timed_out,
                 "wall_time": round(result.wall_time, 3),
                 "stdout": util.truncate(result.stdout, 8000),
@@ -1843,6 +1960,7 @@ class SessionTools:
         # Never execute (or open) a symlinked script: it could point at a host
         # file or state/api.token outside the intended lab tree.
         path = _existing_regular_file(self.paths.lab, rel, label="code file")
+        self._reject_if_quota_exceeded()
         timeout = self.clamp_timeout(timeout_s)
         inner_rel = Path(rel).as_posix()
         if language == "python":
@@ -1850,13 +1968,25 @@ class SessionTools:
         else:
             command = ["/bin/sh", f"/lab/{inner_rel}"]
         before = self._lab_snapshot()
+        result = None
+        error: BaseException | None = None
+        written = 0
+        over = False
         try:
-            result = sandbox_run(command, lab=self.paths.lab,
-                                 cfg=self.cfg.get("sandbox", {}),
-                                 timeout_s=timeout)
+            with sandbox_growth_cap(self.remaining_write_budget()):
+                result = sandbox_run(command, lab=self.paths.lab,
+                                     cfg=self.cfg.get("sandbox", {}),
+                                     timeout_s=timeout)
+        except BaseException as exc:
+            error = exc
         finally:
             repaired = self.repair_harness_lab_dirs()
-        written = self._charge_lab_delta(before, label="sandbox run")
+            written, over = self._charge_lab_delta(before, label="sandbox run")
+        if over:
+            raise self._quota_exceeded_error() from error
+        if error is not None:
+            raise error
+        assert result is not None
         return {"exit_code": result.exit_code, "timed_out": result.timed_out,
                 "wall_time": round(result.wall_time, 3),
                 "stdout": util.truncate(result.stdout, 8000),

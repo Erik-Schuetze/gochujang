@@ -12,10 +12,11 @@ from unittest.mock import patch
 import _bootstrap  # noqa: F401
 from helpers import make_paths
 
+from gochu import sandbox as sandbox_module
 from gochu import util
 from gochu.config import load as load_config
 from gochu.db import Store
-from gochu.sandbox import RunResult
+from gochu.sandbox import RunResult, SandboxError
 from gochu.tools import (DEFAULT_WRITTEN_BYTES_BUDGET, SessionTools,
                          tool_schemas)
 from gochu.worlds import (ComputeWorld, DiscoveryWorld, Observation,
@@ -773,6 +774,269 @@ class WriteBudgetCoverageToolTests(ToolTestBase):
             out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
         self.assertIn("error", out)
         self.assertIn("write budget exceeded", out["error"])
+
+
+class WriteQuotaEnforcementToolTests(ToolTestBase):
+    """Over-budget growth is bounded, charged, and disables further writes."""
+
+    MIB = 1024 * 1024
+
+    @staticmethod
+    def _result(stdout: str = "") -> RunResult:
+        return RunResult(exit_code=0, stdout=stdout, stderr="", wall_time=0.01,
+                         timed_out=False, truncated=False, argv=["python"])
+
+    def _compute_tools(self) -> SessionTools:
+        world = ComputeWorld(self.paths.lab, {"wall_s": 30})
+        return self.make_tools(registry=WorldRegistry({"compute": world}))
+
+    def test_compute_over_budget_is_bounded_charged_and_flagged(self):
+        budget = self.MIB
+        self.cfg.data["session"]["written_bytes_hard"] = budget
+        tools = self._compute_tools()
+        seen: dict[str, int | None] = {}
+
+        def fake(command, *, lab, cfg, timeout_s=None, **kwargs):
+            limit = sandbox_module._disk_budget_bytes(cfg)
+            seen["limit"] = limit
+            # Simulate the sandbox poller killing the writer near the
+            # dynamic cap: at most one chunk beyond the remaining budget.
+            (Path(lab) / "grew.bin").write_bytes(
+                b"x" * (int(limit) + 64 * 1024))
+            return self._result()
+
+        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+            out = tools.dispatch("world_observe", {
+                "world": "compute", "action": "run",
+                "params": {"language": "python", "code": "print(1)"}})
+
+        self.assertEqual(seen["limit"], budget,
+                         "pre-run cap must be the remaining write budget")
+        size = (self.paths.lab / "grew.bin").stat().st_size
+        self.assertLessEqual(size, budget + 64 * 1024)
+        self.assertLess(size, 2 * budget)
+        self.assertIn("write budget exceeded", out["error"])
+        self.assertEqual(tools.counters["written_bytes"], size)
+        self.assertEqual(tools.quota_excess_bytes, size - budget)
+        self.assertTrue(tools.quota_exceeded)
+        self.assertEqual(self.store.all("SELECT id FROM observations"), [])
+
+    def test_repeated_over_budget_compute_attempts_do_not_grow(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 1024
+        tools = self._compute_tools()
+        calls = {"count": 0}
+
+        def fake(command, *, lab, cfg, timeout_s=None, **kwargs):
+            calls["count"] += 1
+            (Path(lab) / f"grew{calls['count']}.bin").write_bytes(b"x" * 2048)
+            return self._result()
+
+        args = {"world": "compute", "action": "run",
+                "params": {"language": "python", "code": "print(1)"}}
+        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+            first = tools.dispatch("world_observe", args)
+            after_first = sandbox_module.disk_usage_bytes(self.paths.lab)
+            second = tools.dispatch("world_observe", args)
+            third = tools.dispatch("world_observe", args)
+
+        for out in (first, second, third):
+            self.assertIn("write budget exceeded", out["error"])
+        self.assertEqual(calls["count"], 1,
+                         "over-budget sessions must not launch further runs")
+        self.assertEqual(sandbox_module.disk_usage_bytes(self.paths.lab),
+                         after_first, "repeated attempts must not add data")
+        self.assertEqual(tools.counters["written_bytes"], 2048)
+
+    def test_per_run_cap_tracks_remaining_budget(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 10_000
+        tools = self._compute_tools()
+        limits: list[int | None] = []
+
+        def fake(command, *, lab, cfg, timeout_s=None, **kwargs):
+            limits.append(sandbox_module._disk_budget_bytes(cfg))
+            (Path(lab) / f"part{len(limits)}.bin").write_bytes(b"x" * 3_000)
+            return self._result()
+
+        args = {"world": "compute", "action": "run",
+                "params": {"language": "python", "code": "print(1)"}}
+        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+            first = tools.dispatch("world_observe", args)
+            second = tools.dispatch("world_observe", args)
+
+        self.assertNotIn("error", first)
+        self.assertNotIn("error", second)
+        self.assertEqual(limits, [10_000, 7_000])
+        self.assertEqual(tools.counters["written_bytes"], 6_000)
+
+    def test_failed_python_run_growth_is_charged(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 10_000
+
+        def fake(command, **kwargs):
+            (self.paths.lab / "failed.bin").write_bytes(b"x" * 2048)
+            raise SandboxError("sandbox exploded")
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("python_run", {"code": "print(1)"})
+
+        self.assertIn("error", out)
+        self.assertIn("sandbox exploded", out["error"])
+        self.assertTrue((self.paths.lab / "failed.bin").exists(),
+                        "failed-run output must be kept, not deleted")
+        self.assertEqual(self.tools.counters["written_bytes"], 2048,
+                         "failed-run growth must be charged exactly once")
+        self.assertFalse(self.tools.quota_exceeded)
+
+    def test_failed_compute_run_growth_is_charged(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 10_000
+        tools = self._compute_tools()
+
+        def fake(command, *, lab, cfg, timeout_s=None, **kwargs):
+            (Path(lab) / "compute_failed.bin").write_bytes(b"x" * 1024)
+            raise SandboxError("compute exploded")
+
+        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+            out = tools.dispatch("world_observe", {
+                "world": "compute", "action": "run",
+                "params": {"language": "python", "code": "print(1)"}})
+
+        self.assertIn("error", out)
+        self.assertIn("compute exploded", out["error"])
+        self.assertTrue((self.paths.lab / "compute_failed.bin").exists())
+        self.assertEqual(tools.counters["written_bytes"], 1024,
+                         "failed compute growth must not leave the counter at 0")
+        self.assertFalse(tools.quota_exceeded)
+        self.assertEqual(self.store.all("SELECT id FROM observations"), [])
+
+    def test_failed_run_over_budget_charges_and_sets_quota(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 1000
+
+        def fake(command, **kwargs):
+            (self.paths.lab / "failed_big.bin").write_bytes(b"x" * 4096)
+            raise SandboxError("sandbox exploded")
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("python_run", {"code": "print(1)"})
+
+        self.assertIn("write budget exceeded", out["error"])
+        self.assertTrue((self.paths.lab / "failed_big.bin").exists())
+        self.assertEqual(self.tools.counters["written_bytes"], 4096)
+        self.assertTrue(self.tools.quota_exceeded)
+
+    def test_shell_run_over_budget_blocks_every_further_write(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 1000
+        self.cfg.data["sandbox"]["wall_s"] = 30
+
+        def fake(command, **kwargs):
+            (self.paths.lab / "shell_grew.bin").write_bytes(b"x" * 2048)
+            return _fake_run()
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            over = self.tools.dispatch("shell_run", {"code": "echo hi"})
+        self.assertIn("write budget exceeded", over["error"])
+        self.assertTrue(self.tools.quota_exceeded)
+        self.assertEqual(self.tools.counters["written_bytes"], 2048)
+
+        # Every model-initiated write path is now rejected before it can grow
+        # the lab.  Read-only/DB tools remain available.
+        proposed = self.tools.dispatch("experiment_propose", {
+            "title": "blocked", "code": "print(1)\n"})
+        self.assertIn("write budget exceeded", proposed["error"])
+        theory = self.tools.dispatch("research_theory", {
+            "statement": "blocked", "model_code": "print(1)\n"})
+        self.assertIn("write budget exceeded", theory["error"])
+
+        fs = self.tools.dispatch("fs_write", {
+            "path": "/lab/out/blocked.txt", "content": "nope"})
+        self.assertIn("write budget exceeded", fs["error"])
+        self.assertFalse((self.paths.lab_out / "blocked.txt").exists())
+        art = self.tools.dispatch("artifact_register", {
+            "path": "/lab/shell_grew.bin"})
+        self.assertIn("write budget exceeded", art["error"])
+
+        calls = {"count": 0}
+
+        def should_not_run(command, **kwargs):
+            calls["count"] += 1
+            return _fake_run()
+
+        with patch("gochu.tools.sandbox_run", side_effect=should_not_run):
+            for name, args in (
+                    ("python_run", {"code": "print(1)"}),
+                    ("shell_run", {"code": "echo hi"})):
+                out = self.tools.dispatch(name, args)
+                self.assertIn("write budget exceeded", out["error"])
+        self.assertEqual(calls["count"], 0)
+        self.assertEqual(self.tools.counters["written_bytes"], 2048)
+
+    def test_experiment_run_failure_growth_is_charged_once(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 100_000
+        proposed = self.tools.dispatch("experiment_propose", {
+            "title": "partial run", "code": "print('x')\n"})
+        self.assertNotIn("error", proposed)
+        eid = proposed["experiment_id"]
+        frozen = self.paths.root / self.store.get_experiment(eid)["frozen_dir"]
+        before = self.tools.counters["written_bytes"]
+
+        def fake(command, **kwargs):
+            (frozen / "partial.bin").write_bytes(b"x" * 4096)
+            raise SandboxError("experiment exploded")
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
+
+        self.assertIn("error", out)
+        self.assertTrue((frozen / "partial.bin").exists())
+        self.assertEqual(self.tools.counters["written_bytes"], before + 4096)
+        self.assertEqual(self.store.get_experiment(eid)["status"], "failed")
+
+    def test_experiment_run_over_budget_keeps_outputs_and_blocks_retry(self):
+        budget = 100_000
+        self.cfg.data["session"]["written_bytes_hard"] = budget
+        proposed = self.tools.dispatch("experiment_propose", {
+            "title": "big run", "code": "print('x')\n"})
+        self.assertNotIn("error", proposed)
+        eid = proposed["experiment_id"]
+        frozen = self.paths.root / self.store.get_experiment(eid)["frozen_dir"]
+        used = self.tools.counters["written_bytes"]
+        remaining = budget - used
+        calls = {"count": 0}
+
+        def fake(command, **kwargs):
+            calls["count"] += 1
+            limit = sandbox_module._disk_budget_bytes(kwargs["cfg"])
+            (frozen / "big.bin").write_bytes(b"x" * (int(limit) + 1024))
+            return _fake_run()
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
+            retry = self.tools.dispatch("experiment_run", {"experiment_id": eid})
+
+        self.assertIn("write budget exceeded", out["error"])
+        self.assertTrue((frozen / "big.bin").exists())
+        self.assertEqual(calls["count"], 1)
+        self.assertIn("write budget exceeded", retry["error"])
+        self.assertTrue(self.tools.quota_exceeded)
+        self.assertEqual(self.tools.counters["written_bytes"],
+                         used + remaining + 1024, "actual growth is recorded")
+
+    def test_artifact_register_does_not_double_charge_run_output(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 10_000
+
+        def fake(command, **kwargs):
+            (self.paths.lab / "run_output.bin").write_bytes(b"x" * 1024)
+            return _fake_run()
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("python_run", {"code": "print(1)"})
+        self.assertNotIn("error", out)
+        charged = self.tools.counters["written_bytes"]
+        self.assertEqual(charged, 1024)
+
+        registered = self.tools.dispatch(
+            "artifact_register", {"path": "/lab/run_output.bin"})
+        self.assertNotIn("error", registered)
+        self.assertEqual(self.tools.counters["written_bytes"], charged,
+                         "registering already-charged output must not charge twice")
 
 
 class MockArtifactScopeToolTests(ToolTestBase):
