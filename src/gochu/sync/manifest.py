@@ -7,7 +7,7 @@ from typing import Any
 from . import (FORMAT, FORMAT_VERSION, PROTOCOL_VERSION, SANITIZATION_RULES,
                SANITIZATION_VERSION)
 from .canonical import rfc3339_now, seal
-from .snapshot import SnapshotResult
+from .snapshot import FOREIGN_KEY_TABLES, SnapshotResult
 
 
 def build_manifest(result: SnapshotResult, *, source_id: str, sequence: int,
@@ -41,6 +41,11 @@ def build_manifest(result: SnapshotResult, *, source_id: str, sequence: int,
         },
         "artifacts": [entry.manifest_entry() for entry in result.artifacts],
         "counts": {key: int(value) for key, value in result.counts.items()},
+        "validation": {
+            "integrity": "ok",
+            "foreign_keys": "ok" if result.foreign_keys_ok else "failed",
+            "foreign_key_tables": list(FOREIGN_KEY_TABLES),
+        },
         "sanitization": {
             "version": SANITIZATION_VERSION,
             "rules": list(SANITIZATION_RULES),

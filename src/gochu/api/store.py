@@ -16,14 +16,24 @@ from typing import Any, Iterable
 from urllib.parse import quote
 
 from .. import util
-from ..db import SCHEMA_VERSION
+from ..db import (SCHEMA_VERSION, SYNTHETIC_WORLDS, _domain_of,
+                  real_session_sql)
 from .serialize import SINGULAR, normalize_ts, serialize_row, truncate_label
 
 KEY_TABLES = (
     "schema_migrations", "sessions", "steps", "observations", "questions",
     "theories", "predictions", "revisions", "actions", "surprises", "experiments",
     "experiment_runs", "episodes", "artifacts", "notes", "retrieval_log",
+    "observation_sources", "question_events",
 )
+
+# Tables whose rows are tied to a session and therefore participate in the
+# research-facing default that hides scripted (mock) plumbing.
+_SESSION_SCOPED_TABLES = {
+    "steps", "observations", "questions", "theories", "predictions", "revisions",
+    "actions", "surprises", "experiments", "episodes", "artifacts", "notes",
+    "retrieval_log",
+}
 REQUIRED_TABLES = ("sessions", "steps", "questions", "observations")
 
 _SESSION_PROVENANCE = (
@@ -68,9 +78,12 @@ class ResourceSpec:
 
     @property
     def allowed_params(self) -> set[str]:
+        scoped = ({"include_mock"} if (self.table in _SESSION_SCOPED_TABLES
+                                       or self.table == "experiment_runs")
+                  else set())
         return ({"limit", "offset", "order", "pretty", "since", "until"}
                 | set(self.filters) | set(self.bool_filters) | set(self.special)
-                | ({"q"} if self.fts else set()))
+                | scoped | ({"q"} if self.fts else set()))
 
 
 SPECS: dict[str, ResourceSpec] = {
@@ -83,8 +96,10 @@ SPECS: dict[str, ResourceSpec] = {
         filters=("session_id", "phase", "kind", "status", "n")),
     "observations": ResourceSpec(
         "observations", "id", "created_at",
-        filters=("session_id", "world", "action", "trust", "source"),
+        filters=("session_id", "world", "action", "trust", "source",
+                 "final_url", "requested_url"),
         bool_filters=("is_heldout", "heldout"),
+        special=("domain", "provenance", "include_synthetic"),
         fts=("observations_fts", "obs_id")),
     "questions": ResourceSpec(
         "questions", "id", "created_at",
@@ -235,6 +250,10 @@ class ReadStore:
                 conn.execute("PRAGMA trusted_schema=OFF")
             except sqlite3.Error:
                 pass
+            # Host normalization is shared with the harness so the API's
+            # domain filter cannot drift from source_breakdown semantics.
+            conn.create_function("gochu_domain", 1, _domain_of,
+                                 deterministic=True)
             # A deferred transaction gives every multi-query response one
             # consistent WAL snapshot while the harness keeps writing.
             conn.execute("BEGIN")
@@ -318,6 +337,59 @@ class ReadStore:
         clauses: list[str] = []
         values: list[Any] = []
 
+        # Research-facing default: scripted (mock) sessions are plumbing, not
+        # evidence.  They stay queryable with include_mock=true and are always
+        # reachable by id through the detail endpoint.
+        if spec.table in _SESSION_SCOPED_TABLES:
+            include_mock = (bool(_bool(params["include_mock"], "include_mock"))
+                            if "include_mock" in params else False)
+            if not include_mock:
+                clauses.append(real_session_sql())
+
+        if spec.table == "experiment_runs":
+            include_mock = (bool(_bool(params["include_mock"], "include_mock"))
+                            if "include_mock" in params else False)
+            if not include_mock:
+                clauses.append(
+                    "experiment_id IN (SELECT id FROM experiments WHERE "
+                    + real_session_sql() + ")")
+
+        if spec.table == "observations":
+            include_synthetic = (bool(_bool(params["include_synthetic"],
+                                            "include_synthetic"))
+                                 if "include_synthetic" in params else False)
+            if not include_synthetic:
+                marks = ",".join("?" for _ in SYNTHETIC_WORLDS)
+                clauses.append(f"(world IS NULL OR world NOT IN ({marks}))")
+                values.extend(SYNTHETIC_WORLDS)
+            if "provenance" in params:
+                provenance = params["provenance"]
+                if provenance not in PROVENANCE_VALUES:
+                    raise BadFilter("provenance must be one of: " +
+                                    ", ".join(PROVENANCE_VALUES))
+                expression = f"({_SESSION_PROVENANCE})"
+                if provenance == "real":
+                    clauses.append(
+                        f"(session_id IS NULL OR session_id IN "
+                        f"(SELECT id FROM sessions WHERE {expression}=?))")
+                else:
+                    clauses.append(
+                        f"session_id IN (SELECT id FROM sessions "
+                        f"WHERE {expression}=?)")
+                values.append(provenance)
+            if "domain" in params:
+                domain = params["domain"].strip().lower()
+                if "://" in domain:
+                    domain = _domain_of(domain)
+                if domain.startswith("www."):
+                    domain = domain[4:]
+                if not domain:
+                    raise BadFilter("domain must be a hostname or URL")
+                clauses.append("(gochu_domain(source)=? OR "
+                               "gochu_domain(requested_url)=? OR "
+                               "gochu_domain(final_url)=?)")
+                values.extend([domain, domain, domain])
+
         if spec.table == "sessions" and "provenance" in params:
             prov = params["provenance"]
             if prov not in PROVENANCE_VALUES:
@@ -371,6 +443,68 @@ class ReadStore:
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         return where, values, page
 
+    # ------------------------------------------------- structured attachments
+    def observation_sources(self, observation_id: str) -> list[dict[str, Any]]:
+        return self.all(
+            "SELECT id,observation_id,rank,url,title,snippet,engine,retrieved_at,"
+            "created_at FROM observation_sources WHERE observation_id=? "
+            "ORDER BY COALESCE(rank, 2147483647), id", (observation_id,))
+
+    def _observation_sources_map(self,
+                                 ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+        out: dict[str, list[dict[str, Any]]] = {}
+        if not ids:
+            return out
+        marks = ",".join("?" for _ in ids)
+        rows = self.all(
+            f"SELECT id,observation_id,rank,url,title,snippet,engine,retrieved_at,"
+            f"created_at FROM observation_sources WHERE observation_id IN ({marks}) "
+            f"ORDER BY observation_id, COALESCE(rank, 2147483647), id", tuple(ids))
+        for row in rows:
+            out.setdefault(str(row.get("observation_id")), []).append(row)
+        return out
+
+    def _attach_observation_sources(self, items: list[dict[str, Any]]) -> None:
+        if not items:
+            return
+        mapping = self._observation_sources_map(
+            [str(item["id"]) for item in items if item.get("id")])
+        for item in items:
+            item["sources"] = mapping.get(str(item.get("id")), [])
+
+    def _prediction_experiment_map(self, ids: list[str]
+                                   ) -> dict[str, list[dict[str, Any]]]:
+        out: dict[str, list[dict[str, Any]]] = {}
+        if not ids:
+            return out
+        marks = ",".join("?" for _ in ids)
+        rows = self.all(
+            f"SELECT id,prediction_id,mode,status,title,created_at FROM experiments "
+            f"WHERE prediction_id IN ({marks}) ORDER BY created_at, id", tuple(ids))
+        for row in rows:
+            out.setdefault(str(row.get("prediction_id")), []).append(row)
+        return out
+
+    def question_events(self, question_id: str) -> list[dict[str, Any]]:
+        rows = self.all(
+            "SELECT id,question_id,event,from_status,to_status,note,evidence_json,"
+            "created_at FROM question_events WHERE question_id=? "
+            "ORDER BY created_at, rowid", (question_id,))
+        for row in rows:
+            row["evidence"] = util.loads(row.get("evidence_json"), {}) or {}
+        return rows
+
+    def latest_conclusion(self, question_id: str) -> dict[str, Any] | None:
+        rows = self.all(
+            "SELECT id,question_id,event,from_status,to_status,note,evidence_json,"
+            "created_at FROM question_events WHERE question_id=? AND event='conclude' "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1", (question_id,))
+        if not rows:
+            return None
+        row = rows[0]
+        row["evidence"] = util.loads(row.get("evidence_json"), {}) or {}
+        return row
+
     def list_resource(self, resource: str, params: dict[str, str], *,
                       default_page_size: int = 50, max_page_size: int = 500
                       ) -> tuple[list[dict[str, Any]], int, Page]:
@@ -388,6 +522,15 @@ class ReadStore:
         rows = self.all(sql, [*values, page.limit, page.offset])
         total = int(self.scalar(f"SELECT COUNT(*) FROM {spec.table}{where}", values) or 0)
         items = [serialize_row(resource, row) for row in rows]
+        if resource == "observations":
+            self._attach_observation_sources(items)
+        elif resource == "predictions":
+            mapping = self._prediction_experiment_map(
+                [str(item["id"]) for item in items if item.get("id")])
+            for item in items:
+                experiments = mapping.get(str(item.get("id")), [])
+                item["experiment_ids"] = [exp["id"] for exp in experiments]
+                item["preregistered"] = bool(experiments)
         return items, total, page
 
     def list_activity(self, params: dict[str, str], *, default_page_size: int = 50,
@@ -419,7 +562,34 @@ class ReadStore:
         extra_select = f", ({_SESSION_PROVENANCE}) AS provenance" if spec.table == "sessions" else ""
         row = self.one(f"SELECT *{extra_select} FROM {spec.table} "
                        f"WHERE {spec.id_column} = ?", (value,))
-        return serialize_row(resource, row) if row else None
+        if row is None:
+            return None
+        item = serialize_row(resource, row)
+        if resource == "observations":
+            item["sources"] = self.observation_sources(item_id)
+        elif resource == "questions":
+            events = self.question_events(item_id)
+            item["status_history"] = events
+            item["lifecycle_events"] = events
+            item["conclusions"] = [event for event in events
+                                   if event.get("event") == "conclude"]
+            item["latest_conclusion"] = (item["conclusions"][-1]
+                                         if item["conclusions"] else None)
+        elif resource == "predictions":
+            experiments = self._prediction_experiment_map([item_id]).get(item_id, [])
+            item["experiments"] = experiments
+            item["experiment_ids"] = [exp["id"] for exp in experiments]
+            item["preregistered"] = bool(experiments)
+        elif resource == "experiments":
+            prediction = None
+            if item.get("prediction_id"):
+                row = self.one("SELECT * FROM predictions WHERE id=?",
+                               (item["prediction_id"],))
+                if row is not None:
+                    prediction = serialize_row("predictions", row)
+            item["prediction"] = prediction
+            item["preregistered"] = prediction is not None
+        return item
 
     # ---------------------------------------------------------------- stats
     def counts(self) -> dict[str, Any]:
@@ -427,7 +597,8 @@ class ReadStore:
         out: dict[str, Any] = {}
         for table in ("sessions", "steps", "observations", "questions", "theories",
                       "predictions", "revisions", "actions", "surprises", "experiments",
-                      "experiment_runs", "episodes", "artifacts", "notes", "retrieval_log"):
+                      "experiment_runs", "episodes", "artifacts", "notes",
+                      "retrieval_log", "observation_sources", "question_events"):
             if table not in tables:
                 out[table] = None
                 continue
@@ -445,6 +616,159 @@ class ReadStore:
     def sessions_by_status(self) -> dict[str, int]:
         rows = self.all("SELECT status, COUNT(*) AS n FROM sessions GROUP BY status")
         return {str(row["status"]): int(row["n"]) for row in rows}
+
+    def stats(self, *, include_mock: bool = False,
+              include_synthetic: bool = False, raw: bool = False) -> dict[str, Any]:
+        """Research-facing counts with the same semantics as ``db.Store.stats``.
+
+        Mock sessions and synthetic-world observations are excluded by default;
+        pass the include flags (or ``raw=True``) for archival totals.
+        """
+        if raw:
+            include_mock = True
+            include_synthetic = True
+        tables = self.table_names()
+        out: dict[str, Any] = {}
+        session_where = ("" if include_mock
+                         else " WHERE COALESCE(trigger,'') != 'mock'")
+        out["sessions"] = (int(self.scalar(
+            f"SELECT COUNT(*) FROM sessions{session_where}") or 0)
+            if "sessions" in tables else None)
+        counted = ("steps", "observations", "questions", "theories", "predictions",
+                   "revisions", "actions", "surprises", "experiments",
+                   "experiment_runs", "episodes", "artifacts", "notes")
+        for table in counted:
+            if table not in tables:
+                out[table] = None
+                continue
+            params: list[Any] = []
+            if table == "experiment_runs":
+                condition = ("1=1" if include_mock else
+                             "experiment_id IN (SELECT id FROM experiments "
+                             "WHERE " + real_session_sql() + ")")
+            else:
+                condition = real_session_sql(include_mock=include_mock)
+            if table == "observations" and not include_synthetic:
+                marks = ",".join("?" for _ in SYNTHETIC_WORLDS)
+                condition += f" AND world NOT IN ({marks})"
+                params.extend(SYNTHETIC_WORLDS)
+            out[table] = int(self.scalar(
+                f"SELECT COUNT(*) FROM {table} WHERE {condition}",
+                tuple(params)) or 0)
+        if "predictions" in tables:
+            out["unresolved_predictions"] = int(self.scalar(
+                "SELECT COUNT(*) FROM predictions WHERE resolved=0 AND " +
+                real_session_sql(include_mock=include_mock)) or 0)
+        else:
+            out["unresolved_predictions"] = None
+        if "observation_sources" in tables and "observations" in tables:
+            condition = real_session_sql("o.session_id", include_mock=include_mock)
+            params = []
+            if not include_synthetic:
+                marks = ",".join("?" for _ in SYNTHETIC_WORLDS)
+                condition += f" AND o.world NOT IN ({marks})"
+                params.extend(SYNTHETIC_WORLDS)
+            out["observation_sources"] = int(self.scalar(
+                "SELECT COUNT(*) FROM observation_sources s JOIN observations o "
+                f"ON o.id=s.observation_id WHERE {condition}", tuple(params)) or 0)
+        elif "observation_sources" in tables:
+            out["observation_sources"] = int(self.scalar(
+                "SELECT COUNT(*) FROM observation_sources") or 0)
+        if "question_events" in tables and "questions" in tables:
+            out["question_events"] = int(self.scalar(
+                "SELECT COUNT(*) FROM question_events e JOIN questions q "
+                "ON q.id=e.question_id WHERE " +
+                real_session_sql("q.session_id", include_mock=include_mock)) or 0)
+        elif "question_events" in tables:
+            out["question_events"] = int(self.scalar(
+                "SELECT COUNT(*) FROM question_events") or 0)
+        if "observations" in tables:
+            out["worlds"] = {str(row["world"]): int(row["n"]) for row in self.all(
+                "SELECT world, COUNT(*) AS n FROM observations "
+                "GROUP BY world ORDER BY n DESC, world")}
+            out["excluded"] = {
+                "mock_sessions": int(self.scalar(
+                    "SELECT COUNT(*) FROM sessions WHERE "
+                    "COALESCE(trigger,'')='mock'") or 0),
+                "mock_observations": int(self.scalar(
+                    "SELECT COUNT(*) FROM observations WHERE session_id IN "
+                    "(SELECT id FROM sessions WHERE COALESCE(trigger,'')='mock')")
+                    or 0),
+                "synthetic_observations": int(self.scalar(
+                    "SELECT COUNT(*) FROM observations WHERE world IN (" +
+                    ",".join("?" for _ in SYNTHETIC_WORLDS) + ")",
+                    SYNTHETIC_WORLDS) or 0),
+            }
+        out["filters"] = {"include_mock": include_mock,
+                          "include_synthetic": include_synthetic, "raw": raw}
+        return out
+
+    def source_breakdown(self, *, limit: int = 25, include_mock: bool = False,
+                         include_synthetic: bool = False) -> dict[str, Any]:
+        """Aggregate observation sources by domain and provenance metadata.
+
+        Mirrors ``db.Store.source_breakdown`` for the read-only API.  Domains
+        come from ``source``/``requested_url``/``final_url``; engines, cache hits
+        and PDFs come from the recorded ``provenance_json``.
+        """
+        clauses: list[str] = []
+        params: list[Any] = []
+        if not include_mock:
+            clauses.append(real_session_sql())
+        if not include_synthetic:
+            marks = ",".join("?" for _ in SYNTHETIC_WORLDS)
+            clauses.append(f"(world IS NULL OR world NOT IN ({marks}))")
+            params.extend(SYNTHETIC_WORLDS)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.all(
+            "SELECT source,requested_url,final_url,provenance_json FROM observations" +
+            where, tuple(params))
+        domains: dict[str, int] = {}
+        sources: dict[str, int] = {}
+        engines: dict[str, int] = {}
+        cache_hits = 0
+        pdf_documents = 0
+        for row in rows:
+            source = row.get("source")
+            if source:
+                sources[str(source)] = sources.get(str(source), 0) + 1
+            for value in (source, row.get("requested_url"), row.get("final_url")):
+                domain = _domain_of(value)
+                if domain:
+                    domains[domain] = domains.get(domain, 0) + 1
+                    break
+            provenance = util.loads(row.get("provenance_json"), {})
+            if not isinstance(provenance, dict):
+                continue
+            names = provenance.get("engines")
+            if names is None and provenance.get("engine"):
+                names = [provenance.get("engine")]
+            if isinstance(names, str):
+                names = [names]
+            if isinstance(names, (list, tuple)):
+                for name in names:
+                    if name:
+                        engines[str(name)] = engines.get(str(name), 0) + 1
+            if provenance.get("cache_hit") or provenance.get("cache_hits"):
+                cache_hits += 1
+            if provenance.get("pdf"):
+                pdf_documents += 1
+
+        def top(counts: dict[str, int], key: str) -> list[dict[str, Any]]:
+            ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+            return [{key: name, "count": n}
+                    for name, n in ordered[:max(1, int(limit))]]
+
+        return {
+            "domains": top(domains, "domain"),
+            "sources": top(sources, "source"),
+            "engines": top(engines, "engine"),
+            "cache_hits": cache_hits,
+            "pdf_documents": pdf_documents,
+            "observation_count": len(rows),
+            "filters": {"include_mock": include_mock,
+                        "include_synthetic": include_synthetic},
+        }
 
     # ------------------------------------------------------------ aggregates
     def latest_session(self) -> dict[str, Any] | None:
@@ -468,22 +792,29 @@ class ReadStore:
         row = self.one("SELECT * FROM steps ORDER BY created_at DESC, id DESC LIMIT 1")
         return serialize_row("steps", row) if row else None
 
-    def open_questions(self, limit: int = 20) -> list[dict[str, Any]]:
+    def open_questions(self, limit: int = 20, *, include_mock: bool = False
+                       ) -> list[dict[str, Any]]:
         rows = self.all("SELECT * FROM questions WHERE status IN ('open','parked') "
-                        "ORDER BY created_at DESC, id DESC LIMIT ?", (limit,))
+                        "AND " + real_session_sql(include_mock=include_mock) +
+                        " ORDER BY created_at DESC, id DESC LIMIT ?", (limit,))
         return [serialize_row("questions", row) for row in rows]
 
-    def unresolved_predictions(self, limit: int = 20) -> list[dict[str, Any]]:
-        rows = self.all("SELECT * FROM predictions WHERE resolved=0 "
-                        "ORDER BY created_at DESC, id DESC LIMIT ?", (limit,))
+    def unresolved_predictions(self, limit: int = 20, *,
+                               include_mock: bool = False
+                               ) -> list[dict[str, Any]]:
+        rows = self.all("SELECT * FROM predictions WHERE resolved=0 AND " +
+                        real_session_sql(include_mock=include_mock) +
+                        " ORDER BY created_at DESC, id DESC LIMIT ?", (limit,))
         return [serialize_row("predictions", row) for row in rows]
 
-    def active_question(self) -> dict[str, Any] | None:
+    def active_question(self, *, include_mock: bool = False
+                        ) -> dict[str, Any] | None:
+        clause = real_session_sql(include_mock=include_mock)
         row = self.one("SELECT * FROM questions WHERE status='open' AND kind='formal' "
-                       "ORDER BY created_at DESC, id DESC LIMIT 1")
+                       f"AND {clause} ORDER BY created_at DESC, id DESC LIMIT 1")
         if row is None:
             row = self.one("SELECT * FROM questions WHERE status='open' "
-                           "ORDER BY created_at DESC, id DESC LIMIT 1")
+                           f"AND {clause} ORDER BY created_at DESC, id DESC LIMIT 1")
         return serialize_row("questions", row) if row else None
 
     def latest_theory(self) -> dict[str, Any] | None:
@@ -494,36 +825,54 @@ class ReadStore:
         row = self.one("SELECT * FROM experiments ORDER BY created_at DESC, id DESC LIMIT 1")
         return serialize_row("experiments", row) if row else None
 
-    def recent_activity(self, limit: int = 15) -> list[dict[str, Any]]:
+    def recent_activity(self, limit: int = 15, *, include_mock: bool = False
+                        ) -> list[dict[str, Any]]:
         rows = self.all("SELECT id,session_id,n,phase,kind,status,created_at FROM steps "
-                        "ORDER BY created_at DESC, id DESC LIMIT ?", (limit,))
+                        "WHERE " + real_session_sql(include_mock=include_mock) +
+                        " ORDER BY created_at DESC, id DESC LIMIT ?", (limit,))
         items = [serialize_row("steps", row) for row in rows]
         for item in items:
             item["detail_url"] = f"/v1/steps/{item.get('id')}"
         return items
 
-    def status_derived(self) -> dict[str, Any]:
+    def status_derived(self, *, include_mock: bool = False,
+                       include_synthetic: bool = False) -> dict[str, Any]:
         """A small read-only fallback when no status export is readable."""
         session = self.latest_session()
         step = self.latest_step()
         last_action = ({key: step.get(key) for key in
                         ("id", "session_id", "n", "phase", "kind", "status",
                          "created_at")} if step else None)
+        research = self.stats(include_mock=include_mock,
+                              include_synthetic=include_synthetic)
         return {
             "state": session["status"] if session else "unknown",
             "session": session,
             "last_action": last_action,
-            "open_questions": self.open_questions(8),
-            "unresolved_predictions": self.unresolved_predictions(8),
+            "open_questions": self.open_questions(8, include_mock=include_mock),
+            "unresolved_predictions": self.unresolved_predictions(
+                8, include_mock=include_mock),
             "last_episode": self.latest_episode(),
             "last_surprise": self.latest_surprise(),
             "last_artifact": self.latest_artifact(),
-            "evidence_balance": self.evidence_balance(),
-            "counts": self.counts(),
+            "evidence_balance": self.evidence_balance(
+                include_mock=include_mock,
+                include_synthetic=include_synthetic),
+            "counts": research,
+            "raw_counts": self.counts(),
         }
 
-    def evidence_balance(self) -> dict[str, int]:
-        rows = self.all("SELECT trust, COUNT(*) AS n FROM observations GROUP BY trust")
+    def evidence_balance(self, *, include_mock: bool = False,
+                         include_synthetic: bool = False) -> dict[str, int]:
+        clauses = [real_session_sql(include_mock=include_mock)]
+        params: list[Any] = []
+        if not include_synthetic:
+            marks = ",".join("?" for _ in SYNTHETIC_WORLDS)
+            clauses.append(f"(world IS NULL OR world NOT IN ({marks}))")
+            params.extend(SYNTHETIC_WORLDS)
+        rows = self.all(
+            "SELECT trust, COUNT(*) AS n FROM observations WHERE " +
+            " AND ".join(clauses) + " GROUP BY trust", tuple(params))
         return {str(row["trust"]): int(row["n"]) for row in rows}
 
     # ------------------------------------------------------------- threads
@@ -532,6 +881,13 @@ class ReadStore:
         if row is None:
             return None
         question = serialize_row("questions", row)
+        events = self.question_events(question_id)
+        conclusions = [event for event in events
+                       if event.get("event") == "conclude"]
+        question["status_history"] = events
+        question["lifecycle_events"] = events
+        question["conclusions"] = conclusions
+        question["latest_conclusion"] = (conclusions[-1] if conclusions else None)
 
         ancestors: list[dict[str, Any]] = []
         seen = {question_id}
@@ -597,11 +953,16 @@ class ReadStore:
             if obs is None:
                 missing.append(oid)
             else:
-                origin_observations.append(serialize_row("observations", obs))
+                serialized = serialize_row("observations", obs)
+                serialized["sources"] = self.observation_sources(str(oid))
+                origin_observations.append(serialized)
 
         return {
             "object": "thread",
             "question": question,
+            "events": events,
+            "conclusions": conclusions,
+            "latest_conclusion": question["latest_conclusion"],
             "ancestors": ancestors,
             "children": children,
             "theories": theories,
@@ -618,19 +979,25 @@ class ReadStore:
                 "experiments": len(experiments),
                 "revisions": len(revisions),
                 "origin_observations": len(origin_observations),
+                "events": len(events),
+                "conclusions": len(conclusions),
             },
         }
 
     def threads(self, params: dict[str, str], *, default_page_size: int = 50,
                 max_page_size: int = 500) -> tuple[list[dict[str, Any]], int, Page]:
         allowed = {"limit", "offset", "order", "pretty", "since", "until",
-                   "session_id", "kind", "status", "q"}
+                   "session_id", "kind", "status", "q", "include_mock"}
         unknown = set(params) - allowed
         if unknown:
             raise BadFilter("unknown query parameter(s): " + ", ".join(sorted(unknown)))
         page = _page(params, default_page_size, max_page_size)
         clauses = ["(q.parent_id IS NULL OR q.parent_id = '' OR NOT EXISTS "
                    "(SELECT 1 FROM questions p WHERE p.id = q.parent_id))"]
+        include_mock = (bool(_bool(params["include_mock"], "include_mock"))
+                        if "include_mock" in params else False)
+        if not include_mock:
+            clauses.append(real_session_sql("q.session_id"))
         values: list[Any] = []
         for name in ("session_id", "kind", "status"):
             if name in params:

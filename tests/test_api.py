@@ -71,7 +71,15 @@ class ApiFixture(unittest.TestCase):
         cls.real_session = store.create_session(
             mode="open", trigger="cli", config_json=util.dumps({"mode": "open"}),
             model_meta_json=util.dumps({"kind": "llama", "model": "test"}),
-            budget_json=util.dumps({"model_calls_hard": 10}))
+            budget_json=util.dumps({"model_calls_hard": 10}),
+            prompt_sha256="p" * 64, config_sha256="c" * 64,
+            git_commit="abc1234def",
+            server_json={"host": "127.0.0.1", "port": 8083,
+                         "api_token": "server-secret",
+                         "binary": str(cls.paths.root / "private" / "server")},
+            overrides_json={"temperature": 0.2,
+                            "access_token": "override-secret",
+                            "model_path": str(cls.paths.root / "private" / "m.gguf")})
         store.update_session(cls.real_session, started_at="2026-12-03T12:00:00+00:00",
                              ended_at="2026-12-03T12:05:00+00:00", status="finished")
 
@@ -83,7 +91,23 @@ class ApiFixture(unittest.TestCase):
         cls.obs_local = store.add_observation(
             session_id=cls.real_session, world="local", action="cpu_freq",
             action_json={}, content="cpu frequencies", features={"cores": 4},
-            trust="local", source="local:cpu_freq")
+            trust="local", source="local:cpu_freq",
+            requested_url="https://www.example.com/paper",
+            final_url="https://example.com/paper.pdf",
+            retrieved_at="2026-12-03T12:02:00+00:00", http_status=200,
+            content_type="application/pdf", raw_sha256="a" * 64,
+            provenance={"engine": "searxng", "cache_hit": True, "pdf": True})
+        cls.sources = store.add_observation_sources(cls.obs_local, [
+            {"rank": 1, "url": "https://example.com/paper.pdf",
+             "title": "A paper", "snippet": "abstract", "engine": "searxng",
+             "retrieved_at": "2026-12-03T12:02:00+00:00"},
+            {"rank": 2, "url": "https://docs.example.org/notes",
+             "title": "Notes", "snippet": "notes", "engine": "searxng"},
+        ])
+        store.add_observation_source(
+            observation_id=cls.obs_syn, rank=1,
+            url="https://synthetic.example/seed", title="Synthetic seed",
+            engine="synthetic")
 
         cls.question = store.add_question(
             session_id=cls.real_session,
@@ -95,6 +119,10 @@ class ApiFixture(unittest.TestCase):
             session_id=cls.real_session,
             text="Does the effect persist at the corners?",
             kind="exploratory", parent_id=cls.question)
+        store.park_question(cls.child_q, note="waiting for corner data")
+        cls.conclusion = store.conclude_question(
+            cls.child_q, note="corners follow the linear model",
+            observation_ids=[cls.obs_local])
 
         cls.theory = store.add_theory(
             session_id=cls.real_session, statement="Output is approximately linear.",
@@ -107,11 +135,18 @@ class ApiFixture(unittest.TestCase):
         cls.prediction = store.add_prediction(
             session_id=cls.real_session, theory_id=cls.theory,
             question_id=cls.question,
-            target={"kind": "observation", "world": "synthetic", "action": "probe",
-                    "params": {"x": 0.5, "y": 0.5}, "feature": "y1"},
+            target={"kind": "observation", "world": "local", "action": "cpu_freq",
+                    "params": {}, "feature": "cores"},
             expected={"kind": "numeric", "value": 0.0}, probability=0.5,
             tolerance=0.1)
-        cls.resolve_result = store.resolve_prediction(cls.prediction, 99.0)
+        # Evidence must postdate the prediction, so record it afterwards.
+        cls.obs_resolve = store.add_observation(
+            session_id=cls.real_session, world="local", action="cpu_freq",
+            action_json={}, content="cpu frequencies again",
+            features={"cores": 4}, trust="local")
+        cls.resolve_result = store.match_prediction(
+            cls.prediction, observation_id=cls.obs_resolve,
+            note="matched recorded measurement")
         cls.revision = store.add_revision(
             session_id=cls.real_session, theory_id=cls.theory, from_version=1,
             to_version=2, reason="the prediction failed",
@@ -149,7 +184,9 @@ class ApiFixture(unittest.TestCase):
             session_id=cls.real_session, name="result.json",
             path=str(artifact_path.relative_to(cls.paths.root)),
             hash=util.sha256_file(artifact_path), size=artifact_path.stat().st_size,
-            kind="experiment_output", manifest={"experiment_id": cls.experiment})
+            kind="experiment_output", manifest={"experiment_id": cls.experiment},
+            content_type="application/json", step_id=1,
+            source="experiment:EXP-test")
         html_path = cls.paths.lab_artifacts / "EXP-test" / "page.html"
         html_path.write_text("<script>alert(1)</script>")
         cls.html_artifact = store.add_artifact(
@@ -325,15 +362,42 @@ class ApiFixture(unittest.TestCase):
     def test_filters_and_errors(self) -> None:
         status, _headers, body = _json(self.base, "/observations?world=synthetic")
         self.assertEqual(status, 200)
+        self.assertEqual(body["pagination"]["total"], 0)
+
+        status, _headers, body = _json(
+            self.base, "/observations?world=synthetic&include_synthetic=true")
+        self.assertEqual(status, 200)
         self.assertEqual(body["pagination"]["total"], 1)
-        self.assertEqual(body["items"][0]["trust"], "harness")
-        self.assertIs(body["items"][0]["is_heldout"], False)
-        self.assertEqual(body["items"][0]["action"], "probe")
-        self.assertEqual(body["items"][0]["params"], {"x": 0.0, "y": 0.0})
-        self.assertEqual(body["items"][0]["features"]["y1"], 0.1)
+        item = body["items"][0]
+        self.assertEqual(item["trust"], "harness")
+        self.assertIs(item["is_heldout"], False)
+        self.assertEqual(item["action"], "probe")
+        self.assertEqual(item["params"], {"x": 0.0, "y": 0.0})
+        self.assertEqual(item["features"]["y1"], 0.1)
+        self.assertEqual(item["sources"][0]["engine"], "synthetic")
 
         status, _headers, body = _json(self.base, "/observations?is_heldout=false")
         self.assertEqual(body["pagination"]["total"], 2)
+        status, _headers, body = _json(
+            self.base, "/observations?is_heldout=false&include_synthetic=true")
+        self.assertEqual(body["pagination"]["total"], 3)
+
+        status, _headers, body = _json(
+            self.base, "/observations?domain=example.com")
+        self.assertEqual(body["pagination"]["total"], 1)
+        self.assertEqual(body["items"][0]["id"], self.obs_local)
+        status, _headers, body = _json(
+            self.base, "/observations?final_url=https://example.com/paper.pdf")
+        self.assertEqual(body["pagination"]["total"], 1)
+        status, _headers, body = _json(
+            self.base,
+            "/observations?requested_url=https://www.example.com/paper")
+        self.assertEqual(body["pagination"]["total"], 1)
+        status, _headers, body = _json(self.base, "/observations?source=local:cpu_freq")
+        self.assertEqual(body["pagination"]["total"], 1)
+
+        status, _headers, body = _json(self.base, "/observations?include_mock=true")
+        self.assertEqual(status, 200)
         status, _headers, body = _json(self.base, "/predictions?resolved=true")
         self.assertEqual(body["pagination"]["total"], 1)
         status, _headers, body = _json(self.base, "/questions?q=linear")
@@ -353,6 +417,164 @@ class ApiFixture(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body, b"")
         self.assertGreater(int(headers["Content-Length"]), 0)
+
+    def test_observation_provenance_and_sources(self) -> None:
+        status, _headers, body = _json(
+            self.base, f"/observations/{self.obs_local}")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["requested_url"], "https://www.example.com/paper")
+        self.assertEqual(body["final_url"], "https://example.com/paper.pdf")
+        self.assertEqual(body["http_status"], 200)
+        self.assertEqual(body["content_type"], "application/pdf")
+        self.assertEqual(body["raw_sha256"], "a" * 64)
+        self.assertEqual(body["provenance"]["engine"], "searxng")
+        self.assertTrue(body["provenance"]["cache_hit"])
+        self.assertEqual(body["source"], "local:cpu_freq")
+        self.assertEqual(body["trust"], "local")
+        self.assertTrue(body["content_hash"])
+        self.assertEqual([source["rank"] for source in body["sources"]], [1, 2])
+        self.assertEqual(body["sources"][0]["url"],
+                         "https://example.com/paper.pdf")
+        self.assertEqual(body["sources"][0]["engine"], "searxng")
+
+        status, _headers, body = _json(
+            self.base, "/observations?include_synthetic=true&limit=50")
+        self.assertEqual(status, 200)
+        by_id = {item["id"]: item for item in body["items"]}
+        self.assertEqual(by_id[self.obs_local]["sources"][0]["title"],
+                         "A paper")
+        self.assertEqual(by_id[self.obs_syn]["sources"][0]["engine"],
+                         "synthetic")
+
+    def test_sources_aggregation(self) -> None:
+        status, _headers, body = _json(self.base, "/sources")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["object"], "sources")
+        self.assertTrue(body["read_only"])
+        self.assertEqual(body["observation_count"], 2)
+        self.assertEqual(body["domains"][0]["domain"], "example.com")
+        self.assertNotIn("synthetic.example",
+                         {item["domain"] for item in body["domains"]})
+        self.assertIn("local:cpu_freq",
+                      {item["source"] for item in body["sources"]})
+        self.assertEqual(body["engines"][0]["engine"], "searxng")
+        self.assertEqual(body["cache_hits"], 1)
+        self.assertEqual(body["pdf_documents"], 1)
+        self.assertEqual(body["filters"], {"include_mock": False,
+                                           "include_synthetic": False})
+
+        status, _headers, body = _json(
+            self.base, "/sources?include_synthetic=true&limit=5")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["observation_count"], 3)
+        self.assertIn("synthetic:seed=1",
+                      {item["source"] for item in body["sources"]})
+        self.assertEqual(body["filters"]["include_synthetic"], True)
+
+        status, _headers, body = _json(self.base, "/sources?raw=true")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["filters"], {"include_mock": True,
+                                           "include_synthetic": True})
+        self.assertEqual(_request(self.base, "/sources?bogus=1")[0], 400)
+
+    def test_question_lifecycle_and_thread(self) -> None:
+        status, _headers, body = _json(
+            self.base, f"/questions/{self.child_q}")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "concluded")
+        self.assertEqual(len(body["status_history"]), 2)
+        self.assertEqual(body["status_history"][0]["event"], "park")
+        self.assertEqual(body["status_history"][1]["event"], "conclude")
+        self.assertEqual(body["lifecycle_events"], body["status_history"])
+        self.assertEqual(len(body["conclusions"]), 1)
+        conclusion = body["latest_conclusion"]
+        self.assertEqual(conclusion["to_status"], "concluded")
+        self.assertEqual(conclusion["note"], "corners follow the linear model")
+        self.assertEqual(conclusion["evidence"]["observation_ids"],
+                         [self.obs_local])
+
+        status, _headers, body = _json(
+            self.base, f"/questions/{self.child_q}/thread")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["counts"]["events"], 2)
+        self.assertEqual(body["counts"]["conclusions"], 1)
+        self.assertEqual(body["latest_conclusion"]["id"], conclusion["id"])
+
+        status, _headers, body = _json(self.base, "/threads")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["pagination"]["total"], 1)
+
+    def test_prediction_resolution_and_artifact_metadata(self) -> None:
+        status, _headers, body = _json(
+            self.base, f"/predictions/{self.prediction}")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["resolved"])
+        self.assertEqual(body["target_key"],
+                         util.dumps({"world": "local", "action": "cpu_freq",
+                                     "params": {}}))
+        self.assertEqual(body["context"]["world"], "local")
+        self.assertEqual(body["resolved_by_kind"], "observation")
+        self.assertEqual(body["resolved_by_id"], self.obs_resolve)
+        self.assertEqual(body["resolved_session_id"], self.real_session)
+        self.assertEqual(body["resolution_note"],
+                         "matched recorded measurement")
+        self.assertEqual(body["experiment_ids"], [self.experiment])
+        self.assertTrue(body["preregistered"])
+        self.assertEqual(body["experiments"][0]["id"], self.experiment)
+
+        status, _headers, body = _json(self.base, "/artifacts")
+        item = next(i for i in body["items"] if i["id"] == self.artifact)
+        self.assertEqual(item["content_type"], "application/json")
+        self.assertEqual(item["step_id"], 1)
+        self.assertEqual(item["source"], "experiment:EXP-test")
+
+    def test_session_provenance_sanitized(self) -> None:
+        status, _headers, body = _json(
+            self.base, f"/sessions/{self.real_session}")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["prompt_sha256"], "p" * 64)
+        self.assertEqual(body["config_sha256"], "c" * 64)
+        self.assertEqual(body["git_commit"], "abc1234def")
+        self.assertEqual(body["server"]["port"], 8083)
+        self.assertEqual(body["server"]["binary"], "server")
+        self.assertEqual(body["overrides"]["temperature"], 0.2)
+        self.assertEqual(body["overrides"]["model_path"], "m.gguf")
+        serialized = json.dumps(body)
+        self.assertNotIn("server-secret", serialized)
+        self.assertNotIn("override-secret", serialized)
+        self.assertNotIn(str(self.paths.root), serialized)
+
+    def test_current_and_metrics_research_scope(self) -> None:
+        status, _headers, body = _json(self.base, "/current")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["object"], "current")
+        self.assertEqual(body["scope"], {"include_mock": False,
+                                         "include_synthetic": False,
+                                         "raw": False})
+        self.assertEqual(body["counts"]["observations"], 2)
+        self.assertEqual(body["counts"]["observation_sources"], 2)
+        self.assertEqual(body["raw_counts"]["observations"], 3)
+        self.assertEqual(body["raw_counts"]["sessions"], 3)
+        self.assertEqual(body["raw_counts"]["question_events"], 2)
+        self.assertEqual(body["freshness"]["kind"], "live_export")
+        self.assertTrue(body["agent_activity"]["determinable"])
+        self.assertTrue(body["agent_activity"]["session_current"])
+
+        status, _headers, body = _json(
+            self.base, "/current?include_synthetic=true")
+        self.assertEqual(body["counts"]["observations"], 3)
+        self.assertEqual(body["scope"]["include_synthetic"], True)
+
+        status, _headers, body = _json(self.base, "/metrics")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["database"]["counts_scope"],
+                         {"include_mock": False, "include_synthetic": False,
+                          "raw": False})
+        self.assertEqual(body["database"]["counts"]["observations"], 2)
+        self.assertEqual(body["database"]["raw_counts"]["observations"], 3)
+        self.assertEqual(body["database"]["counts"]["observation_sources"], 2)
+        self.assertIn("question_events", body["database"]["raw_counts"])
+        self.assertNotIn(str(self.paths.root), json.dumps(body))
 
     def test_threads_and_details(self) -> None:
         status, _headers, body = _json(
@@ -535,8 +757,16 @@ class ApiFixture(unittest.TestCase):
         self.assertEqual(spec["openapi"].split(".")[0], "3")
         for path in ("/v1/health", "/v1/current", "/v1/sessions",
                      "/v1/artifacts/{id}/content", "/v1/graph",
-                     "/v1/memory/search", "/v1/self-model", "/v1/metrics"):
+                     "/v1/memory/search", "/v1/self-model", "/v1/metrics",
+                     "/v1/sources"):
             self.assertIn(path, spec["paths"])
+        observation_params = {
+            item.get("$ref") for item in
+            spec["paths"]["/v1/observations"]["get"]["parameters"]}
+        for ref in ("#/components/parameters/Domain",
+                    "#/components/parameters/FinalUrl",
+                    "#/components/parameters/IncludeSynthetic"):
+            self.assertIn(ref, observation_params)
 
     # ------------------------------------------------------------------ safety
     def test_read_only_guard(self) -> None:

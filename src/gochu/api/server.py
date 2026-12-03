@@ -246,14 +246,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._only(params, set())
             return self._status()
         if resource == "current" and not rest:
-            self._only(params, set())
-            return self._current()
+            return self._current(params)
         if resource == "sync" and not rest:
             self._only(params, set())
             return self._sync()
         if resource == "metrics" and not rest:
-            self._only(params, set())
-            return self._metrics()
+            return self._metrics(params)
+        if resource == "sources" and not rest:
+            return self._sources(params)
         if resource == "graph" and not rest:
             return self._graph(params)
         if resource == "threads" and not rest:
@@ -426,6 +426,22 @@ class ApiHandler(BaseHTTPRequestHandler):
             return False
         raise ApiError(400, "invalid_query", f"{name} must be a boolean")
 
+    def _research_scope(self, params: dict[str, str], *,
+                        allowed: set[str] | None = None
+                        ) -> tuple[bool, bool, bool]:
+        """Parse the research/archival scope flags shared by aggregates.
+
+        Ordinary counts omit mock sessions and synthetic-world observations.
+        ``raw=true`` restores every row and is the explicit archival switch;
+        ``include_mock``/``include_synthetic`` expose each dimension alone.
+        """
+        self._only(params, set(allowed or ()) |
+                   {"include_mock", "include_synthetic", "raw"})
+        raw = self._bool_param(params, "raw", False)
+        include_mock = raw or self._bool_param(params, "include_mock", False)
+        include_synthetic = raw or self._bool_param(params, "include_synthetic", False)
+        return include_mock, include_synthetic, raw
+
     def _cors_origin(self) -> str | None:
         origin = self.headers.get("Origin")
         if origin and origin in self.settings.cors_origins:
@@ -539,7 +555,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             "/v1/notes", "/v1/notes/{id}",
             "/v1/retrieval-log", "/v1/retrieval-log/{id}",
             "/v1/artifacts", "/v1/artifacts/{id}", "/v1/artifacts/{id}/content",
-            "/v1/graph", "/v1/memory", "/v1/memory/search",
+            "/v1/graph", "/v1/memory", "/v1/memory/search", "/v1/sources",
             "/v1/skills", "/v1/self-model", "/v1/metrics", "/v1/sync",
         ]
         self._send_json(200, {
@@ -706,8 +722,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             "current": {"available": db_ok},
             "sessions": {"available": db_ok, "provenance": True},
             "activity": {"available": db_ok},
-            "observations": {"available": db_ok},
-            "questions": {"available": db_ok},
+            "observations": {"available": db_ok, "sources": True,
+                             "provenance": True,
+                             "source_fields": ["source", "requested_url",
+                                               "final_url", "retrieved_at",
+                                               "http_status", "content_type",
+                                               "raw_sha256", "provenance_json"]},
+            "observation_sources": {"available": db_ok, "derived": False,
+                                    "source": "observation_sources table"},
+            "questions": {"available": db_ok, "lifecycle": True},
+            "question_events": {"available": db_ok, "derived": False,
+                                "source": "question_events table"},
             "threads": {"available": db_ok, "derived": True,
                         "source": "questions.parent_id, origin_json"},
             "theories": {"available": db_ok},
@@ -725,6 +750,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                           "roots": ([] if replica else
                                     [str(p.relative_to(self.settings.root))
                                      for p in self.settings.artifact_roots])},
+            "sources": {"available": db_ok, "derived": True,
+                        "source": "observations.source, requested_url, final_url "
+                                  "and provenance_json",
+                        "filters": ["include_mock", "include_synthetic", "raw"]},
             "research_graph": {"available": db_ok, "derived": True,
                                "source": "recorded foreign keys and cited ids"},
             "memory_search": {"available": db_ok, "engine": "SQLite FTS5"},
@@ -772,6 +801,13 @@ class ApiHandler(BaseHTTPRequestHandler):
                 "for polling.",
                 "Artifact hashes are the values recorded at registration; the API "
                 "does not re-hash file content.",
+                "Lists and aggregates default to research scope: mock sessions and "
+                "synthetic-world observations are omitted unless include_mock, "
+                "include_synthetic or raw=true is supplied. Detail endpoints "
+                "remain archival and always return a row by id.",
+                "Source and activity aggregates describe fetch volume, not "
+                "editorial importance; the observatory must not rank research "
+                "questions by how often a source or tool appears.",
             ],
         })
 
@@ -799,17 +835,38 @@ class ApiHandler(BaseHTTPRequestHandler):
             "pause_requested": self.app.pause_flag(),
             "stop_requested": self.app.stop_flag(),
         }
+        sync_obj = self._replica().sync() if replica else None
+        body["freshness"] = {
+            "kind": "replica_snapshot" if replica else "live_export",
+            "generated_at": export.get("generated_at"),
+            "age_seconds": export.get("age_seconds"),
+            "stale": export.get("stale"),
+            "stale_after_seconds": export.get("stale_after_seconds"),
+            "generation_id": (sync_obj or {}).get("generation_id"),
+            "received_at": (sync_obj or {}).get("received_at"),
+        }
+        body["agent_activity"] = {
+            "determinable": not replica,
+            "session_current": not replica,
+            "reason": ("live API reads the canonical database" if not replica
+                       else "a replica can report only what was last published"),
+        }
         if replica:
-            body["sync"] = self._replica().sync()
+            body["sync"] = sync_obj
         self._send_json(200, body)
 
-    def _current(self) -> None:
+    def _current(self, params: dict[str, str]) -> None:
         replica = self.settings.mode == "replica"
+        include_mock, include_synthetic, raw = self._research_scope(params)
         with self._open_store() as store:
             export = self._status_export()
             session = store.latest_session()
             status_doc = (export.get("status") if export["available"]
-                          else store.status_derived())
+                          else store.status_derived(
+                              include_mock=include_mock,
+                              include_synthetic=include_synthetic))
+            counts = store.stats(include_mock=include_mock,
+                                 include_synthetic=include_synthetic, raw=raw)
             body = {
                 "object": "current",
                 "api_version": API_VERSION,
@@ -820,22 +877,53 @@ class ApiHandler(BaseHTTPRequestHandler):
                                    "generated_at", "reason")},
                 "status": status_doc,
                 "session": session,
-                "active_question": store.active_question(),
-                "open_questions": store.open_questions(8),
-                "unresolved_predictions": store.unresolved_predictions(8),
-                "recent_activity": store.recent_activity(15),
+                "active_question": store.active_question(
+                    include_mock=include_mock),
+                "open_questions": store.open_questions(8,
+                                                       include_mock=include_mock),
+                "unresolved_predictions": store.unresolved_predictions(
+                    8, include_mock=include_mock),
+                "recent_activity": store.recent_activity(
+                    15, include_mock=include_mock),
                 "latest_episode": store.latest_episode(),
                 "latest_theory": store.latest_theory(),
                 "latest_experiment": store.latest_experiment(),
                 "last_surprise": store.latest_surprise(),
                 "last_artifact": store.latest_artifact(),
-                "evidence_balance": store.evidence_balance(),
-                "counts": store.counts(),
+                "evidence_balance": store.evidence_balance(
+                    include_mock=include_mock,
+                    include_synthetic=include_synthetic),
+                "counts": counts,
+                "raw_counts": store.counts(),
+                "scope": counts.get("filters"),
+                "agent_activity": {
+                    "determinable": not replica,
+                    "session_current": not replica,
+                    "reason": ("live API reads the canonical database"
+                               if not replica else
+                               "a replica can report only what was last published"),
+                },
             }
             if replica and session is not None:
                 body["session"] = {**session, "current": False}
         if replica:
-            body["sync"] = self._replica().sync()
+            sync_obj = self._replica().sync()
+            body["sync"] = sync_obj
+            body["freshness"] = {
+                "kind": "replica_snapshot",
+                "generation_id": sync_obj.get("generation_id"),
+                "received_at": sync_obj.get("received_at"),
+                "age_seconds": sync_obj.get("age_seconds"),
+                "stale": sync_obj.get("stale"),
+                "stale_after_seconds": sync_obj.get("stale_after_seconds"),
+            }
+        else:
+            body["freshness"] = {
+                "kind": "live_export",
+                "generated_at": export.get("generated_at"),
+                "age_seconds": export.get("age_seconds"),
+                "stale": export.get("stale"),
+            }
         self._send_json(200, body)
 
     def _sync(self) -> None:
@@ -1027,18 +1115,23 @@ class ApiHandler(BaseHTTPRequestHandler):
             "expected_sources": [],
         })
 
-    def _metrics(self) -> None:
+    def _metrics(self, params: dict[str, str]) -> None:
         settings = self.settings
+        include_mock, include_synthetic, raw = self._research_scope(params)
         export = self._status_export()
         with self._open_store() as store:
-            counts = store.counts()
+            counts = store.stats(include_mock=include_mock,
+                                 include_synthetic=include_synthetic, raw=raw)
+            raw_counts = store.counts()
             session = store.latest_session()
             usage = store.step_usage(session["id"]) if session else None
             tool_counts = store.tool_counts(None)
             latest_tool_counts = (store.tool_counts(session["id"])
                                   if session else {})
             experiment_metrics = store.experiment_metrics()
-            evidence = store.evidence_balance()
+            evidence = store.evidence_balance(
+                include_mock=include_mock,
+                include_synthetic=include_synthetic)
             sizes = ReadStore.file_sizes(self._db_path())
             schema_version = store.schema_version()
             provenance = store.sessions_by_provenance()
@@ -1071,6 +1164,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 "schema_version": schema_version,
                 **sizes,
                 "counts": counts,
+                "raw_counts": raw_counts,
+                "counts_scope": counts.get("filters"),
             },
             "gochu": {
                 "state": (status_doc or {}).get("state") if isinstance(status_doc, dict)
@@ -1089,6 +1184,36 @@ class ApiHandler(BaseHTTPRequestHandler):
             },
             "model": model,
             "resources": {"load_average": load},
+        }
+        self._send_json(200, body)
+
+    def _sources(self, params: dict[str, str]) -> None:
+        """Aggregate observation provenance for the research surface.
+
+        This is a derived view, not an importance ranking: a domain appearing
+        often means it was fetched often, not that it matters editorially.
+        """
+        include_mock, include_synthetic, raw = self._research_scope(
+            params, allowed={"limit"})
+        limit = self._int_param(params, "limit", 25, 1, 200)
+        with self._open_store() as store:
+            breakdown = store.source_breakdown(
+                limit=limit, include_mock=include_mock,
+                include_synthetic=include_synthetic)
+        body = {
+            "object": "sources",
+            "api_version": API_VERSION,
+            "generated_at": util.now_iso(),
+            "mode": self.settings.mode,
+            "read_only": True,
+            **breakdown,
+            "scope": {"include_mock": include_mock,
+                      "include_synthetic": include_synthetic,
+                      "raw": raw},
+            "note": ("Derived from recorded observations. Frequency reflects "
+                     "fetch activity, not editorial importance. Mock sessions "
+                     "and synthetic-world observations are omitted unless "
+                     "include_mock/include_synthetic/raw is set."),
         }
         self._send_json(200, body)
 

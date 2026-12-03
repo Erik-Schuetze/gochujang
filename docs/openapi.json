@@ -282,6 +282,15 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeSynthetic"
+          },
+          {
+            "$ref": "#/components/parameters/Raw"
           }
         ]
       }
@@ -486,6 +495,9 @@
           },
           {
             "$ref": "#/components/parameters/StepStatus"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
           }
         ]
       }
@@ -609,6 +621,27 @@
           },
           {
             "$ref": "#/components/parameters/Q"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeSynthetic"
+          },
+          {
+            "$ref": "#/components/parameters/Domain"
+          },
+          {
+            "$ref": "#/components/parameters/RequestedUrl"
+          },
+          {
+            "$ref": "#/components/parameters/FinalUrl"
+          },
+          {
+            "$ref": "#/components/parameters/ObservationAction"
+          },
+          {
+            "$ref": "#/components/parameters/SourceName"
           }
         ]
       }
@@ -735,6 +768,9 @@
           },
           {
             "$ref": "#/components/parameters/Q"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
           }
         ]
       }
@@ -900,6 +936,9 @@
           },
           {
             "$ref": "#/components/parameters/Q"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
           }
         ]
       }
@@ -981,6 +1020,9 @@
           },
           {
             "$ref": "#/components/parameters/Q"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
           }
         ]
       }
@@ -1107,6 +1149,9 @@
           },
           {
             "$ref": "#/components/parameters/IsHeldout"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
           }
         ]
       }
@@ -1224,6 +1269,9 @@
           },
           {
             "$ref": "#/components/parameters/TheoryId"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
           }
         ]
       }
@@ -1344,6 +1392,9 @@
           },
           {
             "$ref": "#/components/parameters/Chosen"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
           }
         ]
       }
@@ -1470,6 +1521,9 @@
           },
           {
             "$ref": "#/components/parameters/ExperimentStatus"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
           }
         ]
       }
@@ -1590,6 +1644,9 @@
           },
           {
             "$ref": "#/components/parameters/ExitCode"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
           }
         ]
       }
@@ -1710,6 +1767,9 @@
           },
           {
             "$ref": "#/components/parameters/Classification"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
           }
         ]
       }
@@ -1833,6 +1893,9 @@
           },
           {
             "$ref": "#/components/parameters/Q"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
           }
         ]
       }
@@ -1950,6 +2013,9 @@
           },
           {
             "$ref": "#/components/parameters/Q"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
           }
         ]
       }
@@ -2064,6 +2130,9 @@
           },
           {
             "$ref": "#/components/parameters/SessionFilter"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
           }
         ]
       }
@@ -2139,6 +2208,9 @@
           },
           {
             "$ref": "#/components/parameters/ArtifactKind"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
           }
         ]
       }
@@ -2473,6 +2545,15 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeSynthetic"
+          },
+          {
+            "$ref": "#/components/parameters/Raw"
           }
         ]
       }
@@ -2515,6 +2596,9 @@
           },
           {
             "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
           }
         ],
         "responses": {
@@ -2630,6 +2714,57 @@
             }
           }
         }
+      }
+    },
+    "/v1/sources": {
+      "get": {
+        "summary": "Aggregate recorded web sources",
+        "description": "Read-only aggregation of recorded observation sources by domain, source label, search engine, cache hit, and PDF count. Mock sessions and synthetic worlds are excluded by default. Counts describe retrieval activity, not editorial importance.",
+        "operationId": "aggregate_recorded_web_sources",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceBreakdown"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/SourceLimit"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeMock"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeSynthetic"
+          },
+          {
+            "$ref": "#/components/parameters/Raw"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
       }
     }
   },
@@ -2846,6 +2981,40 @@
               "number",
               "null"
             ]
+          },
+          "prompt_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "config_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server": {
+            "type": [
+              "object",
+              "array",
+              "null"
+            ],
+            "description": "Sanitized server_json; secrets removed and host paths reduced to basenames."
+          },
+          "git_commit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overrides": {
+            "type": [
+              "object",
+              "array",
+              "null"
+            ],
+            "description": "Sanitized overrides_json; secrets removed and host paths reduced to basenames."
           }
         },
         "additionalProperties": true
@@ -2974,6 +3143,61 @@
               "null"
             ],
             "description": "Parsed action_json parameters."
+          },
+          "requested_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "URL requested before redirects."
+          },
+          "final_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Final URL after redirects."
+          },
+          "retrieved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "http_status": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "content_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "raw_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "SHA-256 of the raw retrieved bytes."
+          },
+          "provenance": {
+            "type": [
+              "object",
+              "array",
+              "null"
+            ],
+            "description": "Parsed provenance_json (retrieval/cache/request metadata)."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ObservationSource"
+            },
+            "description": "Structured retrieved sources from observation_sources."
           }
         },
         "additionalProperties": true
@@ -3077,6 +3301,34 @@
             "type": [
               "number",
               "null"
+            ]
+          },
+          "status_history": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuestionEvent"
+            }
+          },
+          "lifecycle_events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuestionEvent"
+            }
+          },
+          "conclusions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuestionEvent"
+            }
+          },
+          "latest_conclusion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionEvent"
+              },
+              {
+                "type": "null"
+              }
             ]
           }
         },
@@ -3260,6 +3512,64 @@
           },
           "is_heldout": {
             "type": "boolean"
+          },
+          "target_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Canonical target identity used to match resolutions across runs."
+          },
+          "context": {
+            "type": [
+              "object",
+              "array",
+              "null"
+            ],
+            "description": "Parsed context_json (experiment/prereg linkage context)."
+          },
+          "resolved_by_kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Kind of record that resolved the prediction (for example observation or artifact)."
+          },
+          "resolved_by_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolved_session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolution_note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "experiments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "description": "Experiments linked through prediction_id."
+          },
+          "experiment_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "preregistered": {
+            "type": "boolean",
+            "description": "True when an experiment or preregistration record links to this prediction."
           }
         },
         "additionalProperties": true
@@ -3778,6 +4088,25 @@
                 "format": "date-time"
               }
             }
+          },
+          "content_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "step_id": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Recorded artifact source/provenance label."
           }
         },
         "additionalProperties": true
@@ -3928,6 +4257,28 @@
           },
           "counts": {
             "type": "object"
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuestionEvent"
+            }
+          },
+          "conclusions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuestionEvent"
+            }
+          },
+          "latest_conclusion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionEvent"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": true
@@ -4199,6 +4550,32 @@
           },
           "sync": {
             "$ref": "#/components/schemas/Sync"
+          },
+          "raw_counts": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Unfiltered row counts including mock and synthetic records."
+          },
+          "scope": {
+            "type": "object",
+            "properties": {
+              "include_mock": {
+                "type": "boolean"
+              },
+              "include_synthetic": {
+                "type": "boolean"
+              },
+              "raw": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": true
+          },
+          "freshness": {
+            "$ref": "#/components/schemas/Freshness"
+          },
+          "agent_activity": {
+            "$ref": "#/components/schemas/AgentActivity"
           }
         },
         "additionalProperties": true
@@ -4447,6 +4824,292 @@
             "type": "string"
           }
         }
+      },
+      "ObservationSource": {
+        "type": "object",
+        "description": "One retrieved web source attached to an observation (observation_sources row).",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "observation_id": {
+            "type": "string"
+          },
+          "rank": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Retrieval rank; null when the source was not ranked."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "engine": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Search engine that supplied the result when known."
+          },
+          "retrieved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "additionalProperties": true
+      },
+      "QuestionEvent": {
+        "type": "object",
+        "description": "A question lifecycle transition (question_events row).",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "question_id": {
+            "type": "string"
+          },
+          "event": {
+            "type": "string",
+            "description": "Lifecycle event name, for example create, status, or conclude."
+          },
+          "from_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to_status": {
+            "type": "string"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence_json": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Raw canonical evidence JSON string."
+          },
+          "evidence": {
+            "type": [
+              "object",
+              "array",
+              "null"
+            ],
+            "description": "Parsed evidence payload."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "additionalProperties": true
+      },
+      "SourceBreakdown": {
+        "type": "object",
+        "description": "Read-only aggregation of recorded web sources. Counts reflect fetch activity, not editorial importance. Mock sessions and synthetic worlds are excluded unless include_mock/include_synthetic/raw is set.",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "sources"
+          },
+          "api_version": {
+            "type": "string",
+            "const": "v1"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "replica"
+            ]
+          },
+          "read_only": {
+            "type": "boolean"
+          },
+          "observation_count": {
+            "type": "integer",
+            "description": "Observations in scope that have a usable source/URL."
+          },
+          "domains": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "domain": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                }
+              },
+              "additionalProperties": true
+            }
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                }
+              },
+              "additionalProperties": true
+            }
+          },
+          "engines": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "engine": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                }
+              },
+              "additionalProperties": true
+            }
+          },
+          "cache_hits": {
+            "type": "integer",
+            "description": "Observations whose provenance indicates a cache hit."
+          },
+          "filters": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Scope actually applied to the aggregation."
+          },
+          "scope": {
+            "type": "object",
+            "properties": {
+              "include_mock": {
+                "type": "boolean"
+              },
+              "include_synthetic": {
+                "type": "boolean"
+              },
+              "raw": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": true
+          },
+          "note": {
+            "type": "string"
+          },
+          "pdf_documents": {
+            "type": "integer",
+            "description": "Observations whose provenance indicates a PDF document."
+          }
+        },
+        "additionalProperties": true
+      },
+      "Freshness": {
+        "type": "object",
+        "description": "Two-clock status: freshness of the served data, separate from agent activity.",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "live_export",
+              "replica_snapshot"
+            ]
+          },
+          "generated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "received_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "age_seconds": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "stale": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "stale_after_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "generation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "AgentActivity": {
+        "type": "object",
+        "description": "Whether the API can determine current agent activity from the served data.",
+        "properties": {
+          "determinable": {
+            "type": "boolean"
+          },
+          "session_current": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
       }
     },
     "parameters": {
@@ -4815,6 +5478,84 @@
           "default": 5000
         },
         "description": "Maximum graph nodes; edges are only emitted between retained nodes."
+      },
+      "IncludeMock": {
+        "name": "include_mock",
+        "in": "query",
+        "schema": {
+          "type": "boolean",
+          "default": false
+        },
+        "description": "Include rows recorded by scripted (mock) sessions. Ordinary research lists and aggregates exclude mock sessions by default; detail endpoints remain reachable by id."
+      },
+      "IncludeSynthetic": {
+        "name": "include_synthetic",
+        "in": "query",
+        "schema": {
+          "type": "boolean",
+          "default": false
+        },
+        "description": "Include observations from synthetic calibration worlds. Synthetic observations are omitted from ordinary observation lists by default; detail endpoints remain reachable by id."
+      },
+      "Raw": {
+        "name": "raw",
+        "in": "query",
+        "schema": {
+          "type": "boolean",
+          "default": false
+        },
+        "description": "Archival aggregate switch. Implies include_mock=true and include_synthetic=true. Raw records remain reachable without this flag through detail endpoints and explicit provenance filters."
+      },
+      "Domain": {
+        "name": "domain",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        },
+        "description": "Hostname or URL. Matches the normalized host of an observation source, requested_url, or final_url (for example example.com matches https://www.example.com/page)."
+      },
+      "RequestedUrl": {
+        "name": "requested_url",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        },
+        "description": "Exact recorded requested_url."
+      },
+      "FinalUrl": {
+        "name": "final_url",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        },
+        "description": "Exact recorded final_url after redirects."
+      },
+      "ObservationAction": {
+        "name": "action",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        },
+        "description": "Observation action name (for example probe or fetch)."
+      },
+      "SourceName": {
+        "name": "source",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        },
+        "description": "Recorded observation source label (legacy column). Composes with domain filtering."
+      },
+      "SourceLimit": {
+        "name": "limit",
+        "in": "query",
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 25
+        },
+        "description": "Maximum rows returned per breakdown list."
       }
     },
     "responses": {

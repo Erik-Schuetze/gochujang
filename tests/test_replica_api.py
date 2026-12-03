@@ -47,12 +47,37 @@ def _fixture(tmp: str):
     obs = store.add_observation(
         session_id=session, world="synthetic", action="probe",
         action_json={"x": 0.0}, content="probe", features={"y1": 0.1},
-        trust="harness")
+        trust="harness", source="synthetic:seed=1",
+        requested_url="https://synthetic.example/seed",
+        final_url="https://synthetic.example/seed.pdf",
+        retrieved_at=util.now_iso(), http_status=200,
+        content_type="application/pdf", raw_sha256="d" * 64,
+        provenance={"engine": "synthetic", "pdf": True})
+    store.add_observation_sources(obs, [
+        {"rank": 1, "url": "https://synthetic.example/seed",
+         "title": "Synthetic seed", "engine": "synthetic"},
+    ])
+    live_obs = store.add_observation(
+        session_id=session, world="local", action="fetch",
+        action_json={}, content="fetched paper", features={},
+        trust="local", source="local:web",
+        requested_url="https://www.example.com/paper",
+        final_url="https://example.com/paper.pdf",
+        retrieved_at=util.now_iso(), http_status=200,
+        content_type="application/pdf", raw_sha256="e" * 64,
+        provenance={"engine": "searxng", "cache_hit": True, "pdf": True})
+    store.add_observation_sources(live_obs, [
+        {"rank": 1, "url": "https://example.com/paper.pdf",
+         "title": "Paper", "engine": "searxng"},
+    ])
     question = store.add_question(
         session_id=session, text="Is it linear?", kind="formal",
         scope="synthetic", measurable_outcome="residual",
         falsification="residual > 0.2", required_evidence="grid",
         origin={"observation_ids": [obs]})
+    store.park_question(question, note="waiting for data")
+    store.conclude_question(question, note="linear within tolerance",
+                            observation_ids=[live_obs])
     artifact_path = paths.lab_artifacts / "EXP-test" / "result.json"
     artifact_path.parent.mkdir(parents=True, exist_ok=True)
     artifact_path.write_bytes(ARTIFACT_BYTES)
@@ -67,6 +92,7 @@ def _fixture(tmp: str):
     util.atomic_write(paths.status_json, json.dumps(status), mode=0o600)
     store.close()
     return paths, {"session": session, "question": question,
+                   "observation": obs, "live_observation": live_obs,
                    "artifact": artifact, "artifact_sha": util.sha256_bytes(
                        ARTIFACT_BYTES)}
 
@@ -166,6 +192,9 @@ class ReplicaApiTests(unittest.TestCase):
                 body["source"],
                 f"generations/{self.outcome.generation_id}/status/status.json")
             self.assertEqual(body["status"]["state"], "finished")
+            self.assertEqual(body["freshness"]["kind"], "replica_snapshot")
+            self.assertFalse(body["agent_activity"]["determinable"])
+            self.assertFalse(body["agent_activity"]["session_current"])
             self.assertNotIn(str(self.root), json.dumps(body))
 
             status, body = _json(base, "/current")
@@ -176,6 +205,10 @@ class ReplicaApiTests(unittest.TestCase):
             self.assertEqual(body["sync"]["generation_id"],
                              self.outcome.generation_id)
             self.assertEqual(body["counts"]["sessions"], 1)
+            self.assertEqual(body["counts"]["observations"], 1)
+            self.assertEqual(body["raw_counts"]["observations"], 2)
+            self.assertEqual(body["freshness"]["kind"], "replica_snapshot")
+            self.assertFalse(body["agent_activity"]["determinable"])
 
             status, body = _json(base, "/sync")
             self.assertEqual(status, 200)
@@ -187,6 +220,55 @@ class ReplicaApiTests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(body["pagination"]["total"], 1)
             self.assertEqual(body["items"][0]["id"], self.ids["session"])
+
+    def test_schema_v2_provenance_and_research_scope(self) -> None:
+        with _serve(self._settings()) as base:
+            status, body = _json(base, "/observations")
+            self.assertEqual(status, 200)
+            self.assertEqual(body["pagination"]["total"], 1)
+            self.assertEqual(body["items"][0]["id"], self.ids["live_observation"])
+            self.assertEqual(
+                body["items"][0]["final_url"], "https://example.com/paper.pdf")
+            self.assertEqual(body["items"][0]["sources"][0]["engine"], "searxng")
+
+            status, body = _json(base, "/observations?include_synthetic=true")
+            self.assertEqual(body["pagination"]["total"], 2)
+
+            status, body = _json(
+                base, f"/observations/{self.ids['observation']}")
+            self.assertEqual(status, 200)
+            self.assertEqual(body["http_status"], 200)
+            self.assertEqual(body["content_type"], "application/pdf")
+            self.assertEqual(body["raw_sha256"], "d" * 64)
+            self.assertEqual(body["provenance"]["engine"], "synthetic")
+            self.assertEqual(body["sources"][0]["title"], "Synthetic seed")
+
+            status, body = _json(base, "/sources")
+            self.assertEqual(status, 200)
+            self.assertEqual(body["observation_count"], 1)
+            self.assertEqual(body["domains"][0]["domain"], "example.com")
+            self.assertEqual(body["pdf_documents"], 1)
+            self.assertEqual(body["filters"]["include_synthetic"], False)
+
+            status, body = _json(base, "/sources?include_synthetic=true")
+            self.assertEqual(body["observation_count"], 2)
+            self.assertEqual(body["filters"]["include_synthetic"], True)
+
+            status, body = _json(
+                base, f"/questions/{self.ids['question']}")
+            self.assertEqual(status, 200)
+            self.assertEqual(body["status"], "concluded")
+            self.assertEqual(body["latest_conclusion"]["note"],
+                             "linear within tolerance")
+            self.assertEqual(body["latest_conclusion"]["evidence"]
+                             ["observation_ids"],
+                             [self.ids["live_observation"]])
+
+            status, body = _json(
+                base, f"/questions/{self.ids['question']}/thread")
+            self.assertEqual(status, 200)
+            self.assertEqual(body["counts"]["events"], 2)
+            self.assertEqual(body["counts"]["conclusions"], 1)
 
     def test_artifact_resolved_by_hash_not_recorded_path(self) -> None:
         snapshot = (self.root / "generations" / self.outcome.generation_id
@@ -444,7 +526,7 @@ class RealDataReplicaTests(unittest.TestCase):
             (root / "current.json").write_text(json.dumps({
                 "generation_id": manifest["generation_id"],
                 "sequence": 1, "source_id": manifest["source_id"],
-                "schema_version": 1,
+                "schema_version": SCHEMA_VERSION,
                 "snapshot_created_at": manifest["created_at"],
                 "activated_at": now, "received_at": now,
                 "artifact_count": manifest["counts"]["artifacts"],

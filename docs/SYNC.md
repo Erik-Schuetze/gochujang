@@ -80,7 +80,7 @@ whitespace, no trailing newline. All timestamps are RFC 3339 UTC
   "sequence": 42,
   "source_id": "src-<32 hex>",
   "source_version": "0.1.0",
-  "schema_version": 1,
+  "schema_version": 2,
   "created_at": "2026-12-03T18:30:00Z",
   "snapshot": {
     "path": "snapshot/gochu.db",
@@ -108,9 +108,15 @@ whitespace, no trailing newline. All timestamps are RFC 3339 UTC
     }
   ],
   "counts": {
-    "sessions": 3, "steps": 66, "observations": 39, "questions": 1,
+    "sessions": 3, "steps": 66, "observations": 39, "observation_sources": 12,
+    "questions": 1, "question_events": 3,
     "theories": 0, "predictions": 0, "experiments": 0, "experiment_runs": 0,
     "episodes": 2, "artifacts": 0, "notes": 2, "retrieval_log": 1
+  },
+  "validation": {
+    "integrity": "ok",
+    "foreign_keys": "ok",
+    "foreign_key_tables": ["observation_sources", "question_events"]
   },
   "sanitization": {
     "version": 1,
@@ -127,6 +133,24 @@ rejects a mismatch with `422 manifest_checksum_mismatch`.
 to a regular file inside Gochu's allowed roots, with no symlink component. A
 registered artifact whose file is missing is listed with `"missing": true` and
 is not uploaded; the API then reports it as not retrievable.
+
+Schema v2 adds provenance and lifecycle data to the snapshot: observation
+columns `requested_url`, `final_url`, `retrieved_at`, `http_status`,
+`content_type`, `raw_sha256` and `provenance_json`; the `observation_sources`
+table; the `question_events` table; prediction resolution columns
+(`target_key`, `context_json`, `resolved_by_kind`, `resolved_by_id`,
+`resolved_session_id`, `resolved_at`, `resolution_note`); artifact
+`content_type`/`step_id`/`source`; and session `prompt_sha256`,
+`config_sha256`, `server_json`, `git_commit` and `overrides_json`. Historical
+rows are copied unchanged; columns that did not exist when a row was created
+remain `NULL` and are serialized as `null`, never backfilled with invented
+values.
+
+`validation.foreign_keys` is `ok` only when `PRAGMA foreign_key_check` returns
+no rows for the sanitized snapshot. A dangling `observation_sources` or
+`question_events` edge aborts the snapshot before publication; the publisher
+does not upload a generation whose counts are internally inconsistent. The
+receiver repeats both the count and foreign-key checks at commit.
 
 ## 4. Authentication and transport
 
@@ -248,8 +272,10 @@ The receiver, in order:
    and hash.
 3. Opens the staged database read-only and runs `PRAGMA integrity_check`
    (must be `ok`), checks required tables exist, reads `schema_migrations`
-   (`max(version)` must equal `schema_version`), and confirms row counts match
-   the manifest. Unknown/higher schema versions are rejected.
+   (`max(version)` must equal `schema_version`), confirms row counts match
+   the manifest, and runs `PRAGMA foreign_key_check` (no dangling
+   `observation_sources` or `question_events` edges). Unknown/higher schema
+   versions are rejected.
 4. Rejects any staged path that is not a regular file, is a symlink, or escapes
    the generation's staging directory.
 5. Atomically activates: `rename` the fully validated staging directory to
@@ -323,7 +349,7 @@ adds:
   "source_id": "src-...",
   "generation_id": "g-0000000042-...",
   "sequence": 42,
-  "schema_version": 1,
+  "schema_version": 2,
   "snapshot_created_at": "2026-12-03T18:30:00Z",
   "received_at": "2026-12-03T18:31:02Z",
   "age_seconds": 63.4,
@@ -348,6 +374,60 @@ Honesty rules:
   rather than “running now”.
 - Live mode keeps current behavior and omits `sync` (or reports
   `"mode": "live"`); consumers must tolerate both.
+
+`/v1/status` and `/v1/current` also expose two separate clocks so replication
+freshness is never confused with research activity:
+
+```json
+"freshness": {
+  "kind": "replica_snapshot",
+  "generated_at": "2026-12-03T18:30:00Z",
+  "received_at": "2026-12-03T18:31:02Z",
+  "age_seconds": 63.4,
+  "stale": false,
+  "stale_after_seconds": 1800,
+  "generation_id": "g-0000000042-3f9a1c0b77de54aa"
+},
+"agent_activity": {
+  "determinable": false,
+  "session_current": false,
+  "reason": "replica serves an immutable generation; it cannot observe live agent activity"
+}
+```
+
+`freshness` describes the data being served. `agent_activity` describes whether
+the API can actually observe the agent; in replica mode it is always
+`determinable: false`. A fresh generation is not evidence that the agent is
+running, and an old generation is not evidence that it stopped.
+
+### 7.1 Schema v2 data through the replicated API
+
+Replication copies the new tables and columns verbatim after sanitization, so
+the replica API serves the same provenance and lifecycle fields as live mode:
+
+- Observations include `requested_url`, `final_url`, `retrieved_at`,
+  `http_status`, `content_type`, `raw_sha256`, parsed `provenance`, and
+  structured `sources` from `observation_sources`.
+- Questions include `latest_conclusion`, `conclusions`, `status_history` and
+  `lifecycle_events`; `/v1/questions/{id}/thread` includes the events and
+  conclusions alongside the question tree.
+- Predictions include resolution provenance (`resolved_by_kind`,
+  `resolved_by_id`, `resolved_session_id`, `resolved_at`, `resolution_note`)
+  and experiment/preregistration linkage (`experiments`, `experiment_ids`,
+  `preregistered`).
+- Artifacts include `content_type`, `step_id`, `source`; content addressing is
+  unchanged (see section 8).
+- Sessions include sanitized `server`/`overrides`, `prompt_sha256`,
+  `config_sha256` and `git_commit`.
+
+`GET /v1/sources` aggregates recorded retrieval activity into domains, source
+labels, search engines, cache hits and PDF counts. Both live and replica modes
+apply the same research defaults: scripted (mock) sessions and synthetic
+calibration observations are excluded unless `include_mock`,
+`include_synthetic` or `raw=true` is passed. Detail endpoints by id remain
+archival, so a record excluded from ordinary lists is still reachable when its
+id is known. These counts describe fetching, not editorial importance; the
+observatory must not rank or promote material because it was fetched often.
 
 A request reads `current.json` once and pins that generation for its whole
 lifetime (database and artifacts from the same directory). A concurrent
@@ -386,7 +466,15 @@ run in `live` mode with no change to its configuration.
 The publisher exports only research data:
 
 - `sessions.pid` is removed; `sessions.model_meta_json` keeps `kind`, `model`
-  and `stream` but drops `host` and `port`.
+  and `stream` but drops `host` and `port`. `sessions.server_json` and
+  `sessions.overrides_json` are sanitized before export: secret-like keys
+  (`token`, `password`, `secret`, credentials, environment/argv fields) are
+  dropped, and absolute host paths are reduced to repository-relative or
+  basename form.
+- The same JSON scrubbing applies to `observations.provenance_json`,
+  `question_events.evidence_json` and `predictions.context_json`. URLs,
+  titles, snippets, engine names, hashes, timestamps and status transitions
+  are preserved because they are the research provenance being replicated.
 - Absolute filesystem paths in host-metadata fields (`model`, `config`,
   `provenance`, experiment paths, artifact `path`) are redacted or made
   repository-relative. Model reasoning and research text are preserved.

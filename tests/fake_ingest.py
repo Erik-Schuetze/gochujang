@@ -433,6 +433,10 @@ class _Handler(BaseHTTPRequestHandler):
                         if count != int(manifest["counts"][table]):
                             self._error(422, "count_mismatch", table)
                             return
+                    if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                        self._error(422, "foreign_key_mismatch",
+                                    "snapshot contains dangling foreign keys")
+                        return
                 finally:
                     conn.close()
             except sqlite3.Error:

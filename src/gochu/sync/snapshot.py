@@ -25,13 +25,16 @@ from .canonical import canonical_bytes, rfc3339, rfc3339_now
 
 REQUIRED_TABLES = (
     "schema_migrations", "sessions", "steps", "observations", "questions",
-    "artifacts",
+    "observation_sources", "question_events", "artifacts",
 )
 COUNT_TABLES = (
-    "sessions", "steps", "observations", "questions", "theories",
-    "predictions", "experiments", "experiment_runs", "episodes", "artifacts",
-    "notes", "retrieval_log",
+    "sessions", "steps", "observations", "observation_sources", "questions",
+    "question_events", "theories", "predictions", "experiments",
+    "experiment_runs", "episodes", "artifacts", "notes", "retrieval_log",
 )
+# Foreign-key edges added by schema v2 that must be checked before a snapshot
+# is published.  Empty result from PRAGMA foreign_key_check means "valid".
+FOREIGN_KEY_TABLES = ("observation_sources", "question_events")
 
 _SECRET_KEYS = {
     "token", "api_token", "access_token", "password", "passwd", "secret",
@@ -123,6 +126,8 @@ class SnapshotResult:
     status_size: int
     journal_mode: str
     integrity: str
+    foreign_keys_ok: bool = True
+    foreign_key_violations: tuple[dict[str, Any], ...] = ()
     sanitization_rules: tuple[str, ...] = SANITIZATION_RULES
 
     def relocated(self, build_dir: Path) -> "SnapshotResult":
@@ -223,15 +228,71 @@ def sanitize_status_doc(doc: dict[str, Any] | None, root: Path,
     return clean
 
 
+def _redact_json_paths(value: Any, root: Path) -> Any:
+    """Scrub secrets and host paths without changing the JSON shape.
+
+    Provenance and lifecycle payloads are research record, so keys are kept.
+    Only secret-like keys are dropped and absolute host paths are made
+    repository-relative.
+    """
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            low = str(key).lower()
+            if low in _SECRET_KEYS or any(token in low for token in
+                                          ("secret", "password", "credential",
+                                           "api_token")):
+                continue
+            if isinstance(item, str) and low in _PATHISH_KEYS:
+                out[key] = _repo_relative(item, root)
+            else:
+                out[key] = _redact_json_paths(item, root)
+        return out
+    if isinstance(value, list):
+        return [_redact_json_paths(item, root) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_json_paths(item, root) for item in value]
+    if isinstance(value, str) and _looks_absolute_host_path(value):
+        return _repo_relative(value, root)
+    return value
+
+
 def _sanitize_tables(conn: sqlite3.Connection, root: Path) -> None:
+    optional = [column for column in ("server_json", "overrides_json")
+                if _has_column(conn, "sessions", column)]
+    columns = ["config_json", "model_meta_json", *optional]
     rows = conn.execute(
-        "SELECT id, config_json, model_meta_json FROM sessions").fetchall()
+        "SELECT id, " + ", ".join(columns) + " FROM sessions").fetchall()
+    assignments = ", ".join(f"{column}=?" for column in columns)
     for row in rows:
+        values: list[Any] = [_sanitize_config(row[1], root),
+                             _sanitize_model_meta(row[2], root)]
+        for index, column in enumerate(optional, start=3):
+            raw = row[index]
+            values.append(None if raw in (None, "")
+                          else util.dumps(_redact_json_paths(
+                              util.loads(raw, None), root)))
         conn.execute(
-            "UPDATE sessions SET pid=NULL, config_json=?, model_meta_json=? "
-            "WHERE id=?",
-            (_sanitize_config(row[1], root),
-             _sanitize_model_meta(row[2], root), row[0]))
+            f"UPDATE sessions SET pid=NULL, {assignments} WHERE id=?",
+            (*values, row[0]))
+
+    # New schema-v2 provenance/lifecycle JSON is research record.  Preserve its
+    # structure, but never publish embedded secrets or absolute host paths.
+    for table, column in (("observations", "provenance_json"),
+                          ("question_events", "evidence_json"),
+                          ("predictions", "context_json")):
+        if not (_has_table(conn, table) and _has_column(conn, table, column)):
+            continue
+        id_column = "question_id" if table == "question_events" else "id"
+        for row in conn.execute(
+                f"SELECT id, {id_column}, {column} FROM {table} "
+                f"WHERE {column} IS NOT NULL").fetchall():
+            parsed = util.loads(row[2], None)
+            if parsed is None:
+                continue
+            conn.execute(
+                f"UPDATE {table} SET {column}=? WHERE id=?",
+                (util.dumps(_redact_json_paths(parsed, root)), row[0]))
 
     if _has_column(conn, "theories", "model_path"):
         for row in conn.execute(
@@ -586,6 +647,24 @@ def _counts(conn: sqlite3.Connection) -> dict[str, int]:
     return out
 
 
+def _foreign_key_check(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Return every dangling foreign-key edge in the snapshot.
+
+    Schema v2 adds ``observation_sources.observation_id`` and
+    ``question_events.question_id``.  A dangling edge means the snapshot must
+    not be published: the observatory could not reconstruct the record.
+    """
+    violations: list[dict[str, Any]] = []
+    for row in conn.execute("PRAGMA foreign_key_check").fetchall():
+        violations.append({
+            "table": str(row[0]),
+            "rowid": row[1],
+            "parent": str(row[2]),
+            "fkid": row[3],
+        })
+    return violations
+
+
 def _schema_version(conn: sqlite3.Connection) -> int:
     if not _has_table(conn, "schema_migrations"):
         raise SnapshotError("schema_migrations table is missing")
@@ -633,6 +712,12 @@ def build_snapshot(paths: Paths, *, artifact_roots: Iterable[Path],
             raise
         artifacts = _collect_artifacts(conn, root, artifact_roots)
         counts = _counts(conn)
+        fk_violations = _foreign_key_check(conn)
+        if fk_violations:
+            tables = ", ".join(sorted({str(item["table"])
+                                       for item in fk_violations}))
+            raise SnapshotError(
+                f"snapshot foreign-key check failed for: {tables}")
         schema_version = _schema_version(conn)
         status_doc = _status_document(paths, conn, root, status_stale_seconds)
 
@@ -678,6 +763,8 @@ def build_snapshot(paths: Paths, *, artifact_roots: Iterable[Path],
         status_size=len(status_bytes),
         journal_mode=journal_mode,
         integrity=integrity,
+        foreign_keys_ok=not fk_violations,
+        foreign_key_violations=tuple(fk_violations),
     )
 
     hits: list[dict[str, Any]] = []
