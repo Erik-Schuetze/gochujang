@@ -119,6 +119,47 @@ class DiskBudgetTests(unittest.TestCase):
                 self.assertEqual(sandbox._disk_budget_bytes(cfg), 2000)
             self.assertEqual(sandbox._disk_budget_bytes(cfg), 5000)
 
+    def test_disk_usage_counts_normal_nested_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "a").mkdir()
+            (root / "a" / "b.bin").write_bytes(b"x" * 4096)
+            (root / "c.bin").write_bytes(b"y" * 2048)
+            self.assertEqual(sandbox.disk_usage_bytes(root), 6144)
+
+    def test_disk_usage_fails_closed_on_unreadable_directory(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read chmod-000 directories")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hidden = root / "hidden"
+            hidden.mkdir()
+            (hidden / "retained.bin").write_bytes(b"x" * (1024 * 1024))
+            os.chmod(hidden, 0o000)
+            try:
+                with self.assertRaises(sandbox.DiskAuditError) as ctx:
+                    sandbox.disk_usage_bytes(root)
+                self.assertIn("hidden", str(ctx.exception))
+            finally:
+                os.chmod(hidden, 0o700)
+
+    def test_disk_usage_fails_closed_on_special_entry(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            os.mkfifo(root / "pipe")
+            with self.assertRaises(sandbox.DiskAuditError):
+                sandbox.disk_usage_bytes(root)
+
+    def test_disk_poll_interval_is_tight_and_configurable(self):
+        self.assertEqual(sandbox._disk_poll_seconds({}),
+                         sandbox.DEFAULT_DISK_POLL_S)
+        self.assertLessEqual(sandbox.DEFAULT_DISK_POLL_S, 0.05)
+        self.assertEqual(sandbox._disk_poll_seconds({"disk_poll_s": 0.02}), 0.02)
+        # Invalid values fall back instead of disabling sampling.
+        for bad in (0, -1, float("nan"), float("inf"), "nope"):
+            self.assertEqual(sandbox._disk_poll_seconds({"disk_poll_s": bad}),
+                             sandbox.DEFAULT_DISK_POLL_S)
+
 
 @unittest.skipUnless(sandbox.available(), "bubblewrap is not installed")
 @unittest.skipUnless(sandbox.resource is not None,
@@ -455,6 +496,62 @@ class SandboxTests(unittest.TestCase):
         payload = b"y" * 4096
         (self.paths.lab / "artifact.bin").write_bytes(payload)
         self.assertGreaterEqual(sandbox.disk_usage_bytes(self.paths.lab), len(payload))
+
+    def test_unreadable_directory_is_an_audit_failure_and_kills_run(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read chmod-000 directories")
+        cfg = dict(self.cfg, dir_mib=200)
+        script = (
+            "import os, time\n"
+            "os.mkdir('/lab/hidden')\n"
+            "open('/lab/hidden/blob.bin', 'wb').write(b'x' * (2 * 1024 * 1024))\n"
+            "os.chmod('/lab/hidden', 0o000)\n"
+            "time.sleep(10)\n"
+        )
+        hidden = self.paths.lab / "hidden"
+
+        def _restore() -> None:
+            try:
+                os.chmod(hidden, 0o700)
+            except OSError:
+                pass
+
+        self.addCleanup(_restore)
+        result = sandbox.run([PY, "-I", "-c", script], lab=self.paths.lab,
+                             cfg=cfg, timeout_s=15)
+        self.assertIsNotNone(result.audit_failure, result)
+        self.assertEqual(result.limit_hit, "disk")
+        self.assertIn("accounting failed closed", result.stderr)
+        self.assertLess(result.wall_time, 5,
+                        "the poller must kill on the audit failure, not wait out the run")
+        # The fail-closed scan still cannot be tricked into reporting zero.
+        with self.assertRaises(sandbox.DiskAuditError):
+            sandbox.disk_usage_bytes(self.paths.lab)
+
+    def test_fast_multi_file_writer_overshoot_is_bounded(self):
+        # Adversarial shape: several large files written back-to-back.  With
+        # tight polling the run is killed near the remaining budget instead of
+        # being seen only after all files have landed.
+        cfg = dict(self.cfg, dir_mib=200, disk_poll_s=0.01)
+        file_mib = 12
+        script = (
+            "import time\n"
+            "for i in range(3):\n"
+            "    f = open(f'/lab/f{i}.bin', 'wb')\n"
+            "    for _ in range(%d):\n"
+            "        f.write(b'x' * (1024 * 1024)); f.flush(); time.sleep(0.002)\n"
+            "    f.close()\n" % file_mib
+        )
+        cap = 8 * sandbox.MIB
+        with sandbox.growth_cap(cap):
+            result = sandbox.run([PY, "-I", "-c", script],
+                                 lab=self.paths.lab, cfg=cfg, timeout_s=15)
+        self.assertEqual(result.limit_hit, "disk", result)
+        used = sandbox.disk_usage_bytes(self.paths.lab)
+        # All three files would be 3 x 12 MiB.  Allow the cap plus at most two
+        # in-flight file steps to absorb scheduler/scan jitter.
+        self.assertLess(used, cap + 2 * file_mib * sandbox.MIB, used)
+        self.assertLess(result.wall_time, 1.0)
 
     def test_termination_leaves_unrelated_processes_alone(self):
         bystander = subprocess.Popen(["/usr/bin/sleep", "30"])

@@ -102,6 +102,16 @@ class SandboxError(RuntimeError):
     pass
 
 
+class DiskAuditError(SandboxError):
+    """Raised when a lab usage scan cannot account for everything it sees.
+
+    Disk accounting fails closed: an unreadable directory or an entry that is
+    neither a regular file, directory, nor symlink could hide retained bytes,
+    so usage is *unknown* rather than zero.  Callers must treat this as a
+    containment failure (kill the run, block further writes, report).
+    """
+
+
 @dataclass
 class RunResult:
     exit_code: int
@@ -118,6 +128,11 @@ class RunResult:
     # inherited RLIMITs applied and aggregate memory/CPU is *not* bounded.
     aggregate_containment: str = "per_process"
     cgroup_unit: str | None = None
+    # Set when the lab usage scan could not account for every entry (an
+    # unreadable directory or a special file).  The run is killed and the
+    # condition is reported; callers must fail closed rather than treat the
+    # unmeasurable bytes as zero.
+    audit_failure: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -131,6 +146,7 @@ class RunResult:
             "limit_hit": self.limit_hit,
             "aggregate_containment": self.aggregate_containment,
             "cgroup_unit": self.cgroup_unit,
+            "audit_failure": self.audit_failure,
         }
 
 
@@ -420,23 +436,45 @@ def _release_scope(unit: str | None) -> None:
 # ---------------------------------------------------------------------- disk
 
 def disk_usage_bytes(path: Path) -> int:
-    """Cheap recursive byte count (no symlink following, best effort)."""
+    """Recursive byte count that fails closed instead of under-reporting.
+
+    Symlinks are never followed (they cannot retain bytes inside the lab).
+    Any *unreadable* directory or entry that cannot be classified raises
+    :class:`DiskAuditError`: silently skipping it would let a model hide
+    retained data from the write budget.  Entries that vanish mid-scan
+    (``FileNotFoundError``) are normal races and are ignored -- they retained
+    nothing.  ``PermissionError`` and every other ``OSError`` are failures.
+    """
     total = 0
     stack = [os.fspath(path)]
     while stack:
         current = stack.pop()
         try:
-            with os.scandir(current) as entries:
-                for entry in entries:
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            stack.append(entry.path)
-                        elif entry.is_file(follow_symlinks=False):
-                            total += entry.stat(follow_symlinks=False).st_size
-                    except OSError:
-                        continue
-        except OSError:
+            entries = list(os.scandir(current))
+        except FileNotFoundError:
             continue
+        except OSError as exc:
+            raise DiskAuditError(
+                f"cannot read directory {current!r}: {exc}") from exc
+        for entry in entries:
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise DiskAuditError(
+                    f"cannot stat {entry.path!r}: {exc}") from exc
+            if stat.S_ISLNK(info.st_mode):
+                continue  # never follow; the target is outside the scan root
+            if stat.S_ISDIR(info.st_mode):
+                stack.append(entry.path)
+            elif stat.S_ISREG(info.st_mode):
+                total += info.st_size
+            else:
+                # FIFO/socket/device/etc: unaccountable and not allowed.
+                raise DiskAuditError(
+                    f"special file {entry.path!r} cannot be accounted for "
+                    f"(mode {stat.S_IFMT(info.st_mode):#o})")
     return total
 
 
@@ -488,6 +526,32 @@ def _format_bytes(value: int) -> str:
     if value and value % MIB == 0:
         return f"{value // MIB} MiB"
     return f"{value} bytes"
+
+
+# Growth is sampled at this interval by default.  The old 0.5 s cadence let a
+# fast multi-file writer overshoot the remaining session budget several-fold
+# before the post-exit check noticed.  Even at 50 ms a writer that finishes
+# inside the first interval is only seen post-exit, so the default is tighter
+# (10 ms); it is still detection, not a kernel-enforced aggregate quota.
+# Residual bound: overshoot is at most roughly one in-flight write/file-close
+# step plus (write rate x interval) -- a single 40 MiB write that lands between
+# samples is not preventable without a filesystem quota.  Configurable via
+# ``sandbox.disk_poll_s``.
+DEFAULT_DISK_POLL_S = 0.01
+_MIN_DISK_POLL_S = 0.005
+_MAX_DISK_POLL_S = 5.0
+
+
+def _disk_poll_seconds(cfg: dict[str, Any]) -> float:
+    """Resolve the growth-sampling interval, rejecting non-finite values."""
+    raw = cfg.get("disk_poll_s", DEFAULT_DISK_POLL_S)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_DISK_POLL_S
+    if not math.isfinite(value) or value <= 0:
+        return DEFAULT_DISK_POLL_S
+    return min(max(value, _MIN_DISK_POLL_S), _MAX_DISK_POLL_S)
 
 
 # ------------------------------------------------------------------- classify
@@ -589,6 +653,33 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
     output_cap = int(cfg.get("output_bytes", 10 * 1024 * 1024))
     started = time.monotonic()
 
+    disk_budget = _disk_budget_bytes(cfg)
+    disk_poll_s = _disk_poll_seconds(cfg)
+    disk_exceeded = False
+    audit_failure: str | None = None
+    # Fail closed before spawning (and before any capture directory is
+    # created) if the baseline itself is unmeasurable: an unreadable directory
+    # or special file could hide already-retained bytes.
+    disk_baseline = disk_usage_bytes(lab) if disk_budget is not None else 0
+
+    def _sample_disk() -> bool:
+        """Sample growth, turning an accounting failure into a containment hit.
+
+        Returns ``True`` when the run must be stopped (growth or audit
+        failure).  ``disk_exceeded`` is set for both so existing termination
+        and classification paths apply.
+        """
+        nonlocal disk_exceeded, audit_failure
+        if disk_exceeded:
+            return True
+        try:
+            if _disk_over_budget(lab, disk_baseline, disk_budget):
+                disk_exceeded = True
+        except DiskAuditError as exc:
+            audit_failure = str(exc)
+            disk_exceeded = True
+        return disk_exceeded
+
     # Capture into a harness-private directory that the sandboxed child cannot
     # reach or write.  A caller-supplied ``stdout_path`` is only a mirror
     # destination written after the run; it is never opened for capture, so a
@@ -612,10 +703,6 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
     tmp_out = Path(out_name)
     err_path = Path(err_name)
 
-    disk_budget = _disk_budget_bytes(cfg)
-    disk_baseline = disk_usage_bytes(lab) if disk_budget is not None else 0
-    disk_exceeded = False
-
     child_env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp"}
     # systemd-run needs the user bus to create the transient scope.  These are
     # consumed by the systemd-run client (outside the sandbox); bwrap clears
@@ -635,23 +722,23 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
             argv, stdout=out_fd, stderr=err_fd, stdin=subprocess.DEVNULL,
             start_new_session=True, env=child_env,
         )
-        while True:
+        # First post-spawn opportunity: sample before sleeping, so growth that
+        # raced the spawn is seen immediately.
+        _sample_disk()
+        while not disk_exceeded:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
                 break
             try:
-                exit_code = proc.wait(timeout=min(0.5, remaining))
+                exit_code = proc.wait(timeout=min(disk_poll_s, remaining))
                 break
             except subprocess.TimeoutExpired:
-                if _disk_over_budget(lab, disk_baseline, disk_budget):
-                    disk_exceeded = True
-                    break
+                _sample_disk()
         # Post-exit sample: a fast writer (or a writer that finishes between
-        # 0.5 s polls) would otherwise exit before the sampler ever sees the
-        # growth.  Lab outputs are never deleted; the overshoot is reported.
-        if not disk_exceeded and _disk_over_budget(lab, disk_baseline, disk_budget):
-            disk_exceeded = True
+        # polls) would otherwise exit before the sampler ever sees the growth.
+        # Lab outputs are never deleted; the overshoot is reported.
+        _sample_disk()
         if timed_out or disk_exceeded:
             _terminate(proc, unit)
             exit_code = proc.wait(timeout=10)
@@ -672,8 +759,7 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
     finally:
         # The same post-exit sample also covers cleanup paths (exceptions,
         # defensive truncation): a quick writer must be reported, not hidden.
-        if not disk_exceeded and _disk_over_budget(lab, disk_baseline, disk_budget):
-            disk_exceeded = True
+        _sample_disk()
         if proc is not None and proc.poll() is None:
             # Defensive: never leave a live child behind.
             _terminate(proc, unit)
@@ -722,14 +808,18 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
     hit = _classify(exit_code, timed_out=timed_out, disk_exceeded=disk_exceeded,
                     cgroup_result=cgroup_result, stdout=stdout, stderr=stderr)
     if hit:
-        detail = {
-            "wall_timeout": f"wall-clock timeout after {limit:g}s",
-            "memory": f"memory limit {limits['memory_mib']} MiB exceeded",
-            "cpu": f"CPU time limit {limits['cpu_seconds']}s exceeded",
-            "tasks": f"process limit {limits['tasks']} exceeded",
-            "disk": (f"disk growth budget {_format_bytes(disk_budget)} "
-                     "exceeded"),
-        }.get(hit, hit)
+        if audit_failure:
+            detail = ("disk accounting failed closed (unreadable directory or "
+                      f"special file): {audit_failure}")
+        else:
+            detail = {
+                "wall_timeout": f"wall-clock timeout after {limit:g}s",
+                "memory": f"memory limit {limits['memory_mib']} MiB exceeded",
+                "cpu": f"CPU time limit {limits['cpu_seconds']}s exceeded",
+                "tasks": f"process limit {limits['tasks']} exceeded",
+                "disk": (f"disk growth budget {_format_bytes(disk_budget)} "
+                         "exceeded"),
+            }.get(hit, hit)
         message = f"gochu sandbox: run terminated by {detail}"
         logger.error("%s (exit_code=%s, wall=%.2fs)", message, exit_code, wall)
         stderr = (stderr + "\n" + message + "\n")[-min(output_cap, 1024 * 1024):]
@@ -737,7 +827,7 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
     return RunResult(exit_code, stdout, stderr, wall, timed_out,
                      out_trunc or err_trunc, argv, limits=limits, limit_hit=hit,
                      aggregate_containment=aggregate_containment,
-                     cgroup_unit=unit)
+                     cgroup_unit=unit, audit_failure=audit_failure)
 
 
 def _terminate(proc: subprocess.Popen[bytes], unit: str | None) -> None:
