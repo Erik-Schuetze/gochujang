@@ -14,7 +14,13 @@ from helpers import REPO, make_paths
 from gochu.backend import BackendError, ChatResult, MockBackend, ToolCall
 from gochu.config import load as load_config
 from gochu.db import Store
-from gochu.loop import SessionRunner, record_missing_checkpoint
+from gochu.loop import (
+    BRIEF_OBSERVATIONS_PER_SOURCE,
+    SessionRunner,
+    _meaningful_observation_ids,
+    _select_brief_observations,
+    record_missing_checkpoint,
+)
 from gochu.mock_session import demo_responses
 from gochu.server import ServerManager, proc_start_ticks
 from gochu.tools import SessionTools
@@ -820,6 +826,199 @@ class PromptPolicyTests(unittest.TestCase):
         names = [schema["function"]["name"] for schema in tool_schemas()]
         for token in ("approv", "authoriz", "permission", "confirm"):
             self.assertEqual([n for n in names if token in n.lower()], [], token)
+
+
+class WanderFreshContextTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paths = make_paths(self.tmp.name)
+        self.cfg = load_config(self.paths)
+        self.store = Store(self.paths)
+        self.store.migrate()
+        self.registry = build_registry(self.paths, self.cfg)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_wander_starts_fresh_but_keeps_deliberate_retrieval(self):
+        prior = self.store.create_session(
+            mode="open", trigger="test", config_json="{}", model_meta_json="{}",
+            budget_json="{}")
+        self.store.add_episode(session_id=prior, title="PRIOR-EPISODE-MARKER",
+                               summary="PRIOR-CHECKPOINT-DIGEST")
+        qid = self.store.add_question(session_id=prior,
+                                      text="PRIOR-QUESTION-MARKER")
+        self.store.add_theory(session_id=prior, question_id=qid,
+                              statement="PRIOR-THEORY-MARKER")
+        self.store.add_prediction(
+            session_id=prior,
+            target={"kind": "observation", "world": "local", "action": "observe",
+                    "params": {"i": 1}, "feature": "x"},
+            expected={"kind": "numeric", "value": 1.0})
+        self.store.add_note(session_id=prior, text="PRIOR-NOTE-MARKER")
+        self.store.add_observation(
+            session_id=prior, world="local", action="observe",
+            action_json={"i": 0}, content="PRIOR-OBSERVATION-MARKER",
+            features={}, source="test", trust="harness")
+
+        self.registry.worlds["discover"] = FakeDiscoveryWorld(
+            content="FRESH-DISCOVERY-SAMPLE")
+        backend = MockBackend([
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "done"}}]}])
+        runner = SessionRunner(paths=self.paths, cfg=self.cfg, store=self.store,
+                               backend=backend, registry=self.registry,
+                               mode="wander", trigger="test")
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+
+        transcript = " ".join(
+            str(m.get("content") or "") for m in backend.calls[0]["messages"])
+        for marker in ("PRIOR-EPISODE-MARKER", "PRIOR-CHECKPOINT-DIGEST",
+                       "PRIOR-QUESTION-MARKER", "PRIOR-THEORY-MARKER",
+                       "PRIOR-NOTE-MARKER", "PRIOR-OBSERVATION-MARKER",
+                       "PRIOR-PREDICTION-MARKER", "# Restored state",
+                       "## Recent observations", "## Unresolved predictions"):
+            self.assertNotIn(marker, transcript)
+        self.assertIn("FRESH-DISCOVERY-SAMPLE", transcript)
+        self.assertIn("Independent context", transcript)
+
+        # Deliberate retrieval remains available even though the context is fresh.
+        tool_names = {schema["function"]["name"]
+                      for schema in backend.calls[0]["tools"]}
+        for name in ("memory_search", "fs_read", "fs_list", "web_search",
+                     "web_fetch", "discover"):
+            self.assertIn(name, tool_names)
+
+        # The effective context policy is recorded on the existing session row.
+        session = self.store.get_session(result["session_id"])
+        config = json.loads(session["config_json"])
+        self.assertEqual(config["mode"], "wander")
+        self.assertEqual(config["context"]["kind"], "wander_fresh")
+        self.assertFalse(config["context"]["prior_agenda"])
+        self.assertFalse(config["context"]["observation_export"])
+        self.assertTrue(config["context"]["retrieval_tools"])
+
+
+class BriefCompactionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paths = make_paths(self.tmp.name)
+        self.cfg = load_config(self.paths)
+        self.store = Store(self.paths)
+        self.store.migrate()
+        self.registry = build_registry(self.paths, self.cfg)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _run_open(self):
+        backend = MockBackend([
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "done"}}]}])
+        runner = SessionRunner(paths=self.paths, cfg=self.cfg, store=self.store,
+                               backend=backend, registry=self.registry,
+                               mode="open", trigger="test")
+        result = runner.run()
+        return backend.calls[0]["messages"][1]["content"], result
+
+    def _prior_session(self):
+        return self.store.create_session(
+            mode="open", trigger="test", config_json="{}", model_meta_json="{}",
+            budget_json="{}")
+
+    def test_high_volume_source_is_capped_but_full_records_survive(self):
+        prior = self._prior_session()
+        source = "https://bulk.example/feed"
+        long_text = "bulk item 00 " + "z" * 1200
+        long_id = self.store.add_observation(
+            session_id=prior, world="local", action="observe",
+            action_json={"i": 0}, content=long_text, features={},
+            source=source, trust="harness")
+        for i in range(1, 30):
+            self.store.add_observation(
+                session_id=prior, world="local", action="observe",
+                action_json={"i": i}, content=f"bulk item {i:02d}", features={},
+                source=source, trust="harness")
+
+        brief, result = self._run_open()
+        # One source cannot monopolize the brief.
+        self.assertLessEqual(brief.count("bulk item"),
+                             BRIEF_OBSERVATIONS_PER_SOURCE)
+        self.assertIn("showing", brief)
+        self.assertIn("/lab/in/observations.json", brief)
+        # Full records remain in the export, including long content.
+        export = json.loads((self.paths.lab_in / "observations.json").read_text())
+        by_id = {row["id"]: row for row in export["observations"]}
+        self.assertEqual(by_id[long_id]["content"], long_text)
+        self.assertEqual(
+            sum(1 for row in export["observations"]
+                if row["content"].startswith("bulk item")), 30)
+        config = json.loads(self.store.get_session(result["session_id"])["config_json"])
+        self.assertEqual(config["context"]["kind"], "restored_brief")
+
+    def test_linked_observations_survive_volume_pressure(self):
+        prior = self._prior_session()
+        source = "https://bulk.example/feed"
+        linked = self.store.add_observation(
+            session_id=prior, world="local", action="observe",
+            action_json={"i": 1}, content="INVESTIGATION-LINKED-MARKER",
+            features={}, source=source, trust="harness")
+        self.store.add_question(session_id=prior, text="linked question",
+                                origin={"observation_ids": [linked]})
+
+        artifact_obs = self.store.add_observation(
+            session_id=prior, world="local", action="observe",
+            action_json={"i": 2}, content="ARTIFACT-LINKED-MARKER",
+            features={}, source=source, trust="harness")
+        self.store.add_artifact(
+            session_id=None, name="result.json",
+            path="lab/artifacts/x/result.json", hash=None, size=1, kind="file",
+            manifest={"observation_ids": [artifact_obs]})
+
+        surprise_obs = self.store.add_observation(
+            session_id=prior, world="local", action="observe",
+            action_json={"i": 7}, content="SURPRISE-LINKED-MARKER",
+            features={}, source=source, trust="harness")
+        pid = self.store.add_prediction(
+            session_id=prior,
+            target={"kind": "observation", "world": "local", "action": "observe",
+                    "params": {"i": 7}, "feature": "x"},
+            expected={"kind": "numeric", "value": 1000.0}, tolerance=0.1)
+        self.store.resolve_prediction(pid, 0.0)  # a surprising miss
+
+        for i in range(10):
+            self.store.add_observation(
+                session_id=prior, world="local", action="observe",
+                action_json={"i": 100 + i}, content=f"bulk item {i:02d}",
+                features={}, source=source, trust="harness")
+
+        brief, _ = self._run_open()
+        for marker in ("INVESTIGATION-LINKED-MARKER", "ARTIFACT-LINKED-MARKER",
+                       "SURPRISE-LINKED-MARKER"):
+            self.assertIn(marker, brief)
+        self.assertLessEqual(brief.count("bulk item"),
+                             BRIEF_OBSERVATIONS_PER_SOURCE - 3)
+
+    def test_selection_is_deterministic(self):
+        prior = self._prior_session()
+        for i in range(10):
+            self.store.add_observation(
+                session_id=prior, world="local", action="observe",
+                action_json={"i": i}, content=f"item {i:02d}", features={},
+                source="https://bulk.example/feed", trust="harness")
+        runner = SessionRunner(paths=self.paths, cfg=self.cfg, store=self.store,
+                               backend=MockBackend(), registry=self.registry,
+                               mode="open", trigger="test")
+        rows = runner._brief_observation_rows()
+        meaningful = _meaningful_observation_ids(self.store, rows)
+        first = [row["id"] for row in _select_brief_observations(rows, meaningful)]
+        second = [row["id"] for row in _select_brief_observations(
+            list(rows), set(meaningful))]
+        third = [row["id"] for row in _select_brief_observations(
+            rows, _meaningful_observation_ids(self.store, rows))]
+        self.assertEqual(first, second)
+        self.assertEqual(first, third)
 
 
 class RecoveryTests(unittest.TestCase):
