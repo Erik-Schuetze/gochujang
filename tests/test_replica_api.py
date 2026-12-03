@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import shutil
@@ -329,6 +330,92 @@ class ReplicaApiTests(unittest.TestCase):
             status, health = _json(base, "/health")
             self.assertEqual(health["mode"], "live")
             self.assertNotIn("sync", health)
+
+
+class ReplicaKeepAliveTests(unittest.TestCase):
+    def test_keepalive_connection_repins_current_json_each_request(self) -> None:
+        """A reused HTTP/1.1 connection must not pin an old generation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, ids = _fixture(tmp)
+            fake = FakeIngest(Path(tmp) / "receiver").start()
+            server = None
+            thread = None
+            try:
+                first = _publish(paths, fake)
+                settings = load_settings(
+                    paths, host="127.0.0.1", port=0, token=TOKEN,
+                    mode="replica", replica_root=str(fake.root),
+                    log_requests=False)
+                server = create_server(settings)
+                thread = threading.Thread(target=server.serve_forever,
+                                          daemon=True)
+                thread.start()
+                connection = http.client.HTTPConnection(
+                    "127.0.0.1", server.server_address[1], timeout=5)
+
+                def get(path: str):
+                    connection.request(
+                        "GET", "/v1" + path,
+                        headers={"Authorization": f"Bearer {TOKEN}"})
+                    response = connection.getresponse()
+                    body = response.read()
+                    return response.status, json.loads(body)
+
+                try:
+                    status, sync = get("/sync")
+                    self.assertEqual(status, 200)
+                    self.assertEqual(sync["generation_id"], first.generation_id)
+                    socket_object = connection.sock
+                    self.assertIsNotNone(socket_object)
+
+                    # Activate a second generation while the connection stays open.
+                    store = Store(paths)
+                    store.migrate()
+                    store.add_note(session_id=ids["session"],
+                                   text="second generation note")
+                    second_path = (paths.lab_artifacts / "EXP-test"
+                                   / "result2.json")
+                    second_path.write_bytes(b'{"mae": 0.02}\n')
+                    second_artifact = store.add_artifact(
+                        session_id=ids["session"], name="result2.json",
+                        path=str(second_path.relative_to(paths.root)),
+                        hash=util.sha256_file(second_path),
+                        size=second_path.stat().st_size,
+                        kind="experiment_output")
+                    store.close()
+                    second = _publish(paths, fake)
+                    self.assertNotEqual(second.generation_id,
+                                        first.generation_id)
+
+                    status, sync = get("/sync")
+                    self.assertEqual(status, 200)
+                    self.assertEqual(sync["generation_id"], second.generation_id)
+                    # Same persistent connection, not a reconnect.
+                    self.assertIs(connection.sock, socket_object)
+
+                    # One request pins one generation across DB-derived counts
+                    # and sync metadata.
+                    status, current = get("/current")
+                    self.assertEqual(status, 200)
+                    self.assertEqual(current["sync"]["generation_id"],
+                                     second.generation_id)
+                    self.assertEqual(current["counts"]["artifacts"], 2)
+                    self.assertEqual(current["counts"]["notes"], 1)
+
+                    status, artifacts = get("/artifacts")
+                    self.assertEqual(status, 200)
+                    self.assertEqual(artifacts["pagination"]["total"], 2)
+                    self.assertIn(second_artifact,
+                                  {item["id"] for item in artifacts["items"]})
+                finally:
+                    connection.close()
+            finally:
+                if server is not None:
+                    server.shutdown()
+                    server.server_close()
+                if thread is not None:
+                    thread.join(5)
+                fake.stop()
 
 
 @unittest.skipUnless((REPO / "state" / "gochu.db").exists(),

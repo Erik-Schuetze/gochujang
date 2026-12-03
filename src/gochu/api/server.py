@@ -164,6 +164,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._status_code = 500
         self._headers_sent = False
         self._want_pretty = False
+        # BaseHTTPRequestHandler instances are reused for keep-alive requests.
+        # current.json must be read once per *request*, not once per connection.
+        self.__dict__.pop("_replica_pin", None)
+        self.__dict__.pop("_replica_error", None)
         try:
             self._dispatch(method)
         except ApiError as exc:
