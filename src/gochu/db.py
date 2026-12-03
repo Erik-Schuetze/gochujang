@@ -11,6 +11,7 @@ import json
 import re
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 from urllib.parse import urlsplit
@@ -48,6 +49,14 @@ _ADDITIVE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("server_json", "TEXT"),
         ("git_commit", "TEXT"),
         ("overrides_json", "TEXT"),
+    ),
+    "predictions": (
+        ("target_key", "TEXT"),
+        ("context_json", "TEXT"),
+        ("resolved_by_kind", "TEXT"),
+        ("resolved_by_id", "TEXT"),
+        ("resolved_session_id", "TEXT"),
+        ("resolution_note", "TEXT"),
     ),
 }
 
@@ -193,6 +202,8 @@ CREATE TABLE IF NOT EXISTS predictions (
     question_id TEXT,
     target_json TEXT NOT NULL,
     expected_json TEXT NOT NULL,
+    target_key TEXT,
+    context_json TEXT,
     probability REAL,
     tolerance REAL,
     error_kind TEXT,
@@ -200,6 +211,10 @@ CREATE TABLE IF NOT EXISTS predictions (
     brier REAL,
     resolved INTEGER NOT NULL DEFAULT 0,
     resolved_at TEXT,
+    resolved_by_kind TEXT,
+    resolved_by_id TEXT,
+    resolved_session_id TEXT,
+    resolution_note TEXT,
     is_heldout INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
@@ -406,6 +421,49 @@ def serialize_observation(row: dict[str, Any]) -> dict[str, Any]:
     if "features_json" in out:
         out["features"] = util.loads(out.get("features_json"), {})
     return out
+
+
+def _parse_iso(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def derive_prediction_context(target: Any, context: Any = None) -> dict[str, Any]:
+    """Derive the identity fields a prediction is registered against.
+
+    An explicit ``context`` dict always wins.  Otherwise observation targets
+    contribute world/action/params and experiment targets contribute
+    experiment_id.  Value selectors (``feature``/``metric``) are not identity.
+    """
+    if context is not None:
+        if not isinstance(context, dict):
+            raise ValueError("prediction context must be a dict")
+        return dict(context)
+    if not isinstance(target, dict):
+        return {}
+    kind = target.get("kind")
+    if kind == "observation":
+        out = {key: target[key] for key in ("world", "action", "params")
+               if target.get(key) is not None}
+        return out
+    if kind == "experiment":
+        out = {}
+        if target.get("experiment_id") is not None:
+            out["experiment_id"] = target["experiment_id"]
+        return out
+    return {}
+
+
+def _context_value_matches(expected: Any, actual: Any) -> bool:
+    if isinstance(expected, bool) or isinstance(actual, bool):
+        return expected is actual
+    if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
+        return float(expected) == float(actual)
+    return expected == actual
 
 
 class Store:
@@ -990,62 +1048,216 @@ class Store:
     def add_prediction(self, *, session_id: str | None, target: Any, expected: Any,
                        theory_id: str | None = None, question_id: str | None = None,
                        probability: float | None = None, tolerance: float | None = None,
-                       is_heldout: bool = False) -> str:
+                       is_heldout: bool = False, target_key: str | None = None,
+                       context: Any = None) -> str:
+        """Register a prediction.
+
+        ``context`` (or a value derived from ``target``) becomes the identity
+        used by :meth:`match_prediction`; ``target_key`` defaults to a
+        canonical JSON encoding of that context.
+        """
         pid = util.new_id("P")
+        derived_context = derive_prediction_context(target, context)
+        key = target_key if target_key is not None else util.dumps(derived_context)
         with self.tx() as c:
             c.execute(
                 "INSERT INTO predictions(id,session_id,theory_id,question_id,target_json,"
-                "expected_json,probability,tolerance,is_heldout,created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "expected_json,target_key,context_json,probability,tolerance,is_heldout,"
+                "created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (pid, session_id, theory_id, question_id, util.dumps(target),
-                 util.dumps(expected), probability, tolerance, int(is_heldout), _now()),
+                 util.dumps(expected), key, util.dumps(derived_context), probability,
+                 tolerance, int(is_heldout), _now()),
             )
         return pid
 
-    def resolve_prediction(self, pid: str, observed: Any) -> dict[str, Any]:
-        pred = self.one("SELECT * FROM predictions WHERE id=?", (pid,))
-        if pred is None:
-            raise KeyError(pid)
-        expected = util.loads(pred["expected_json"], {})
-        tolerance = pred["tolerance"]
-        error_value: float | None
-        brier: float | None = None
-        kind = expected.get("kind", "numeric")
-        if kind == "numeric":
-            try:
-                err = abs(float(expected["value"]) - float(observed))
-            except (TypeError, ValueError, KeyError):
-                err = None
-            error_value = err
-            success = err is not None and (tolerance is None or err <= float(tolerance))
-            error_kind = "mae"
-        elif kind == "categorical":
-            err = 0.0 if str(expected.get("value")) == str(observed) else 1.0
-            error_value = err
-            success = err == 0.0
-            error_kind = "categorical"
-        elif kind == "probability":
-            p = float(expected.get("p", pred["probability"] or 0.5))
-            outcome = 1.0 if bool(observed) else 0.0
-            brier = (p - outcome) ** 2
-            error_value = brier
-            success = (p >= 0.5) == bool(observed)
-            error_kind = "brier"
-        else:
-            error_value = None
-            brier = None
-            success = False
-            error_kind = "unknown"
+    # ------------------------------------------------- prediction resolution
+    def _load_evidence(self, conn: sqlite3.Connection, kind: str,
+                       evidence_id: str) -> dict[str, Any]:
+        table = {"observation": "observations",
+                 "experiment_run": "experiment_runs"}.get(kind)
+        if table is None:
+            raise ValueError(f"unsupported evidence kind {kind!r}")
+        row = conn.execute(f"SELECT * FROM {table} WHERE id=?", (evidence_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"unknown {kind} {evidence_id!r}")
+        return dict(row)
+
+    def _evidence_timestamp(self, kind: str, evidence: dict[str, Any]) -> Any:
+        if kind == "observation":
+            return evidence.get("created_at")
+        return (evidence.get("ended_at") or evidence.get("started_at")
+                or evidence.get("created_at"))
+
+    def _evidence_session_id(self, conn: sqlite3.Connection, kind: str,
+                             evidence: dict[str, Any]) -> str | None:
+        if kind == "observation":
+            return evidence.get("session_id")
+        exp = conn.execute(
+            "SELECT session_id FROM experiments WHERE id=?",
+            (evidence.get("experiment_id"),)).fetchone()
+        return exp["session_id"] if exp is not None else None
+
+    def _evidence_context(self, conn: sqlite3.Connection, kind: str,
+                          evidence: dict[str, Any],
+                          wanted: Iterable[str]) -> dict[str, Any]:
+        if kind == "observation":
+            context: dict[str, Any] = {
+                "world": evidence.get("world"),
+                "action": evidence.get("action"),
+                "params": util.loads(evidence.get("action_json"), {}),
+            }
+            features = util.loads(evidence.get("features_json"), {}) or {}
+            for name in wanted:
+                if name not in context and isinstance(features, dict) and name in features:
+                    context[name] = features[name]
+            return context
+        context = {"experiment_id": evidence.get("experiment_id")}
+        if evidence.get("seed") is not None:
+            context["seed"] = evidence["seed"]
+        if evidence.get("env_hash"):
+            context["env_hash"] = evidence["env_hash"]
+        metrics = util.loads(evidence.get("metrics_json"), {}) or {}
+        if isinstance(metrics, dict):
+            for name in wanted:
+                if name not in context and name in metrics:
+                    context[name] = metrics[name]
+        exp = conn.execute("SELECT * FROM experiments WHERE id=?",
+                           (evidence.get("experiment_id"),)).fetchone()
+        if exp is not None:
+            exp = dict(exp)
+            for name in wanted:
+                if name not in context and exp.get(name) is not None:
+                    context[name] = exp[name]
+        return context
+
+    def _check_prediction_context(self, conn: sqlite3.Connection,
+                                  pred: dict[str, Any], kind: str,
+                                  evidence: dict[str, Any]) -> None:
+        registered = util.loads(pred.get("context_json"), {})
+        if not isinstance(registered, dict) or not registered:
+            return
+        actual = self._evidence_context(conn, kind, evidence, registered.keys())
+        for name, expected in registered.items():
+            if name not in actual:
+                raise ValueError(
+                    f"prediction {pred['id']!r} context mismatch: evidence has no "
+                    f"{name!r} (registered {expected!r})")
+            if not _context_value_matches(expected, actual[name]):
+                raise ValueError(
+                    f"prediction {pred['id']!r} context mismatch for {name!r}: "
+                    f"registered {expected!r}, evidence {actual[name]!r}")
+
+    def _check_prediction_time(self, pred: dict[str, Any], kind: str,
+                               evidence: dict[str, Any]) -> None:
+        predicted_at = _parse_iso(pred.get("created_at"))
+        evidence_at = _parse_iso(self._evidence_timestamp(kind, evidence))
+        if predicted_at is not None and evidence_at is not None:
+            if evidence_at < predicted_at:
+                raise ValueError(
+                    f"prediction {pred['id']!r} was registered at "
+                    f"{pred.get('created_at')}; evidence {evidence.get('id')!r} "
+                    f"predates it ({self._evidence_timestamp(kind, evidence)})")
+
+    def _evidence_observed(self, pred: dict[str, Any], kind: str,
+                           evidence: dict[str, Any]) -> Any:
+        target = util.loads(pred.get("target_json"), {})
+        if kind == "observation":
+            feature = target.get("feature") if isinstance(target, dict) else None
+            if not feature:
+                raise ValueError(
+                    "observation auto-match requires target.feature to select a value")
+            features = util.loads(evidence.get("features_json"), {}) or {}
+            if not isinstance(features, dict) or feature not in features:
+                raise ValueError(
+                    f"observation {evidence.get('id')!r} has no feature {feature!r}")
+            return features[feature]
+        metric = target.get("metric") if isinstance(target, dict) else None
+        if not metric:
+            raise ValueError(
+                "experiment-run auto-match requires target.metric to select a value")
+        metrics = util.loads(evidence.get("metrics_json"), {}) or {}
+        if not isinstance(metrics, dict) or metric not in metrics:
+            raise ValueError(
+                f"experiment run {evidence.get('id')!r} has no metric {metric!r}")
+        return metrics[metric]
+
+    def _resolve_prediction(self, pid: str, observed: Any, *,
+                            observation_id: str | None = None,
+                            experiment_run_id: str | None = None,
+                            resolved_by_session_id: str | None = None,
+                            resolved_at: str | None = None,
+                            note: str | None = None) -> dict[str, Any]:
+        if observation_id is not None and experiment_run_id is not None:
+            raise ValueError("provide at most one of observation_id or experiment_run_id")
+        kind: str | None = None
+        evidence_id: str | None = None
+        if observation_id is not None:
+            kind, evidence_id = "observation", str(observation_id)
+        elif experiment_run_id is not None:
+            kind, evidence_id = "experiment_run", str(experiment_run_id)
         with self.tx() as c:
+            row = c.execute("SELECT * FROM predictions WHERE id=?", (pid,)).fetchone()
+            if row is None:
+                raise KeyError(pid)
+            pred = dict(row)
+            if pred.get("resolved"):
+                raise ValueError(
+                    f"prediction {pid!r} is already resolved at "
+                    f"{pred.get('resolved_at')}; resolution is immutable")
+            evidence: dict[str, Any] | None = None
+            if kind is not None and evidence_id is not None:
+                evidence = self._load_evidence(c, kind, evidence_id)
+                self._check_prediction_time(pred, kind, evidence)
+                self._check_prediction_context(c, pred, kind, evidence)
+                if resolved_by_session_id is None:
+                    resolved_by_session_id = self._evidence_session_id(
+                        c, kind, evidence)
+                if observed is None:
+                    observed = self._evidence_observed(pred, kind, evidence)
+            expected = util.loads(pred["expected_json"], {})
+            tolerance = pred["tolerance"]
+            error_value: float | None
+            brier: float | None = None
+            error_kind = expected.get("kind", "numeric")
+            if error_kind == "numeric":
+                try:
+                    err = abs(float(expected["value"]) - float(observed))
+                except (TypeError, ValueError, KeyError):
+                    err = None
+                error_value = err
+                success = err is not None and (tolerance is None
+                                               or err <= float(tolerance))
+                error_kind = "mae"
+            elif error_kind == "categorical":
+                err = 0.0 if str(expected.get("value")) == str(observed) else 1.0
+                error_value = err
+                success = err == 0.0
+                error_kind = "categorical"
+            elif error_kind == "probability":
+                p = float(expected.get("p", pred["probability"] or 0.5))
+                outcome = 1.0 if bool(observed) else 0.0
+                brier = (p - outcome) ** 2
+                error_value = brier
+                success = (p >= 0.5) == bool(observed)
+                error_kind = "brier"
+            else:
+                error_value = None
+                brier = None
+                success = False
+                error_kind = "unknown"
+            finished_at = resolved_at or _now()
             c.execute(
-                "UPDATE predictions SET resolved=1,resolved_at=?,error_kind=?,error_value=?,"
-                "brier=? WHERE id=?",
-                (_now(), error_kind, error_value, brier, pid),
+                "UPDATE predictions SET resolved=1,resolved_at=?,error_kind=?,"
+                "error_value=?,brier=?,resolved_by_kind=?,resolved_by_id=?,"
+                "resolved_session_id=?,resolution_note=? WHERE id=?",
+                (finished_at, error_kind, error_value, brier, kind, evidence_id,
+                 resolved_by_session_id, note, pid),
             )
             if not success:
                 c.execute(
                     "INSERT INTO surprises(id,session_id,prediction_id,expected_json,"
-                    "observed_json,error_value,classification,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                    "observed_json,error_value,classification,created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
                     (util.new_id("SUP"), pred["session_id"], pid, pred["expected_json"],
                      util.dumps(observed), error_value, "unknown", _now()),
                 )
@@ -1055,7 +1267,62 @@ class Store:
             "error_kind": error_kind,
             "error_value": error_value,
             "brier": brier,
+            "resolved_at": finished_at,
+            "resolved_by_kind": kind,
+            "resolved_by_id": evidence_id,
+            "resolved_session_id": resolved_by_session_id,
+            "resolution_note": note,
         }
+
+    def resolve_prediction(self, pid: str, observed: Any, *,
+                           observation_id: str | None = None,
+                           experiment_run_id: str | None = None,
+                           resolved_by_session_id: str | None = None,
+                           resolved_at: str | None = None,
+                           note: str | None = None) -> dict[str, Any]:
+        """Explicitly resolve a prediction once.
+
+        Supplying ``observation_id`` or ``experiment_run_id`` records the
+        evidence that resolved it and enforces temporal ordering and context
+        compatibility.  A already-resolved prediction raises ``ValueError``;
+        historical rows are never overwritten.
+        """
+        return self._resolve_prediction(
+            pid, observed, observation_id=observation_id,
+            experiment_run_id=experiment_run_id,
+            resolved_by_session_id=resolved_by_session_id,
+            resolved_at=resolved_at, note=note)
+
+    def match_prediction(self, prediction_id: str, *,
+                         observation_id: str | None = None,
+                         experiment_run_id: str | None = None,
+                         resolved_by_session_id: str | None = None,
+                         note: str | None = None) -> dict[str, Any]:
+        """Resolve a prediction against explicitly identified evidence.
+
+        Exactly one evidence id is required; this keeps matching deterministic
+        instead of guessing among several candidates.  Timestamp and context
+        checks from :meth:`resolve_prediction` apply.
+        """
+        if (observation_id is None) == (experiment_run_id is None):
+            raise ValueError(
+                "match_prediction requires exactly one of observation_id or "
+                "experiment_run_id")
+        pred = self.one("SELECT * FROM predictions WHERE id=?", (prediction_id,))
+        if pred is None:
+            raise KeyError(f"unknown prediction {prediction_id!r}")
+        target = util.loads(pred.get("target_json"), {})
+        target_kind = target.get("kind") if isinstance(target, dict) else None
+        if observation_id is not None and target_kind != "observation":
+            raise ValueError(
+                f"prediction {prediction_id!r} is not an observation prediction")
+        if experiment_run_id is not None and target_kind != "experiment":
+            raise ValueError(
+                f"prediction {prediction_id!r} is not an experiment prediction")
+        return self._resolve_prediction(
+            prediction_id, None, observation_id=observation_id,
+            experiment_run_id=experiment_run_id,
+            resolved_by_session_id=resolved_by_session_id, note=note)
 
     def unresolved_predictions(self, session_id: str | None = None) -> list[dict[str, Any]]:
         """Return unresolved predictions.
@@ -1135,13 +1402,16 @@ class Store:
             mode: str = "confirmatory", question_id: str | None = None,
             theory_id: str | None = None, probability: float | None = None,
             tolerance: float | None = None, is_heldout: bool = False,
-            experiment_id: str | None = None) -> dict[str, Any]:
+            experiment_id: str | None = None, target_key: str | None = None,
+            context: Any = None) -> dict[str, Any]:
         """Freeze a confirmatory experiment and pre-register its prediction.
 
         The experiment and prediction are inserted in one transaction.  When
         ``target`` is a dict without an ``experiment_id`` the generated id is
         injected before insertion, so the prediction can target metrics that
-        only exist after the experiment row is created.  Returns
+        only exist after the experiment row is created.  ``context`` (default:
+        the injected experiment id) is the identity used by
+        :meth:`match_prediction`.  Returns
         ``{"experiment_id": ..., "prediction_id": ...}``.
         """
         eid = experiment_id or util.new_id("EXP")
@@ -1149,6 +1419,8 @@ class Store:
         prediction_target = target
         if isinstance(target, dict) and not target.get("experiment_id"):
             prediction_target = {**target, "experiment_id": eid}
+        derived_context = derive_prediction_context(prediction_target, context)
+        key = target_key if target_key is not None else util.dumps(derived_context)
         with self.tx() as c:
             c.execute(
                 "INSERT INTO experiments(id,session_id,question_id,theory_id,prediction_id,"
@@ -1160,11 +1432,12 @@ class Store:
             )
             c.execute(
                 "INSERT INTO predictions(id,session_id,theory_id,question_id,target_json,"
-                "expected_json,probability,tolerance,is_heldout,created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "expected_json,target_key,context_json,probability,tolerance,is_heldout,"
+                "created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (pid, session_id, theory_id, question_id,
-                 util.dumps(prediction_target), util.dumps(expected), probability,
-                 tolerance, int(is_heldout), _now()),
+                 util.dumps(prediction_target), util.dumps(expected), key,
+                 util.dumps(derived_context), probability, tolerance,
+                 int(is_heldout), _now()),
             )
         return {"experiment_id": eid, "prediction_id": pid}
 
@@ -1174,7 +1447,8 @@ class Store:
 
         Both rows must exist.  The experiment records the prediction id and the
         prediction target gains ``experiment_id`` (a conflicting prior target
-        id is rejected rather than silently overwritten).
+        id is rejected rather than silently overwritten).  The prediction
+        context identity is updated in the same transaction.
         """
         with self.tx() as c:
             pred = c.execute(
@@ -1194,8 +1468,19 @@ class Store:
                     f"prediction {prediction_id!r} already targets experiment "
                     f"{existing!r}, not {experiment_id!r}")
             target["experiment_id"] = experiment_id
-            c.execute("UPDATE predictions SET target_json=? WHERE id=?",
-                      (util.dumps(target), prediction_id))
+            context = util.loads(pred["context_json"], {})
+            if not isinstance(context, dict):
+                context = {}
+            previous_context = util.dumps(context)
+            context["experiment_id"] = experiment_id
+            new_context = util.dumps(context)
+            target_key = pred["target_key"]
+            if target_key is None or target_key == previous_context:
+                target_key = new_context
+            c.execute(
+                "UPDATE predictions SET target_json=?,context_json=?,target_key=? "
+                "WHERE id=?",
+                (util.dumps(target), new_context, target_key, prediction_id))
             c.execute("UPDATE experiments SET prediction_id=? WHERE id=?",
                       (prediction_id, experiment_id))
         return {"prediction_id": prediction_id, "experiment_id": experiment_id}

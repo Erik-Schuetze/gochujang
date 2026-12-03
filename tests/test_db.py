@@ -152,6 +152,13 @@ class DbTests(unittest.TestCase):
                     required_evidence TEXT, estimated_cost REAL, expected_lp_json TEXT,
                     origin_json TEXT, mission_link TEXT, parent_id TEXT,
                     predicted_lp REAL, realized_lp REAL, created_at TEXT NOT NULL);
+                CREATE TABLE predictions (
+                    id TEXT PRIMARY KEY, session_id TEXT, theory_id TEXT,
+                    question_id TEXT, target_json TEXT NOT NULL,
+                    expected_json TEXT NOT NULL, probability REAL, tolerance REAL,
+                    error_kind TEXT, error_value REAL, brier REAL,
+                    resolved INTEGER NOT NULL DEFAULT 0, resolved_at TEXT,
+                    is_heldout INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
                 INSERT INTO schema_migrations(version, applied_at, note)
                     VALUES (1, '2026-01-01T00:00:00+00:00', 'initial M1 schema');
                 INSERT INTO sessions(id,started_at,status,trigger,created_at)
@@ -167,6 +174,11 @@ class DbTests(unittest.TestCase):
                             '2026-01-01T00:00:00+00:00');
                 INSERT INTO questions(id,text,created_at)
                     VALUES ('Q-old','legacy question','2026-01-01T00:00:00+00:00');
+                INSERT INTO predictions(id,session_id,target_json,expected_json,
+                    created_at)
+                    VALUES ('P-old','S-old','{"kind":"observation"}',
+                            '{"kind":"numeric","value":1.0}',
+                            '2026-01-01T00:00:00+00:00');
                 PRAGMA user_version=1;
             """)
             conn.commit()
@@ -191,6 +203,13 @@ class DbTests(unittest.TestCase):
             sess_cols = {r["name"] for r in store.all("PRAGMA table_info(sessions)")}
             self.assertTrue({"prompt_sha256", "config_sha256", "server_json",
                              "git_commit", "overrides_json"} <= sess_cols)
+            pred_cols = {r["name"] for r in store.all("PRAGMA table_info(predictions)")}
+            self.assertTrue({"target_key", "context_json", "resolved_by_kind",
+                             "resolved_by_id", "resolved_session_id",
+                             "resolution_note"} <= pred_cols)
+            self.assertEqual(
+                store.one("SELECT resolved FROM predictions WHERE id='P-old'")["resolved"],
+                0)
             versions = [r["version"] for r in store.all(
                 "SELECT version FROM schema_migrations ORDER BY version")]
             self.assertEqual(versions, [1, 2])
@@ -467,6 +486,9 @@ class DbTests(unittest.TestCase):
         target = util.loads(pred["target_json"], {})
         self.assertEqual(target["experiment_id"], eid)
         self.assertEqual(target["metric"], "mae")
+        self.assertEqual(util.loads(pred["context_json"], {}),
+                         {"experiment_id": eid})
+        self.assertEqual(pred["target_key"], util.dumps({"experiment_id": eid}))
         # Immediately resolvable.
         self.assertTrue(self.store.resolve_prediction(pid, 0.55)["success"])
         # Rollback: a non-serializable target fails after the experiment insert
@@ -494,9 +516,10 @@ class DbTests(unittest.TestCase):
         linked = self.store.link_prediction_to_experiment(pid, eid)
         self.assertEqual(linked, {"prediction_id": pid, "experiment_id": eid})
         self.assertEqual(self.store.get_experiment(eid)["prediction_id"], pid)
-        pred = self.store.one("SELECT target_json FROM predictions WHERE id=?",
-                              (pid,))
+        pred = self.store.one(
+            "SELECT target_json,context_json FROM predictions WHERE id=?", (pid,))
         self.assertEqual(util.loads(pred["target_json"], {})["experiment_id"], eid)
+        self.assertEqual(util.loads(pred["context_json"], {})["experiment_id"], eid)
         with self.assertRaises(KeyError):
             self.store.link_prediction_to_experiment("P-missing", eid)
         with self.assertRaises(KeyError):
@@ -506,6 +529,151 @@ class DbTests(unittest.TestCase):
             frozen_dir="lab/experiments/EXP-other", code_hash="hash")
         with self.assertRaises(ValueError):
             self.store.link_prediction_to_experiment(pid, other)
+
+    # ------------------------------------------- resolution integrity (v2)
+    def _observation_prediction(self, *, session_id=None, context=None,
+                                expected_value=1.0, tolerance=0.1):
+        return self.store.add_prediction(
+            session_id=session_id,
+            target={"kind": "observation", "world": "synthetic",
+                    "action": "probe", "params": {"x": 0.5}, "feature": "y1"},
+            expected={"kind": "numeric", "value": expected_value},
+            tolerance=tolerance, context=context)
+
+    def test_resolution_is_immutable_and_records_provenance(self):
+        session_a = self.store.create_session(
+            mode="open", trigger="cli", config_json="{}",
+            model_meta_json="{}", budget_json="{}")
+        session_b = self.store.create_session(
+            mode="open", trigger="cli", config_json="{}",
+            model_meta_json="{}", budget_json="{}")
+        pid = self._observation_prediction(session_id=session_a)
+        obs = self.store.add_observation(
+            session_id=session_b, world="synthetic", action="probe",
+            action_json={"x": 0.5}, content="evidence", features={"y1": 1.05})
+        out = self.store.resolve_prediction(
+            pid, 1.05, observation_id=obs, resolved_by_session_id=session_b,
+            note="cross-session verification")
+        self.assertTrue(out["success"])
+        self.assertEqual(out["resolved_by_kind"], "observation")
+        self.assertEqual(out["resolved_by_id"], obs)
+        self.assertEqual(out["resolved_session_id"], session_b)
+        self.assertEqual(out["resolution_note"], "cross-session verification")
+        row = self.store.one("SELECT * FROM predictions WHERE id=?", (pid,))
+        self.assertEqual(row["resolved"], 1)
+        self.assertEqual(row["resolved_by_kind"], "observation")
+        self.assertEqual(row["resolved_by_id"], obs)
+        self.assertEqual(row["resolved_session_id"], session_b)
+        self.assertEqual(row["resolution_note"], "cross-session verification")
+        self.assertIsNotNone(row["resolved_at"])
+        snapshot = dict(row)
+        # Immutable: explicit and auto-match paths both reject a second attempt
+        # and leave the historical row untouched.
+        with self.assertRaises(ValueError):
+            self.store.resolve_prediction(pid, 99.0)
+        with self.assertRaises(ValueError):
+            self.store.match_prediction(pid, observation_id=obs)
+        self.assertEqual(
+            self.store.one("SELECT * FROM predictions WHERE id=?", (pid,)),
+            snapshot)
+
+    def test_resolution_rejects_evidence_predating_prediction(self):
+        pid = self._observation_prediction()
+        obs = self.store.add_observation(
+            session_id=None, world="synthetic", action="probe",
+            action_json={"x": 0.5}, content="stale", features={"y1": 1.0})
+        self.store.connect().execute(
+            "UPDATE observations SET created_at=? WHERE id=?",
+            ("2000-01-01T00:00:00+00:00", obs))
+        with self.assertRaisesRegex(ValueError, "predates"):
+            self.store.resolve_prediction(pid, 1.0, observation_id=obs)
+        with self.assertRaisesRegex(ValueError, "predates"):
+            self.store.match_prediction(pid, observation_id=obs)
+        self.assertEqual(
+            self.store.one("SELECT resolved FROM predictions WHERE id=?",
+                           (pid,))["resolved"], 0)
+
+    def test_match_prediction_rejects_incompatible_context(self):
+        pid = self._observation_prediction(context={
+            "world": "synthetic", "action": "probe", "params": {"x": 0.5},
+            "instrument_version": "v2", "dataset_id": "D2",
+        })
+        stale_instrument = self.store.add_observation(
+            session_id=None, world="synthetic", action="probe",
+            action_json={"x": 0.5}, content="other instrument",
+            features={"y1": 1.0, "instrument_version": "v1",
+                      "dataset_id": "D2"})
+        with self.assertRaisesRegex(ValueError, "instrument_version"):
+            self.store.match_prediction(pid, observation_id=stale_instrument)
+        wrong_dataset = self.store.add_observation(
+            session_id=None, world="synthetic", action="probe",
+            action_json={"x": 0.5}, content="other dataset",
+            features={"y1": 1.0, "instrument_version": "v2",
+                      "dataset_id": "D9"})
+        with self.assertRaisesRegex(ValueError, "dataset_id"):
+            self.store.match_prediction(pid, observation_id=wrong_dataset)
+        self.assertEqual(
+            self.store.one("SELECT resolved FROM predictions WHERE id=?",
+                           (pid,))["resolved"], 0)
+
+    def test_match_prediction_requires_explicit_unambiguous_evidence(self):
+        pid = self._observation_prediction()
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            self.store.match_prediction(pid)
+        obs = self.store.add_observation(
+            session_id=None, world="synthetic", action="probe",
+            action_json={"x": 0.5}, content="evidence", features={"y1": 1.0})
+        eid = self.store.add_experiment(
+            session_id=None, title="x", entrypoint="run.py",
+            frozen_dir="lab/experiments/EXP-x", code_hash="h")
+        run = self.store.begin_run(
+            experiment_id=eid, intent_key="k", seed=1, env_hash="env",
+            stdout_path="o", stderr_path="e")
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            self.store.match_prediction(pid, observation_id=obs,
+                                        experiment_run_id=run)
+        with self.assertRaisesRegex(ValueError, "not an experiment"):
+            self.store.match_prediction(pid, experiment_run_id=run)
+
+    def test_match_prediction_auto_resolves_observation(self):
+        pid = self._observation_prediction()
+        session = self.store.create_session(
+            mode="open", trigger="cli", config_json="{}",
+            model_meta_json="{}", budget_json="{}")
+        obs = self.store.add_observation(
+            session_id=session, world="synthetic", action="probe",
+            action_json={"x": 0.5}, content="matching evidence",
+            features={"y1": 1.02})
+        out = self.store.match_prediction(
+            pid, observation_id=obs, resolved_by_session_id=session,
+            note="auto match")
+        self.assertTrue(out["success"])
+        self.assertAlmostEqual(out["error_value"], 0.02)
+        row = self.store.one("SELECT * FROM predictions WHERE id=?", (pid,))
+        self.assertEqual(row["resolved_by_kind"], "observation")
+        self.assertEqual(row["resolved_by_id"], obs)
+        self.assertEqual(row["resolved_session_id"], session)
+        self.assertEqual(row["resolution_note"], "auto match")
+
+    def test_match_prediction_auto_resolves_experiment_run(self):
+        eid = self.store.add_experiment(
+            session_id=None, title="lin", entrypoint="run.py",
+            frozen_dir="lab/experiments/EXP-run", code_hash="h")
+        pid = self.store.add_prediction(
+            session_id=None,
+            target={"kind": "experiment", "experiment_id": eid, "metric": "mae"},
+            expected={"kind": "numeric", "value": 0.5}, tolerance=0.1)
+        run = self.store.begin_run(
+            experiment_id=eid, intent_key="k", seed=7, env_hash="env-hash",
+            stdout_path="o", stderr_path="e")
+        self.store.finish_run(run, exit_code=0, metrics={"mae": 0.52},
+                              artifacts=[], wall_time=1.0)
+        out = self.store.match_prediction(pid, experiment_run_id=run)
+        self.assertTrue(out["success"])
+        self.assertEqual(out["resolved_by_kind"], "experiment_run")
+        self.assertEqual(out["resolved_by_id"], run)
+        row = self.store.one("SELECT * FROM predictions WHERE id=?", (pid,))
+        self.assertEqual(row["resolved_by_kind"], "experiment_run")
 
     def test_session_provenance_round_trip(self):
         sid = self.store.add_session(
