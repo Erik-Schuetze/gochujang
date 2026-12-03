@@ -566,28 +566,52 @@ The publisher exports only research data:
   PyPI), `Authorization: Basic`/`Bearer` headers, bearer tokens, URL userinfo,
   query-string tokens, and
   `api_key`/`token`/`password`/`secret`/`private_key` assignments.
+  The always-on high-confidence patterns are also applied to a POSIX-normalized
+  scan copy of every decoded form. Each absolute-path token has repeated
+  slashes collapsed, `.` segments removed, `..` segments resolved lexically
+  (never above the root), a trailing slash dropped and a trailing `-` backup
+  suffix stripped, and an NFC copy is scanned so canonically equivalent Unicode
+  usernames match. Thus `/etc//passwd`, `/etc/./passwd` and
+  `/etc/foo/../passwd` are equivalent to `/etc/passwd`, `/home//álice` is
+  equivalent to `/home/álice`, and `/etc/passwd-` is equivalent to
+  `/etc/passwd`. Broad URL-scoped prefix patterns are deliberately not applied
+  to the normalized copy, because normalizing a URL's host and path could turn
+  ordinary search-result text into a false positive.
   Broad absolute host-path patterns are not applied inside the contents of an
   `http(s)` URL (path or query): a search-result URL such as `?file=/tmp/x` is
-  normal URL text, not a host-path leak. A small high-confidence set aborts
+  normal URL text, not a host-path leak. A high-confidence set aborts
   even inside URL path/query text, because a real publication has no reason to
   carry these locations and the policy prefers flagging over publishing:
-  `/etc/passwd`, `/etc/shadow`, `/etc/hosts`, `/etc/group`; `/home/<user>`
-  and `/Users/<user>` (a user segment is required, so `?next=/home` and
-  `https://example.com/home/` still publish); `/root/`; `/proc/self` and
-  `/proc/<pid>/`; `/run/`; and `/var/lib/`. This deliberately flags an
-  ambiguous URL such as `https://example.com/home/alice`; ordinary search
-  results (Wikipedia `Foo_(bar)` paths, `?file=/tmp/x`, `/data/paper.pdf`,
-  `/opt/lookalike`, `?next=/home`) still publish.
+  `/etc/passwd` and `passwd-`, `/etc/shadow` and `shadow-`, `/etc/group` and
+  `group-`, `/etc/gshadow` and `gshadow-`, `/etc/sudoers`, `/etc/ssh/` and
+  `/etc/hosts`; `/home/<user>` and `/Users/<user>` (any non-slash,
+  non-whitespace user segment, including Unicode usernames; a user segment is
+  required, so `?next=/home` and `https://example.com/home/` still publish);
+  `/root/`; `/proc/<anything>` (including `cpuinfo`, `self` and numeric pids);
+  `/run/`; `/var/lib/`; and `/var/log/`. The user segment must contain at least
+  one non-delimiter character, so bare directory references and URL
+  punctuation do not match. This deliberately flags an ambiguous URL such as
+  `https://example.com/home/alice`; ordinary search results (Wikipedia
+  `Foo_(bar)` paths, `?file=/tmp/x`, `/data/paper.pdf`, `/opt/lookalike`,
+  `?next=/home`, `/etc/passwords`, `/etc/hostname`, `/procurement/`,
+  `/runway/`, `/variable/lib`) still publish.
   A URL span ends at every Unicode separator, format and control code point:
   categories `Zs`/`Zl`/`Zp` (including U+1680, U+2028/U+2029, U+202F, U+205F,
   U+3000), `Cf` (including U+00AD, U+061C, U+180E, U+200E/U+200F,
   U+202A-U+202E, U+2060-U+2064, U+2066-U+2069, U+200B/U+200C/U+200D, U+FEFF)
-  and `Cc` (C0/C1 controls and 0x7F), plus the variation-selector ranges
-  U+FE00-U+FE0F and U+E0100-U+E01EF. The check decodes UTF-8 code points and
-  classifies them by Unicode category instead of enumerating bytes, so a newly
-  added invisible code point cannot bypass it, while visible letters, numbers,
-  punctuation, symbols and non-variation marks inside a non-ASCII URL path are
-  never mistaken for terminators.
+  and `Cc` (C0/C1 controls and 0x7F), plus the default-ignorable and
+  invisible-modifier ranges U+00AD, U+034F, U+061C, U+115F-U+1160,
+  U+17B4-U+17B5, U+180B-U+180F, U+200B-U+200F, U+202A-U+202E,
+  U+2060-U+206F, U+3164, U+FE00-U+FE0F, U+FEFF, U+FFA0, U+FFF0-U+FFF8,
+  U+1BCA0-U+1BCA3, U+1D173-U+1D17A and U+E0000-U+E0FFF. The explicit ranges
+  cover invisible code points that fall in categories the category test would
+  otherwise treat as URL text (combining marks, Hangul fillers, variation
+  selectors, tag characters and unassigned specials). The check decodes UTF-8
+  code points and classifies them by Unicode category instead of enumerating
+  bytes, so a newly added invisible code point cannot bypass it, while visible
+  letters, numbers, punctuation, symbols, ordinary combining marks (for example
+  a decomposed `café`) and emoji inside a non-ASCII URL path are never mistaken
+  for terminators.
   `,`, `;` and `|` are valid URL bytes: they end a span only when a
   host-path-looking value follows before the next token boundary and no query
   or fragment marker precedes it. Thus `...x,/home/alice` still aborts while an
