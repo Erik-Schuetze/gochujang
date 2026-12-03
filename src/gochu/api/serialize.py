@@ -48,7 +48,12 @@ JSON_TEXT_COLUMNS: dict[str, Any] = {
     "parameters_json": None,
     "competing_json": None,
     "target_json": None,
+    "context_json": None,
     "expected_json": None,
+    "provenance_json": None,
+    "server_json": None,
+    "overrides_json": None,
+    "evidence_json": None,
     "criteria_json": None,
     "result_json": None,
     "metrics_json": None,
@@ -136,7 +141,7 @@ def serialize_row(resource: str, row: Any) -> dict[str, Any]:
     if resource == "sessions":
         # Harness configuration and backend metadata are not research data;
         # never let a future field leak an absolute path or secret-like key.
-        for key in ("config", "budget", "model_meta"):
+        for key in ("config", "budget", "model_meta", "server", "overrides"):
             if key in out:
                 out[key] = sanitize_public(out[key])
     if "started_at" in data and "ended_at" in data:
@@ -202,7 +207,8 @@ def sanitize_public(value: Any) -> Any:
             if low in _SECRET_KEYS or any(token in low for token in
                                           ("secret", "password", "credential", "api_token")):
                 continue
-            if low in _PATH_KEYS and isinstance(item, str):
+            if ((low in _PATH_KEYS or low.endswith("_path"))
+                    and isinstance(item, str)):
                 out[key] = Path(item).name
                 continue
             out[key] = sanitize_public(item)

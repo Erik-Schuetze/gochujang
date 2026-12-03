@@ -23,7 +23,8 @@ from gochu.sync.canonical import (canonical_bytes, canonical_text,
 from gochu.sync.config import (PublishConfigError, load_publish_settings,
                                parse_env_file)
 from gochu.sync.publisher import Publisher, local_status
-from gochu.sync.snapshot import (SanitizationError, build_snapshot,
+from gochu.sync.snapshot import (FOREIGN_KEY_TABLES, SanitizationError,
+                                 SnapshotError, build_snapshot,
                                  resolve_artifact)
 from gochu.sync.state import (load_pending, load_state, load_uploaded,
                               publish_root)
@@ -43,20 +44,49 @@ def _fixture(tmp: str):
         model_meta_json=util.dumps({
             "kind": "llama", "host": "127.0.0.1", "port": 8083,
             "model": "qwen3.8-27b", "stream": True, "secret_extra": "drop-me"}),
-        budget_json="{}", pid=4242)
+        budget_json="{}", pid=4242, prompt_sha256="p" * 64,
+        config_sha256="c" * 64, git_commit="abc1234",
+        server_json={"host": "127.0.0.1", "port": 8083,
+                     "api_token": "server-secret",
+                     "binary": "/home/alice/bin/llama-server"},
+        overrides_json={"temperature": 0.2, "password": "override-secret",
+                        "model_path": "/home/alice/model.gguf"})
     store.update_session(session, ended_at=util.now_iso(), status="finished")
     obs = store.add_observation(
         session_id=session, world="synthetic", action="probe",
         action_json={"x": 0.0}, content="probe(0,0) -> y1=0.1",
-        features={"y1": 0.1}, trust="harness", source="synthetic:seed=1")
+        features={"y1": 0.1}, trust="harness", source="synthetic:seed=1",
+        requested_url="https://example.com/seed",
+        final_url="https://www.example.com/seed.pdf",
+        retrieved_at=util.now_iso(), http_status=200,
+        content_type="application/pdf", raw_sha256="b" * 64,
+        provenance={"engine": "searxng", "cache_hit": True, "pdf": True,
+                    "token": "provenance-secret",
+                    "download_path": "/home/alice/cache/seed.pdf"})
+    store.add_observation_sources(obs, [
+        {"rank": 1, "url": "https://example.com/seed",
+         "title": "Seed paper", "snippet": "abstract", "engine": "searxng",
+         "retrieved_at": util.now_iso()},
+        {"rank": 2, "url": "https://docs.example.org/notes",
+         "title": "Notes", "engine": "searxng"},
+    ])
+    # A historical row that predates schema v2: new fields stay null.
+    legacy = store.add_observation(
+        session_id=session, world="local", action="probe",
+        action_json={}, content="legacy observation", features={},
+        trust="harness", source="local:legacy")
     question = store.add_question(
         session_id=session, text="Is the output linear?",
         kind="formal", scope="synthetic", measurable_outcome="residual",
         falsification="residual > 0.2", required_evidence="grid",
         origin={"observation_ids": [obs]})
+    store.park_question(question, note="waiting for a second run")
+    store.conclude_question(question, note="linear within tolerance",
+                            observation_ids=[obs])
     note = store.add_note(session_id=session, text="a research note",
                           observation_ids=[obs])
 
+    step_id = store.next_step(session, "action", "world_observe", "completed", {})
     artifact_path = paths.lab_artifacts / "EXP-test" / "result.json"
     artifact_path.parent.mkdir(parents=True, exist_ok=True)
     artifact_path.write_bytes(ARTIFACT_BYTES)
@@ -64,7 +94,9 @@ def _fixture(tmp: str):
         session_id=session, name="result.json",
         path=str(artifact_path.relative_to(paths.root)),
         hash=util.sha256_file(artifact_path), size=artifact_path.stat().st_size,
-        kind="experiment_output", manifest={"experiment_id": "EXP-test"})
+        kind="experiment_output", manifest={"experiment_id": "EXP-test"},
+        content_type="application/json", step_id=step_id,
+        source="experiment:EXP-test")
     # Permitted path whose file is missing.
     missing = store.add_artifact(
         session_id=session, name="missing.json",
@@ -108,7 +140,7 @@ def _fixture(tmp: str):
     return paths, {
         "session": session, "note": note, "artifact": artifact,
         "missing": missing, "outside": outside, "symlink": symlink,
-        "question": question,
+        "question": question, "legacy": legacy, "step_id": step_id,
     }
 
 
@@ -196,6 +228,103 @@ class SnapshotTests(unittest.TestCase):
         for marker in (b"/home/", b"/Users/", b"api.token", b"PRIVATE KEY"):
             self.assertNotIn(marker, raw)
         self.assertNotIn(b"/home/", result.status_path.read_bytes())
+
+    def test_schema_v2_data_and_sanitization_roundtrip(self) -> None:
+        result = self._build("v2")
+        self.assertTrue(result.foreign_keys_ok)
+        self.assertEqual(result.foreign_key_violations, ())
+        self.assertEqual(result.counts["observation_sources"], 2)
+        self.assertEqual(result.counts["question_events"], 2)
+        conn = sqlite3.connect(f"file:{result.db_path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            session = conn.execute(
+                "SELECT prompt_sha256,config_sha256,git_commit,server_json,"
+                "overrides_json,pid FROM sessions").fetchone()
+            self.assertEqual(session["prompt_sha256"], "p" * 64)
+            self.assertEqual(session["config_sha256"], "c" * 64)
+            self.assertEqual(session["git_commit"], "abc1234")
+            self.assertIsNone(session["pid"])
+            server = json.loads(session["server_json"])
+            self.assertNotIn("api_token", server)
+            self.assertEqual(server["binary"], "llama-server")
+            overrides = json.loads(session["overrides_json"])
+            self.assertNotIn("password", overrides)
+            self.assertEqual(overrides["model_path"], "model.gguf")
+            self.assertEqual(overrides["temperature"], 0.2)
+
+            observation = conn.execute(
+                "SELECT requested_url,final_url,retrieved_at,http_status,"
+                "content_type,raw_sha256,provenance_json FROM observations "
+                "WHERE id=?", (self.ids["legacy"],)).fetchone()
+            self.assertIsNone(observation["requested_url"])
+            self.assertIsNone(observation["final_url"])
+            self.assertIsNone(observation["http_status"])
+            self.assertIsNone(observation["provenance_json"])
+            observation = conn.execute(
+                "SELECT requested_url,final_url,http_status,content_type,"
+                "raw_sha256,provenance_json FROM observations "
+                "WHERE source='synthetic:seed=1'").fetchone()
+            self.assertIsNotNone(observation)
+            self.assertEqual(observation["requested_url"],
+                             "https://example.com/seed")
+            self.assertEqual(observation["final_url"],
+                             "https://www.example.com/seed.pdf")
+            self.assertEqual(observation["http_status"], 200)
+            self.assertEqual(observation["content_type"], "application/pdf")
+            self.assertEqual(observation["raw_sha256"], "b" * 64)
+            provenance = json.loads(observation["provenance_json"])
+            self.assertTrue(provenance["cache_hit"])
+            self.assertEqual(provenance["engine"], "searxng")
+            self.assertNotIn("token", provenance)
+            self.assertEqual(provenance["download_path"], "seed.pdf")
+
+            sources = conn.execute(
+                "SELECT rank,url,title,engine FROM observation_sources "
+                "ORDER BY rank").fetchall()
+            self.assertEqual([row["rank"] for row in sources], [1, 2])
+            self.assertEqual(sources[0]["url"], "https://example.com/seed")
+            events = conn.execute(
+                "SELECT event,from_status,to_status,note,evidence_json "
+                "FROM question_events ORDER BY created_at, rowid").fetchall()
+            self.assertEqual([row["event"] for row in events],
+                             ["park", "conclude"])
+            self.assertEqual(events[1]["to_status"], "concluded")
+            evidence = json.loads(events[1]["evidence_json"])
+            self.assertEqual(len(evidence["observation_ids"]), 1)
+            artifact = conn.execute(
+                "SELECT content_type,step_id,source FROM artifacts WHERE id=?",
+                (self.ids["artifact"],)).fetchone()
+            self.assertEqual(artifact["content_type"], "application/json")
+            self.assertEqual(artifact["step_id"], self.ids["step_id"])
+            self.assertEqual(artifact["source"], "experiment:EXP-test")
+        finally:
+            conn.close()
+        raw = result.db_path.read_bytes()
+        for marker in (b"server-secret", b"override-secret",
+                       b"provenance-secret", b"/home/"):
+            self.assertNotIn(marker, raw)
+
+    def test_dangling_foreign_key_aborts_snapshot(self) -> None:
+        conn = sqlite3.connect(self.paths.db)
+        try:
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute(
+                "INSERT INTO observation_sources(observation_id,rank,url,"
+                "created_at) VALUES (?,?,?,?)",
+                ("OBS-does-not-exist", 1, "https://example.com/orphan",
+                 util.now_iso()))
+            conn.commit()
+        finally:
+            conn.close()
+        with self.assertRaises(SnapshotError) as caught:
+            self._build("fk")
+        self.assertIn("foreign-key", str(caught.exception))
+        self.assertIn("observation_sources", str(caught.exception))
+
+    def test_foreign_key_tables_match_snapshot_contract(self) -> None:
+        self.assertEqual(set(FOREIGN_KEY_TABLES),
+                         {"observation_sources", "question_events"})
 
     def test_denylist_aborts_with_precise_location(self) -> None:
         store = Store(self.paths)
@@ -341,7 +470,13 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(current["generation_id"], outcome.generation_id)
         manifest = json.loads((self.fake.generation_dir(
             outcome.generation_id) / "manifest.json").read_text())
+        self.assertEqual(manifest["schema_version"], 2)
         self.assertEqual(manifest["counts"]["sessions"], 1)
+        self.assertEqual(manifest["counts"]["observation_sources"], 2)
+        self.assertEqual(manifest["counts"]["question_events"], 2)
+        self.assertEqual(manifest["validation"],
+                         {"integrity": "ok", "foreign_keys": "ok",
+                          "foreign_key_tables": list(FOREIGN_KEY_TABLES)})
         expected_artifacts = 4 if self.ids["symlink"] else 3
         self.assertEqual(manifest["counts"]["artifacts"], expected_artifacts)
         self.assertIn(util.sha256_bytes(ARTIFACT_BYTES),

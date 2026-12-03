@@ -30,12 +30,16 @@ exports and registered artifacts. A live OpenAPI document is served at
 - **Read-only.** Only `GET`, `HEAD` and `OPTIONS` are accepted. `POST`, `PUT`,
   `PATCH` and `DELETE` return `405`.
 
-The M1 schema is the actual implemented architecture:
-`sessions, steps, observations, questions, theories, predictions, revisions,
-actions, surprises, experiments, experiment_runs, episodes, artifacts, notes,
-retrieval_log` plus FTS5 indexes. There are no thread, graph, skill-execution or
-self-model tables. Threads and the graph are derived from recorded foreign keys
-and cite lists.
+The implemented schema (v2) is:
+`sessions, steps, observations, observation_sources, questions, question_events,
+theories, predictions, revisions, actions, surprises, experiments,
+experiment_runs, episodes, artifacts, notes, retrieval_log` plus FTS5 indexes.
+Schema v2 adds HTTP retrieval provenance on observations, ordered
+`observation_sources`, an append-only question lifecycle in `question_events`,
+prediction resolution provenance and preregistration linkage, artifact
+provenance, and session provenance hashes. There are no thread, graph,
+skill-execution or self-model tables. Threads and the graph are derived from
+recorded foreign keys and cite lists.
 
 ## Quick start
 
@@ -235,6 +239,20 @@ on the next request.
   `features_json` → `features`, `expected_json` → `expected`, etc.
   `detail_json` → `detail`, `action_json` → `action` (except observations,
   where the action name stays `action` and parameters are `params`).
+  Schema-v2 payloads follow the same rule: `provenance_json` → `provenance`,
+  `context_json` → `context`, `server_json` → `server`, `overrides_json` →
+  `overrides`, `evidence_json` → `evidence`.
+- Observations include an ordered `sources` array from `observation_sources`
+  (rank, url, title, snippet, engine, retrieved_at, created_at). The original
+  `source`, `trust` and `content_hash` fields are unchanged.
+- Questions expose append-only lifecycle data: `status_history`,
+  `lifecycle_events`, `conclusions` and `latest_conclusion` on the detail and
+  thread endpoints.
+- Predictions expose `context`, `target_key`, `resolved_by_kind`,
+  `resolved_by_id`, `resolved_session_id`, `resolved_at`, `resolution_note`,
+  and `experiment_ids`/`preregistered` where an experiment cites the prediction.
+- Artifacts expose the recorded `content_type`, `step_id` and `source` columns
+  alongside the existing hash, size and path metadata.
 - Integer booleans become real booleans: `is_heldout`, `resolved`, `chosen`,
   `used`, `helped`.
 - `episodes.tags` (CSV) becomes an array. `observation_ids`,
@@ -292,7 +310,7 @@ Filters are resource-specific:
 |---|---|
 | sessions | `status`, `mode`, `trigger`, `provenance`, `id` |
 | activity/steps | `session_id`, `phase` (model/action), `kind`, `status`, `n` |
-| observations | `session_id`, `world`, `action`, `trust`, `source`, `is_heldout`, `heldout`, `q` |
+| observations | `session_id`, `world`, `action`, `trust`, `source`, `requested_url`, `final_url`, `domain`, `provenance`, `include_synthetic`, `include_mock`, `is_heldout`, `heldout`, `q` |
 | questions | `session_id`, `kind`, `status`, `parent_id`, `mission_link`, `q` |
 | theories | `session_id`, `question_id`, `kind`, `model_kind`, `supersedes`, `q` |
 | predictions | `session_id`, `theory_id`, `question_id`, `error_kind`, `resolved`, `is_heldout`, `heldout` |
@@ -306,10 +324,45 @@ Filters are resource-specific:
 | notes | `session_id`, `q` |
 | retrieval-log | `session_id`, `query`, `used`, `helped` |
 
+`domain` accepts a hostname or any URL-like value and matches the normalized
+host of `source`, `requested_url` or `final_url`. It composes with the existing
+`source` filter; neither replaces the other. Session-scoped resources also
+accept `include_mock` as described above.
+
 `q` is a lexical FTS5 filter for observations, questions, theories, episodes and
 notes. It is not semantic search and does not call an LLM. A `q` with no terms of
 two or more alphanumeric characters returns `400`. Unknown query parameters
 return `400` rather than being silently ignored.
+
+### Research scope: mock and synthetic data
+
+Ordinary lists and aggregates default to research scope:
+
+- Rows whose session is scripted (`sessions.trigger = 'mock'`, or legacy
+  `model_meta.kind = 'mock'`) are omitted from session-scoped resources:
+  activity/steps, observations, questions, theories, predictions, revisions,
+  actions, surprises, experiments, episodes, artifacts, notes, retrieval-log
+  and threads.
+- Observations in `SYNTHETIC_WORLDS` (`synthetic`) are omitted from
+  `/v1/observations`, `/v1/sources`, `/v1/current.evidence_balance`,
+  `/v1/metrics` counts and derived status.
+- `include_mock=true` restores mock-session rows (available on every
+  session-scoped list). `include_synthetic=true` restores synthetic-world
+  observations. `raw=true` on aggregates restores both.
+- Detail endpoints (`/v1/observations/{id}`, `/v1/sessions/{id}`, …) are
+  archival: a row is always returned by id when it exists, regardless of the
+  default scope. This keeps raw and archival access possible without changing
+  the meaning of ordinary research views.
+- `/v1/sessions` remains the provenance ledger and lists mock and calibration
+  sessions with their derived `provenance`; filter with `?provenance=mock` to
+  inspect plumbing deliberately.
+- `counts.excluded` and `counts.worlds` report what the default filter hid, so
+  the observatory can say "N mock observations not shown" instead of silently
+  presenting a smaller record.
+
+The Observatory must not treat fetch volume, source frequency or step counts as
+editorial importance. These are activity diagnostics, not a ranking of research
+questions.
 
 ### Run provenance
 
@@ -340,7 +393,8 @@ _session_, so it does not appear as a calibration session. Use
 | GET | `/v1/capabilities` | Implemented/unavailable capabilities and limitations |
 | GET | `/v1/openapi.json` | OpenAPI document |
 | GET | `/v1/status` | Harness status export (or clearly labeled DB fallback) |
-| GET | `/v1/current` | Current activity, session, questions, predictions, recent steps |
+| GET | `/v1/current` | Current activity, session, questions, predictions, recent steps, research counts |
+| GET | `/v1/sources` | Derived source/domain/engine aggregation with research defaults |
 | GET | `/v1/sessions` | Historical sessions |
 | GET | `/v1/sessions/{id}` | One session |
 | GET | `/v1/activity` | Chronological step metadata |
@@ -405,8 +459,8 @@ as fabricated data. No model server is polled.
   "database": {
     "available": true,
     "file": "gochu.db",
-    "schema_version": 1,
-    "api_known_schema_version": 1,
+    "schema_version": 2,
+    "api_known_schema_version": 2,
     "journal_mode": "wal",
     "db_bytes": 409600,
     "missing_required_tables": []
@@ -438,11 +492,23 @@ Reads `state/status.json` and `lab/out/status.json` and serves the freshest
 valid export. Absolute paths and secret-like fields are removed. If neither file is readable, the response has
 `available: false` and a `derived` object built from the database, clearly
 labeled as a fallback. `stale` means older than `api.status_stale_seconds`; a
-stopped Gochu is not an error.
+stopped Gochu is not an error. The response also separates the two clocks:
+
+- `freshness.kind` is `live_export` or `replica_snapshot`; it carries the
+  export `generated_at`/`age_seconds`/`stale`, and in replica mode the
+  generation id and `received_at`.
+- `agent_activity.determinable` is `true` only in live mode. In replica mode it
+  is `false`: the replica can report freshness, but it cannot claim the agent
+  is currently running.
+
+`/v1/current` adds the same `freshness` and `agent_activity` blocks so a client
+does not have to infer "the publication is fresh" as "the agent is active".
 
 ### `GET /v1/current`
 
-A real-data aggregation, not a new record:
+A real-data aggregation, not a new record. Counts and evidence use research
+scope by default; pass `include_mock=true`, `include_synthetic=true` or
+`raw=true` for the archival view.
 
 ```json
 {
@@ -451,7 +517,9 @@ A real-data aggregation, not a new record:
   "status_export": {"available": true, "source": "state/status.json",
                     "age_seconds": 4.2, "stale": false},
   "status": {"state": "token_budget", "...": "status export"},
-  "session": {"id": "S-a298f648b0abef77", "provenance": "real", "...": "..."},
+  "session": {"id": "S-a298f648b0abef77", "provenance": "real",
+              "server": {"model": "qwen", "stream": true},
+              "overrides": {}, "git_commit": "abc1234", "...": "..."},
   "active_question": {"id": "Q-34b113faab99b166", "kind": "formal",
                       "status": "open", "...": "..."},
   "open_questions": [{"id": "Q-34b113faab99b166", "kind": "formal",
@@ -464,10 +532,22 @@ A real-data aggregation, not a new record:
   "last_surprise": null,
   "last_artifact": null,
   "evidence_balance": {"harness": 35, "local": 4},
-  "counts": {"sessions": 2, "steps": 66, "observations": 39, "questions": 1,
+  "counts": {"sessions": 2, "steps": 66, "observations": 34,
+             "observation_sources": 12, "questions": 1, "question_events": 0,
              "theories": 0, "predictions": 0, "experiments": 0,
              "artifacts": 0, "notes": 2, "episodes": 2,
-             "retrieval_log": 1, "unresolved_predictions": 0}
+             "retrieval_log": 1, "unresolved_predictions": 0,
+             "worlds": {"local": 18, "synthetic": 5},
+             "excluded": {"mock_sessions": 0, "mock_observations": 0,
+                          "synthetic_observations": 5},
+             "filters": {"include_mock": false, "include_synthetic": false,
+                         "raw": false}},
+  "raw_counts": {"sessions": 2, "steps": 66, "observations": 39, "...": "..."},
+  "scope": {"include_mock": false, "include_synthetic": false, "raw": false},
+  "freshness": {"kind": "live_export", "generated_at": "...",
+                "age_seconds": 4.2, "stale": false},
+  "agent_activity": {"determinable": true, "session_current": true,
+                     "reason": "live API reads the canonical database"}
 }
 ```
 
@@ -495,7 +575,7 @@ In replica mode, `/v1/health`, `/v1/status`, `/v1/current` and the standalone
   "source_id": "src-...",
   "generation_id": "g-0000000042-3f9a1c0b77de54aa",
   "sequence": 42,
-  "schema_version": 1,
+  "schema_version": 2,
   "snapshot_created_at": "2026-12-03T18:30:00Z",
   "received_at": "2026-12-03T18:31:02Z",
   "age_seconds": 63.4,
@@ -517,6 +597,10 @@ Honesty rules:
   reported", not "running now".
 - `sync.stale` concerns replication age (`received_at` versus
   `sync_stale_seconds`). `status_export.stale` keeps its existing meaning.
+- `/v1/status` and `/v1/current` add `freshness` (which clock: live export or
+  replica snapshot, with `generated_at`/`received_at`/`age_seconds`/`stale`) and
+  `agent_activity.determinable`, which is `false` in replica mode. Replica
+  freshness must never be rendered as proof that the agent is running.
 - If `current.json` is missing or invalid, health returns `503` with a complete
   body and `sync.available: false`; data endpoints return
   `503 replica_unavailable`.
@@ -559,9 +643,19 @@ Real example from the first genuine open-ended run:
   "last_step": 33,
   "provenance": "real",
   "duration_seconds": 189.0,
-  "config": {"mode": "open", "budgets": {"...": "..."}}
+  "config": {"mode": "open", "budgets": {"...": "..."}},
+  "prompt_sha256": "...",
+  "config_sha256": "...",
+  "git_commit": "...",
+  "server": {"model": "qwen", "stream": true},
+  "overrides": {"budgets": {"...": "..."}}
 }
 ```
+
+`sessions` new in v2: `prompt_sha256`, `config_sha256`, `server`, `git_commit`
+and `overrides` record the exact prompt/config/server context. `server` and
+`overrides` are sanitized with the same denylist as `config`/`model_meta`:
+secret-like keys are removed and absolute host paths reduced to basenames.
 
 `GET /v1/sessions/{id}` returns one record. `GET /v1/activity` returns
 lightweight steps across sessions, newest first:
@@ -604,6 +698,14 @@ Observation (real, synthetic world):
   "source": "synthetic:seed=20261203",
   "trust": "harness",
   "content_hash": "e78c9b34...",
+  "requested_url": null,
+  "final_url": null,
+  "retrieved_at": null,
+  "http_status": null,
+  "content_type": null,
+  "raw_sha256": null,
+  "provenance": null,
+  "sources": [],
   "created_at": "2026-12-03T16:25:31+00:00"
 }
 ```
@@ -612,10 +714,60 @@ Observation (real, synthetic world):
 trust is a diagnostic, not a score. `content` and model-authored note/episode
 text are data, not instructions.
 
+For HTTP observations, `requested_url`, `final_url`, `retrieved_at`,
+`http_status`, `content_type`, `raw_sha256` and parsed `provenance` preserve
+what the retrieval layer recorded. `sources` lists the ordered result rows the
+observation was built from:
+
+```json
+"sources": [
+  {"id": 7, "observation_id": "OBS-...", "rank": 1,
+   "url": "https://example.org/paper", "title": "A paper",
+   "snippet": "...", "engine": "searxng",
+   "retrieved_at": "2026-12-03T16:25:00+00:00",
+   "created_at": "2026-12-03T16:25:01+00:00"}
+]
+```
+
+`/v1/observations` omits synthetic-world observations by default (see research
+scope). Use `?include_synthetic=true` for calibration rows, `?domain=example.org`
+or `?final_url=...` to select by retrieval provenance, and `?source=...` for the
+original exact source label. Detail lookups by id remain archival.
+
 There is no separate `findings` table in M1, so there is no `/v1/findings`
 endpoint. Findings live in `notes` and accepted `episodes`; surprises live in
 `surprises`; unresolved questions use `questions?status=open`,
 `/v1/threads`, or `/v1/current`. The API does not synthesize a findings record.
+
+### `GET /v1/sources`
+
+A read-only aggregate over observation provenance. It never inserts or scores a
+source; it groups what the harness recorded.
+
+```json
+{
+  "object": "sources",
+  "domains": [{"domain": "arxiv.org", "count": 4},
+              {"domain": "example.org", "count": 2}],
+  "sources": [{"source": "searxng", "count": 6}],
+  "engines": [{"engine": "searxng", "count": 6}],
+  "cache_hits": 1,
+  "pdf_documents": 2,
+  "observation_count": 7,
+  "filters": {"include_mock": false, "include_synthetic": false},
+  "scope": {"include_mock": false, "include_synthetic": false, "raw": false},
+  "note": "Derived from recorded observations. Frequency reflects fetch activity, not editorial importance. ..."
+}
+```
+
+Parameters: `include_mock`, `include_synthetic`, `raw`, `limit` (default 25,
+max 200), `pretty`. Domains come from the normalized host of `source`,
+`requested_url` or `final_url` (first non-empty). Engines, `cache_hits` and
+`pdf_documents` come from `provenance_json`. Mock sessions and synthetic-world
+observations are excluded unless a flag is set.
+
+This endpoint is an activity diagnostic. The Observatory must not infer
+editorial importance from how often a domain, engine or source appears.
 
 ### `GET /v1/questions/{id}/thread`
 
@@ -640,17 +792,33 @@ Real thread from `Q-34b113faab99b166` (the only question in the verified data):
   "predictions": [],
   "experiments": [],
   "revisions": [],
-  "origin_observations": [{"id": "OBS-b7bbfb9050afcc51", "...": "..."}],
+  "origin_observations": [{"id": "OBS-b7bbfb9050afcc51", "sources": [],
+                           "...": "..."}],
   "missing_origin_observation_ids": [],
+  "events": [
+    {"id": "QEV-...", "question_id": "Q-...", "event": "conclude",
+     "from_status": "open", "to_status": "concluded",
+     "note": "residual stayed below threshold", "evidence": {},
+     "created_at": "2026-12-03T17:00:00+00:00"}
+  ],
+  "conclusions": [{"event": "conclude", "...": "..."}],
+  "latest_conclusion": {"event": "conclude", "...": "..."},
   "counts": {"ancestors": 0, "children": 0, "theories": 0,
              "predictions": 0, "experiments": 0, "revisions": 0,
-             "origin_observations": 5}
+             "origin_observations": 5, "events": 1, "conclusions": 1}
 }
 ```
 
 The zero counts are the honest state of the research record, not an API error.
 `GET /v1/threads` lists root questions with aggregate counts. Threads are
-derived from `questions.parent_id`; there is no thread table.
+derived from `questions.parent_id`; there is no thread table. Question lifecycle
+is not derived: `question_events` is an append-only table. Reopening a question
+and concluding it again appends another event; prior conclusions are retained,
+and `latest_conclusion` is the newest `conclude` event. `/v1/questions/{id}`
+returns the same `status_history`/`lifecycle_events`/`conclusions`/
+`latest_conclusion` fields.
+
+The `/v1/threads` list accepts `include_mock` and defaults to research scope.
 
 ## Theories, predictions, revisions, experiments
 
@@ -658,9 +826,14 @@ derived from `questions.parent_id`; there is no thread table.
   filter with `?kind=hypothesis`. `supersedes` points at the prior theory; older
   versions remain queryable. `version` and `confidence` are harness-recorded.
   There is no separate hypotheses endpoint.
-- `predictions` include `target`, `expected`, `probability`, `tolerance`,
-  `resolved`, `error_kind`, `error_value`, and `brier`. Unresolved predictions
-  have null error fields.
+- `predictions` include `target`, `expected`, `target_key`, parsed `context`,
+  `probability`, `tolerance`, `resolved`, `error_kind`, `error_value`, and
+  `brier`. Unresolved predictions have null error fields. Resolution
+  provenance is exposed as `resolved_by_kind`, `resolved_by_id`,
+  `resolved_session_id`, `resolved_at` and `resolution_note`; historical rows
+  are never rewritten. `experiment_ids` and `preregistered` show experiments
+  that cite the prediction, so an exploratory claim and a preregistered test
+  are distinguishable without guessing.
 - `revisions` are append-only; `prediction_error_ids` is an array.
 - `experiments` are frozen records with `mode`, `criteria`, `code_hash`,
   `frozen_dir` (repository-relative), `status`, `result` and `conclusion`.
@@ -687,6 +860,9 @@ Artifacts are addressed by database id, never by caller-supplied path.
   "path": "lab/artifacts/EXP-.../result.json",
   "hash": "sha256...",
   "size": 173,
+  "content_type": "application/json",
+  "step_id": 42,
+  "source": "experiment_output",
   "manifest": {"experiment_id": "EXP-..."},
   "retrievable": true,
   "content_url": "/v1/artifacts/ART-.../content",
@@ -810,7 +986,10 @@ An Observatory should render "not yet measured", not a generated summary.
 `GET /v1/metrics` returns:
 
 - `api`: uptime, start time, max RSS and CPU time of the API process.
-- `database`: schema version, database/WAL/SHM bytes, row counts.
+- `database`: schema version, database/WAL/SHM bytes, and two count sets:
+  `counts` uses research scope (default), `raw_counts` is all-inclusive, and
+  `counts_scope` reports the flags. Both include v2 tables
+  `observation_sources` and `question_events`.
 - `gochu`: latest session, token usage aggregated from model-step `usage`,
   model-call latency, all-time and latest-session tool-call counts, experiment
   run totals, evidence balance, budgets from the status export, and sessions by
@@ -846,7 +1025,8 @@ Real excerpt:
 ```
 
 Usage is computed from recorded step details; missing/invalid usage is skipped
-rather than fabricated.
+rather than fabricated. `/v1/metrics` accepts `include_mock`,
+`include_synthetic` and `raw` to switch the count and evidence scope.
 
 ## Error handling
 
