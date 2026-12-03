@@ -153,61 +153,128 @@ _URL_SCOPED_PATTERNS = frozenset({
 _URL_SPAN_RE = re.compile(rb"(?i)https?://[^\x00-\x20\"'<>`\\]+")
 
 # Beyond the broad regex, a URL span must not swallow prose or a host path that
-# merely follows the URL.  These bytes are not valid unescaped URL text in this
-# context, so they terminate the span before the delimiter:
-#   * ``,``, ``;`` and ``|`` are hard terminators (a published host path often
-#     follows a sentence or list punctuation).
+# merely follows the URL:
+#   * ``,``, ``;`` and ``|`` are legal URL bytes.  They also appear between a
+#     URL and prose, so they end the span only when a host-path-looking value
+#     follows before the next token boundary and no query/fragment marker comes
+#     first.  That keeps ordinary search-result URLs whose path or query
+#     contains punctuation while still exposing ``...x,/home/alice``.
 #   * A closing ``)``/``]``/``}`` stays in the URL only when it closes a bracket
 #     opened inside the same URL.  A balanced pair inside a path (Wikipedia's
-#     ``Foo_(bar)``) is legitimate; an unmatched closer ends the span, and an
-#     unclosed opener makes the span end there too so the host-path scan can see
-#     the remaining text (conservatively prefer flagging over publishing).
-#   * Unicode whitespace (starting with NBSP) is not treated as URL text.
+#     ``Foo_(bar)``) is legitimate, but the span ends immediately after the
+#     closer so a path that merely follows the bracket is scanned.  The only
+#     exceptions are a direct continuation into a query/fragment (``?``/``#``)
+#     and a bracket that already occurs inside a query/fragment.
+#     An unmatched closer ends the span, and an unclosed opener makes the span
+#     end there too (conservatively prefer flagging over publishing).
+#   * Every Unicode whitespace code point (``str.isspace()``: U+1680, U+2028/9,
+#     U+202F, U+205F, U+3000, ...), zero-width/format characters and C0/C1
+#     controls (including 0x7F) are not URL text.  The check decodes UTF-8
+#     sequences rather than enumerating bytes, so a newly added code point
+#     cannot be used to hide a following host path; continuation bytes inside a
+#     valid non-ASCII URL path are never mistaken for terminators.
 _URL_HARD_TERMINATORS = frozenset(b",;|")
 _URL_OPENERS = frozenset(b"([{")
 _URL_CLOSERS = {ord(")"): ord("("), ord("]"): ord("["), ord("}"): ord("{")}
-_URL_UNICODE_WHITESPACE = (
-    b"\xc2\x85",          # U+0085 NEXT LINE
-    b"\xc2\xa0",          # U+00A0 NO-BREAK SPACE
-    b"\xe2\x80\x80", b"\xe2\x80\x81", b"\xe2\x80\x82", b"\xe2\x80\x83",
-    b"\xe2\x80\x84", b"\xe2\x80\x85", b"\xe2\x80\x86", b"\xe2\x80\x87",
-    b"\xe2\x80\x88", b"\xe2\x80\x89", b"\xe2\x80\x8a",  # U+2000..U+200A
-    b"\xe2\x80\xaf",      # U+202F NARROW NO-BREAK SPACE
-    b"\xe2\x81\x9f",      # U+205F MEDIUM MATHEMATICAL SPACE
-    b"\xe3\x80\x80",      # U+3000 IDEOGRAPHIC SPACE
-)
-# Latin-1 whitespace bytes can appear alone after percent-decoding (``%85``,
-# ``%A0``).  They terminate a span only when they are not a UTF-8 continuation
-# byte, so a legitimate non-ASCII URL path is not truncated mid-character.
-_URL_LATIN1_WHITESPACE = frozenset((0x85, 0xA0))
+_HOST_PREFIX_BYTES = tuple(prefix.encode("ascii") for prefix in _HOST_PREFIXES)
+_WINDOWS_ABS_BYTES_RE = re.compile(rb"(?i)[A-Za-z]:[\\/]")
+_ZERO_WIDTH_FORMAT = frozenset((0x200B, 0x200C, 0x200D, 0xFEFF))
+# Bytes that end a contiguous URL token when deciding whether punctuation is
+# part of the URL or a separator.  Backslash is deliberately absent so a
+# JSON-escaped Windows path (``,C:\Users``) is still recognised across it.
+_TOKEN_BOUNDARY = frozenset(range(0x21)) | {
+    ord('"'), ord("'"), ord("<"), ord(">"), ord("`")}
 
 
-def _is_utf8_continuation(text: bytes, index: int) -> bool:
-    previous = text[index - 1] if index else 0
-    if 0xC2 <= previous <= 0xF4:
-        return True  # directly follows a multi-byte lead byte
-    if not 0x80 <= previous <= 0xBF:
+def _utf8_codepoint_at(text: bytes, index: int) -> tuple[int | None, int]:
+    """Decode the UTF-8 code point at ``index`` as ``(code_point, width)``.
+
+    Invalid or truncated sequences return ``(None, 1)`` so the caller may fall
+    back to a Latin-1 interpretation of the single byte.
+    """
+    lead = text[index]
+    if lead < 0x80:
+        return lead, 1
+    if 0xC2 <= lead <= 0xDF:
+        width = 2
+    elif 0xE0 <= lead <= 0xEF:
+        width = 3
+    elif 0xF0 <= lead <= 0xF4:
+        width = 4
+    else:
+        return None, 1
+    if index + width > len(text):
+        return None, 1
+    try:
+        decoded = text[index:index + width].decode("utf-8")
+    except UnicodeDecodeError:
+        return None, 1
+    return ord(decoded), width
+
+
+def _is_span_terminator(code_point: int) -> bool:
+    """Whether a code point cannot be URL text in this context."""
+    return (code_point < 0x20 or code_point == 0x7F
+            or 0x80 <= code_point <= 0x9F
+            or code_point in _ZERO_WIDTH_FORMAT
+            or chr(code_point).isspace())
+
+
+def _token_remainder(data: bytes, start: int) -> bytes:
+    end = start
+    while end < len(data) and data[end] not in _TOKEN_BOUNDARY:
+        end += 1
+    return data[start:end]
+
+
+def _first_host_path(remainder: bytes) -> int | None:
+    """Return the offset of the first host-path-looking value, if any."""
+    found: int | None = None
+    for prefix in _HOST_PREFIX_BYTES:
+        position = remainder.find(prefix)
+        if position >= 0 and (found is None or position < found):
+            found = position
+    windows = _WINDOWS_ABS_BYTES_RE.search(remainder)
+    if windows is not None and (found is None or windows.start() < found):
+        found = windows.start()
+    return found
+
+
+def _hard_terminator_separates_url(data: bytes, start: int) -> bool:
+    """Whether punctuation at ``start`` separates the URL from other text.
+
+    A host value that is part of a query/fragment (``?file=/tmp/x``) is already
+    URL-scoped by policy, so only a host path before any query/fragment marker
+    is treated as a separator.  Everything else keeps the punctuation in the
+    URL, avoiding false positives on ordinary search-result URLs.
+    """
+    remainder = _token_remainder(data, start)
+    host = _first_host_path(remainder)
+    if host is None:
         return False
-    start = index - 1
-    while start > 0 and 0x80 <= text[start] <= 0xBF and index - start < 3:
-        start -= 1
-    lead = text[start]
-    length = (2 if 0xC2 <= lead <= 0xDF else
-              3 if 0xE0 <= lead <= 0xEF else
-              4 if 0xF0 <= lead <= 0xF4 else 0)
-    return bool(length) and 0 < index - start < length
+    prefix = remainder[:host]
+    return b"?" not in prefix and b"#" not in prefix
 
 
-def _url_span_end(match: re.Match[bytes]) -> int:
+def _url_span_end(match: re.Match[bytes], data: bytes) -> int:
     """Return the end offset of the valid URL prefix in a broad match."""
     text = match.group(0)
     stack: list[tuple[int, int]] = []  # (opener byte, offset in text)
+    in_query = False
     index = 0
     length = len(text)
     while index < length:
         byte = text[index]
-        if byte in _URL_HARD_TERMINATORS:
+        if byte < 0x20 or byte == 0x7F:
             return match.start() + index
+        if byte in _URL_HARD_TERMINATORS:
+            absolute = match.start() + index + 1
+            if not in_query and _hard_terminator_separates_url(data, absolute):
+                return match.start() + index
+            index += 1
+            continue
+        if byte == ord("?") or byte == ord("#"):
+            in_query = True
         if byte in _URL_OPENERS:
             stack.append((byte, index))
         elif byte in _URL_CLOSERS:
@@ -216,13 +283,26 @@ def _url_span_end(match: re.Match[bytes]) -> int:
                 # follows (for example ``.../x)/home/alice``).
                 return match.start() + index
             stack.pop()
+            after = index + 1
+            # Keep the balanced bracket in the URL, but end the span right
+            # after it so a path that merely follows the bracket is scanned.
+            # A direct query/fragment continuation, or a bracket already
+            # inside a query/fragment, is still URL-scoped (a query value may
+            # legitimately contain brackets, for example ``?q=Foo_(bar)&x=1``).
+            if not in_query and (after >= length
+                                 or text[after] not in (ord("?"), ord("#"))):
+                return match.start() + after
         elif byte >= 0x80:
-            for sequence in _URL_UNICODE_WHITESPACE:
-                if text.startswith(sequence, index):
+            code_point, width = _utf8_codepoint_at(text, index)
+            if code_point is None:
+                # Standalone Latin-1 whitespace/C1 controls terminate; a
+                # continuation byte of a valid sequence is decoded above.
+                if 0x80 <= byte <= 0x9F or byte == 0xA0:
                     return match.start() + index
-            if (byte in _URL_LATIN1_WHITESPACE
-                    and not _is_utf8_continuation(text, index)):
+            elif _is_span_terminator(code_point):
                 return match.start() + index
+            index += width
+            continue
         index += 1
     if stack:
         # An unclosed opener makes the boundary ambiguous; end at the first
@@ -900,19 +980,101 @@ def _status_document(paths: Paths, conn: sqlite3.Connection, root: Path,
 
 
 # ------------------------------------------------------------------ scanning
+_JSON_SIMPLE_ESCAPES = {
+    ord('"'): b'"', ord("\\"): b"\\", ord("/"): b"/",
+    ord("b"): b"\b", ord("f"): b"\f", ord("n"): b"\n",
+    ord("r"): b"\r", ord("t"): b"\t",
+}
+_HEX4_RE = re.compile(rb"^[0-9A-Fa-f]{4}$")
+_MAX_JSON_DECODE_BYTES = 4 * 1024 * 1024
+
+
+def _json_unescape(data: bytes) -> bytes | None:
+    """Expand JSON backslash escapes for scanning, or return ``None``.
+
+    Canonical manifests encode a real newline as the two bytes ``\\n`` and a
+    ``\\uXXXX`` sequence may encode any code point.  Scanning the raw bytes can
+    miss a host path that follows such an escape because the preceding ``n``
+    (or the escape itself) is no longer a delimiter.  Expansion is bounded and
+    only produces output when at least one valid escape is present; output never
+    exceeds the input length.  Not a JSON parser: it expands escapes in any
+    text, including database row values that are not themselves JSON.
+    """
+    if b"\\" not in data or len(data) > _MAX_JSON_DECODE_BYTES:
+        return None
+    out = bytearray()
+    index = 0
+    length = len(data)
+    changed = False
+    while index < length:
+        byte = data[index]
+        if byte != 0x5C or index + 1 >= length:
+            out.append(byte)
+            index += 1
+            continue
+        nxt = data[index + 1]
+        simple = _JSON_SIMPLE_ESCAPES.get(nxt)
+        if simple is not None:
+            out += simple
+            index += 2
+            changed = True
+            continue
+        if nxt == ord("u") and index + 6 <= length:
+            digits = data[index + 2:index + 6]
+            if _HEX4_RE.match(digits):
+                code_point = int(digits, 16)
+                index += 6
+                if (0xD800 <= code_point <= 0xDBFF and index + 6 <= length
+                        and data[index:index + 2] == b"\\u"):
+                    low_digits = data[index + 2:index + 6]
+                    if _HEX4_RE.match(low_digits):
+                        low = int(low_digits, 16)
+                        if 0xDC00 <= low <= 0xDFFF:
+                            code_point = (0x10000
+                                          + ((code_point - 0xD800) << 10)
+                                          + (low - 0xDC00))
+                            index += 6
+                if 0xD800 <= code_point <= 0xDFFF:
+                    code_point = 0xFFFD  # lone surrogate: not valid UTF-8
+                out += chr(code_point).encode("utf-8")
+                changed = True
+                continue
+        out.append(byte)
+        index += 1
+    return bytes(out) if changed else None
+
+
 def _decoded_candidates(data: bytes) -> list[bytes]:
-    """Return the original bytes plus bounded percent/base64 decodings."""
+    """Return the original bytes plus bounded percent/base64/JSON decodings."""
     candidates: list[bytes] = [data]
+
+    def add(candidate: bytes) -> None:
+        if candidate not in candidates:
+            candidates.append(candidate)
+
     current = data
     for _ in range(2):  # also catch double percent-encoding
         try:
             decoded = urllib.parse.unquote_to_bytes(current)
         except (ValueError, UnicodeDecodeError):
             break
-        if decoded == current or decoded in candidates:
+        if decoded == current:
             break
-        candidates.append(decoded)
+        add(decoded)
         current = decoded
+    # JSON escapes are expanded after percent-decoding so that either encoding
+    # order (``\\n`` directly, or ``%5Cn`` first) is covered.  Up to three
+    # passes also catch a literal escape in a value that canonical manifest
+    # serialization escaped again (``\\u000a`` -> ``\u000a`` -> newline).
+    # Scan raw and every decoded form.
+    for candidate in list(candidates):
+        current_candidate = candidate
+        for _ in range(3):
+            expanded = _json_unescape(current_candidate)
+            if expanded is None:
+                break
+            add(expanded)
+            current_candidate = expanded
     found = 0
     for match in _BASE64_BLOB_RE.finditer(data):
         if found >= _MAX_BASE64_CANDIDATES:
@@ -931,18 +1093,37 @@ def _decoded_candidates(data: bytes) -> list[bytes]:
                         if byte in (9, 10, 13) or 32 <= byte < 127)
         if printable < len(decoded) * 0.85:
             continue
-        candidates.append(decoded)
+        add(decoded)
+        current_candidate = decoded
+        for _ in range(3):
+            expanded = _json_unescape(current_candidate)
+            if expanded is None:
+                break
+            add(expanded)
+            current_candidate = expanded
         found += 1
     return candidates
 
 
 def _url_spans(candidate: bytes) -> list[tuple[int, int]]:
-    return [(match.start(), _url_span_end(match))
+    return [(match.start(), _url_span_end(match, candidate))
             for match in _URL_SPAN_RE.finditer(candidate)]
 
 
 def _inside_spans(position: int, spans: Iterable[tuple[int, int]]) -> bool:
     return any(start <= position < end for start, end in spans)
+
+
+def _host_path_start(match: re.Match[bytes], name: str) -> int:
+    """Absolute offset where the host path itself begins inside ``match``."""
+    local = match.group(0)
+    if name == "absolute-windows-path":
+        drive = _WINDOWS_ABS_BYTES_RE.search(local)
+        return match.start() + (drive.start() if drive else 0)
+    if name in ("absolute-home-path", "absolute-user-path"):
+        return match.start()
+    slash = local.find(b"/")
+    return match.start() + (slash if slash >= 0 else 0)
 
 
 def _pattern_hits(data: bytes, *,
@@ -957,10 +1138,14 @@ def _pattern_hits(data: bytes, *,
                 if name in _URL_SCOPED_PATTERNS:
                     if spans is None:
                         spans = _url_spans(candidate)
-                    if _inside_spans(match.start(), spans):
-                        # A host-looking component of a legitimate URL (path
-                        # or query) is not a host-path leak.  Credentials are
-                        # still matched by the non-scoped patterns.
+                    # Host-path patterns consume the boundary character that
+                    # precedes the path; test the path's own start, not the
+                    # delimiter.  In ``Foo_(bar)/etc/passwd`` the balanced
+                    # ``)`` is inside the URL span but ``/etc/`` starts exactly
+                    # at the span end, so the path is scanned.  A Windows path
+                    # inside a URL query stays exempt even though the URL regex
+                    # stops at its backslash.
+                    if _inside_spans(_host_path_start(match, name), spans):
                         continue
                 hits.append((name, candidate, match.start()))
                 if limit is not None and len(hits) >= limit:
