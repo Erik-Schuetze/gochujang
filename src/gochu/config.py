@@ -57,6 +57,11 @@ DEFAULTS: dict[str, Any] = {
         "completion_tokens_hard": 20000,
         "prompt_tokens_soft": 80000,
         "prompt_tokens_hard": 150000,
+        # A turn with no tool call spends budget and leaves no record.  After the
+        # first one, the next call is forced to use a tool with a smaller cap; a
+        # second text-only turn ends the session rather than burning the budget.
+        "text_only_turns_hard": 2,
+        "text_only_retry_tokens": 1024,
         "daily_sessions": 12,
         "daily_tokens": 1_500_000,
     },
@@ -80,6 +85,17 @@ DEFAULTS: dict[str, Any] = {
         "timeout_s": 15,
         "fetch_enabled": True,
         "search_results": 6,
+    },
+    "discovery": {
+        # Harness-side sampling of public material.  The model never supplies a
+        # query or a random seed; the harness samples and records the result.
+        "enabled": True,
+        "sources": ["wikipedia"],
+        "timeout_s": 20,
+        "max_bytes": 1024 * 1024,
+        "max_text_bytes": 12000,
+        "attempts": 3,
+        "user_agent": "gochu/0.1 (open-ended research; Wikimedia API)",
     },
     "api": {
         # Read-only Observatory API.  Defaults are loopback-only and
@@ -108,12 +124,9 @@ DEFAULTS: dict[str, Any] = {
         "wander_every_sessions": 5,
         "initial_prompt": (
             "You have a lab, a local model, memory, and tools. There is no assigned "
-            "topic. Observe what is here. Notice something odd, unexplained, or "
-            "interesting. You are free to explore informally before committing to a "
-            "formal hypothesis. You are not rewarded for output volume; you are "
-            "rewarded for better predictions, explanations that cover more "
-            "observations, experiments that discriminate, artifacts that work, and "
-            "honest records of what you got wrong."
+            "topic. Observe what is there, follow an interest, build something small, "
+            "or stop. Informal exploration needs no hypothesis. Output volume is not "
+            "a goal."
         ),
     },
 }

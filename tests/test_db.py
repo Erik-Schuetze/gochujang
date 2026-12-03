@@ -3,11 +3,13 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+from pathlib import Path
 
 import _bootstrap  # noqa: F401
 from helpers import make_paths
 
 from gochu.db import Store
+from gochu.paths import find_root
 
 
 class DbTests(unittest.TestCase):
@@ -84,6 +86,48 @@ class DbTests(unittest.TestCase):
         conn = self.store.connect(readonly=True)
         with self.assertRaises(sqlite3.OperationalError):
             conn.execute("INSERT INTO notes(id,session_id,text,created_at) VALUES ('x',NULL,'x','x')")
+
+    def test_recent_observations_excludes_heldout_and_orders_by_rowid(self):
+        sid = self.store.create_session(
+            mode="open", trigger="test", config_json="{}", model_meta_json="{}",
+            budget_json="{}")
+        first = self.store.add_observation(
+            session_id=sid, world="synthetic", action="probe",
+            action_json={"x": 0.0, "y": 0.0}, content="first",
+            features={"y1": 0.0, "y2": 0.0})
+        second = self.store.add_observation(
+            session_id=sid, world="synthetic", action="probe",
+            action_json={"x": 0.5, "y": 0.5}, content="second",
+            features={"y1": 0.5, "y2": 0.5})
+        held = self.store.add_observation(
+            session_id=sid, world="synthetic", action="probe",
+            action_json={"x": 1.0, "y": 1.0}, content="held",
+            features={"y1": 1.0, "y2": 1.0}, is_heldout=True)
+        rows = self.store.recent_observations(10)
+        ids = [row["id"] for row in rows]
+        # Same second-resolution timestamp: rowid breaks the tie.
+        self.assertEqual(ids, [second, first])
+        self.assertNotIn(held, ids)
+        self.assertEqual(
+            self.store.recent_observations(10, exclude_session=sid), [])
+        activity = self.store.recent_activity(3)
+        self.assertEqual(activity[0]["world"], "synthetic")
+        self.assertEqual(activity[0]["action"], "probe")
+
+
+class FindRootTests(unittest.TestCase):
+    def test_explicit_empty_root_is_honored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(find_root(Path(tmp)), Path(tmp).resolve())
+
+    def test_explicit_child_finds_marked_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config").mkdir()
+            (root / "config" / "gochu.toml").write_text("")
+            child = root / "a" / "b"
+            child.mkdir(parents=True)
+            self.assertEqual(find_root(child), root.resolve())
 
 
 if __name__ == "__main__":

@@ -65,3 +65,31 @@ See `docs/PAPER_REVIEW.md`. C1–C5 are the paper's commitments; the mapping to 
 tables, the scoring formula, the noise classification, and the C5 origin audit
 are our interpretations. The learning-progress-versus-prediction-error remark is
 secondhand and unquantified; Gochu may investigate it, not assume it.
+
+## D10: Synthetic noise is session-scoped
+
+`SyntheticWorld` keeps its hidden truth seeded and deterministic for calibration
+and tests, but `SessionRunner` reseeds the observation-noise stream from the
+session id. Without this, the k-th probe of every session received the k-th
+noise pair, so cross-session synthetic observations were not independent by
+ordinal (observed in sessions 1–3). The noise salt is recorded in the
+observation `source`.
+
+## D11: Discovery is sampled by the harness
+
+`discover` samples a public MediaWiki article outside the model, so the agent
+does not have to invent a random topic or formulate a search query first. The
+sample carries title, extract, categories, URL, license/attribution and a
+provenance line. It is recorded as an external observation and may be ignored.
+Sampling is on demand and never rotates topics or interrupts work. `--mode
+wander` uses one sample in an independent context with no restored agenda.
+
+## D12: A tool call is the unit of work
+
+A text-only model turn spends budget and leaves no record. After one, the harness
+forces the next call to use a tool (`tool_choice=required`) with thinking
+disabled and a smaller token cap; a second text-only turn ends the session. The
+fallback episode preserves the model's last few text/reasoning excerpts as
+claims, so unrecorded analysis is not lost. Recent observations are also written
+to `/lab/in/observations.json` so the agent does not transcribe tables into large
+tool arguments.

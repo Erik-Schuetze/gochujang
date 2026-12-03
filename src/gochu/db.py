@@ -437,6 +437,69 @@ class Store:
     def get_observation(self, oid: str) -> dict[str, Any] | None:
         return self.one("SELECT * FROM observations WHERE id=?", (oid,))
 
+    def recent_observations(self, limit: int = 24, *, exclude_heldout: bool = True,
+                            exclude_session: str | None = None,
+                            exclude_mock: bool = True) -> list[dict[str, Any]]:
+        """Newest observations first.  Held-out probes and mock plumbing runs
+        are excluded by default so a cross-session brief cannot leak calibration
+        targets or confuse scripted runs with research evidence."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if exclude_heldout:
+            clauses.append("is_heldout=0")
+        if exclude_session:
+            clauses.append("(session_id IS NULL OR session_id != ?)")
+            params.append(exclude_session)
+        if exclude_mock:
+            clauses.append("(session_id IS NULL OR session_id NOT IN "
+                           "(SELECT id FROM sessions WHERE trigger='mock'))")
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(max(1, min(200, int(limit))))
+        return self.all(
+            "SELECT id,session_id,world,action,action_json,features_json,content,"
+            "trust,is_heldout,created_at FROM observations" + where +
+            " ORDER BY created_at DESC, rowid DESC LIMIT ?", tuple(params))
+
+    def recent_activity(self, sessions: int = 3, *, exclude_session: str | None = None,
+                        exclude_mock: bool = True,
+                        limit: int = 8) -> list[dict[str, Any]]:
+        """Observation counts by world.action over the most recent sessions.
+
+        Diagnostic only: it makes repetition visible without scoring it.
+        """
+        sub = "SELECT id FROM sessions"
+        conds: list[str] = []
+        params: list[Any] = []
+        if exclude_session:
+            conds.append("id != ?")
+            params.append(exclude_session)
+        if exclude_mock:
+            conds.append("COALESCE(trigger,'') != 'mock'")
+        if conds:
+            sub += " WHERE " + " AND ".join(conds)
+        sub += " ORDER BY started_at DESC, rowid DESC LIMIT ?"
+        params.append(max(1, min(50, int(sessions))))
+        params.append(max(1, min(50, int(limit))))
+        return self.all(
+            "SELECT world, action, COUNT(*) AS n FROM observations "
+            f"WHERE session_id IN ({sub}) "
+            "GROUP BY world, action ORDER BY n DESC, world, action LIMIT ?",
+            tuple(params))
+
+    def recent_artifacts(self, limit: int = 8, *,
+                         exclude_mock: bool = True) -> list[dict[str, Any]]:
+        if exclude_mock:
+            return self.all(
+                "SELECT a.id,a.name,a.kind,a.path,a.hash,a.size,a.created_at "
+                "FROM artifacts a LEFT JOIN sessions s ON a.session_id=s.id "
+                "WHERE s.trigger IS NULL OR s.trigger != 'mock' "
+                "ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?",
+                (max(1, min(100, int(limit))),))
+        return self.all(
+            "SELECT id,name,kind,path,hash,size,created_at FROM artifacts "
+            "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (max(1, min(100, int(limit))),))
+
     # --------------------------------------------------------------- questions
     def add_question(self, *, session_id: str | None, text: str, kind: str = "exploratory",
                      scope: str | None = None, measurable_outcome: str | None = None,
@@ -716,8 +779,17 @@ class Store:
             )
         return eid
 
-    def recent_episodes(self, limit: int = 5) -> list[dict[str, Any]]:
-        return self.all("SELECT * FROM episodes ORDER BY created_at DESC LIMIT ?", (limit,))
+    def recent_episodes(self, limit: int = 5, *,
+                        exclude_mock: bool = False) -> list[dict[str, Any]]:
+        limit = max(1, min(100, int(limit)))
+        if exclude_mock:
+            return self.all(
+                "SELECT e.* FROM episodes e LEFT JOIN sessions s ON e.session_id=s.id "
+                "WHERE s.trigger IS NULL OR s.trigger != 'mock' "
+                "ORDER BY e.created_at DESC, e.rowid DESC LIMIT ?", (limit,))
+        return self.all(
+            "SELECT * FROM episodes ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (limit,))
 
     # --------------------------------------------------------------- artifacts
     def add_artifact(self, *, session_id: str | None, name: str, path: str, hash: str | None,

@@ -35,9 +35,13 @@ model server. It therefore remains available while Gochu is idle or stopped. See
 ## One session
 
 1. Acquire the session flock; mark stale `running` sessions interrupted.
-2. Create a `sessions` row; assemble a compact brief from recent episodes, open
-   questions, unresolved predictions, recent theories and notes.
-3. Loop while budgets allow: model call -> tool calls -> harness records.
+2. Create a `sessions` row; reseed the synthetic noise stream for this session;
+   write `/lab/in/observations.json`; assemble a compact brief from recent
+   episodes, open questions, unresolved predictions, recent theories, notes,
+   non-held-out observations and artifacts. Mock plumbing runs are excluded.
+3. Loop while budgets allow: model call -> tool calls -> harness records. A
+   text-only turn forces the next call to use a tool (thinking disabled for that
+   recovery call); a second text-only turn ends the session.
 4. Check pause/stop flags, wall time, model/tool/step/token budgets between calls.
 5. On exit, require a checkpoint episode or write an honest harness-generated one.
 6. Export status atomically; stop only a server this harness started.
@@ -50,6 +54,7 @@ model server. It therefore remains available while Gochu is idle or stopped. See
 | `local` | host metrics as values (CPU, load, memory, GPU sysfs, processes, disk, timing) | local |
 | `compute` | agent-written Python/shell in the sandbox | compute |
 | `web` | SearXNG search + public-IP-only fetch; untrusted envelope | external |
+| `discover` | harness-sampled random Wikipedia article: title, intro, categories, URL, provenance; no model-supplied query | external |
 
 Every observation stores `features_json` so predictions are scored numerically
 by the harness, not judged from prose.
@@ -74,6 +79,9 @@ self-predictions, strategy experiments, or the dashboard. Those are M2–M6.
 - The harness scores errors; the model never scores itself.
 - No curriculum, topic quota, or productivity target. Evidence balance by trust
   is a diagnostic, not a score.
+- Discovery is an offer, not an assignment. `discover` samples public material
+  in the harness; the agent may ignore it. `--mode wander` starts an independent
+  context from one sample without the accumulated brief.
 
 ## Security
 

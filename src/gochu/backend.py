@@ -278,6 +278,7 @@ class MockBackend:
         self.calls.append({
             "messages": messages, "tools": tools, "effort": effort,
             "thinking": thinking, "max_tokens": max_tokens,
+            "tool_choice": tool_choice,
         })
         spec: Any
         if self.responses:

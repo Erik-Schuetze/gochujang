@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import tempfile
@@ -17,7 +18,7 @@ from gochu.loop import SessionRunner, record_missing_checkpoint
 from gochu.mock_session import demo_responses
 from gochu.server import ServerManager, proc_start_ticks
 from gochu.tools import SessionTools
-from gochu.worlds import build_registry
+from gochu.worlds import DiscoveryWorld, build_registry
 
 
 class MockLoopTests(unittest.TestCase):
@@ -201,6 +202,174 @@ class BudgetConsolidationTests(unittest.TestCase):
         again = record_missing_checkpoint(self.store, self.paths, sid,
                                           "budget_exhausted", source="recover")
         self.assertEqual(again, eid)
+
+
+class TextOnlyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paths = make_paths(self.tmp.name)
+        self.cfg = load_config(self.paths)
+        self.store = Store(self.paths)
+        self.store.migrate()
+        self.registry = build_registry(self.paths, self.cfg)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _runner(self, script, mode="open"):
+        backend = MockBackend(script)
+        runner = SessionRunner(paths=self.paths, cfg=self.cfg, store=self.store,
+                               backend=backend, registry=self.registry,
+                               mode=mode, trigger="test")
+        return runner, backend
+
+    def test_text_only_turn_forces_a_tool_next(self):
+        script = [
+            {"content": "I am thinking about the grid."},
+            {"tool_calls": [
+                {"name": "checkpoint", "arguments": {"title": "t", "summary": "s"}},
+                {"name": "finish", "arguments": {"reason": "done"}},
+            ]},
+        ]
+        runner, backend = self._runner(script)
+        result = runner.run()
+        self.assertEqual(result["state"], "finished")
+        self.assertEqual(backend.calls[1]["tool_choice"], "required")
+        self.assertFalse(backend.calls[1]["thinking"])
+        self.assertLessEqual(backend.calls[1]["max_tokens"], 1024)
+        self.assertEqual(result["text_only_turns"], 0)
+
+    def test_two_text_only_turns_end_the_session(self):
+        runner, _ = self._runner([
+            {"content": "first analysis"},
+            {"content": "second analysis"},
+        ])
+        result = runner.run()
+        self.assertEqual(result["state"], "text_only")
+        self.assertEqual(result["text_only_turns"], 2)
+        episode = self.store.recent_episodes(1)[0]
+        self.assertIn("Model text", episode["summary"])
+        self.assertIn("second analysis", episode["summary"])
+
+    def test_unrecorded_model_text_is_preserved_in_fallback_episode(self):
+        runner, _ = self._runner([
+            {"content": "unrecorded analysis: corner second difference -0.45"},
+        ])
+        result = runner.run()
+        self.assertEqual(result["state"], "finished")
+        episode = self.store.recent_episodes(1)[0]
+        self.assertIn("unrecorded analysis", episode["summary"])
+        self.assertIn("Model text", episode["summary"])
+
+    def test_brief_includes_recent_observations_and_omits_heldout(self):
+        sid = self.store.create_session(
+            mode="open", trigger="test", config_json="{}", model_meta_json="{}",
+            budget_json="{}")
+        normal = self.store.add_observation(
+            session_id=sid, world="synthetic", action="probe",
+            action_json={"x": 0.25, "y": -0.5}, content="a normal draw",
+            features={"y1": 1.25, "y2": -0.5}, source="test", trust="harness")
+        held = self.store.add_observation(
+            session_id=sid, world="synthetic", action="probe",
+            action_json={"x": 0.75, "y": 0.5}, content="a held-out draw",
+            features={"y1": 0.75, "y2": 0.5}, source="test", trust="harness",
+            is_heldout=True)
+        runner, backend = self._runner([
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "inspect"}}]}])
+        runner.run()
+        brief = backend.calls[0]["messages"][1]["content"]
+        self.assertIn("Recent observations", brief)
+        self.assertIn(normal, brief)
+        self.assertNotIn(held, brief)
+        self.assertIn("Budget:", brief)
+
+    def test_session_writes_machine_readable_observation_export(self):
+        sid = self.store.create_session(
+            mode="open", trigger="test", config_json="{}", model_meta_json="{}",
+            budget_json="{}")
+        oid = self.store.add_observation(
+            session_id=sid, world="synthetic", action="probe",
+            action_json={"x": 0.25, "y": -0.5}, content="a normal draw",
+            features={"y1": 1.25, "y2": -0.5}, source="test", trust="harness")
+        runner, backend = self._runner([
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "inspect"}}]}])
+        runner.run()
+        path = self.paths.lab_in / "observations.json"
+        self.assertTrue(path.exists())
+        data = json.loads(path.read_text())
+        self.assertIn(oid, [row["id"] for row in data["observations"]])
+        brief = backend.calls[0]["messages"][1]["content"]
+        self.assertIn("/lab/in/observations.json", brief)
+
+    def test_model_text_digest_skips_chat_errors(self):
+        sid = self.store.create_session(
+            mode="open", trigger="test", config_json="{}", model_meta_json="{}",
+            budget_json="{}")
+        self.store.next_step(sid, "model", "chat", "completed", {
+            "content": "useful analysis before the errors",
+            "reasoning_excerpt": ""})
+        for _ in range(4):
+            self.store.next_step(sid, "model", "chat_error", "failed", {
+                "error": "model HTTP 500: malformed tool arguments"})
+        eid = record_missing_checkpoint(self.store, self.paths, sid, "model_error")
+        episode = self.store.one("SELECT * FROM episodes WHERE id=?", (eid,))
+        self.assertIn("useful analysis before the errors", episode["summary"])
+
+    def test_mock_session_records_do_not_enter_the_brief(self):
+        mock_sid = self.store.create_session(
+            mode="open", trigger="mock", config_json="{}", model_meta_json="{}",
+            budget_json="{}")
+        qid = self.store.add_question(session_id=mock_sid,
+                                      text="mock question about probes")
+        self.store.add_theory(session_id=mock_sid, question_id=qid,
+                              statement="mock theory about linearity")
+        mock_obs = self.store.add_observation(
+            session_id=mock_sid, world="synthetic", action="probe",
+            action_json={"x": 0.1, "y": 0.1}, content="mock draw",
+            features={"y1": 0.1, "y2": 0.1}, source="mock", trust="harness")
+        self.store.add_episode(session_id=mock_sid, title="Mock plumbing episode",
+                               summary="scripted run, not research")
+        runner, backend = self._runner([
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "inspect"}}]}])
+        runner.run()
+        brief = backend.calls[0]["messages"][1]["content"]
+        self.assertNotIn("mock question", brief)
+        self.assertNotIn("mock theory", brief)
+        self.assertNotIn(mock_obs, brief)
+        self.assertNotIn("Mock plumbing episode", brief)
+
+    def test_wander_uses_an_independent_context_and_records_the_sample(self):
+        sid = self.store.create_session(
+            mode="open", trigger="test", config_json="{}", model_meta_json="{}",
+            budget_json="{}")
+        self.store.add_episode(session_id=sid, title="Prior agenda episode",
+                               summary="This must not be in a wander brief.")
+
+        class FakeDiscovery(DiscoveryWorld):
+            def _fetch_json(self, spec):
+                return {"query": {"pages": [{
+                    "pageid": 7,
+                    "title": "Test Sample",
+                    "extract": "An unfamiliar sample. " * 12,
+                    "fullurl": "https://en.wikipedia.org/wiki/Test_Sample",
+                    "categories": [],
+                }]}}, "https://en.wikipedia.org/w/api.php"
+
+        self.registry.worlds["discover"] = FakeDiscovery({"enabled": True})
+        runner, backend = self._runner([
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "done"}}]}],
+            mode="wander")
+        result = runner.run()
+        brief = backend.calls[0]["messages"][1]["content"]
+        self.assertIn("Independent context", brief)
+        self.assertIn("Test Sample", brief)
+        self.assertNotIn("Prior agenda episode", brief)
+        self.assertEqual(result["state"], "finished")
+        row = self.store.one("SELECT * FROM observations WHERE world='discover'")
+        self.assertIsNotNone(row)
+        session = self.store.get_session(result["session_id"])
+        self.assertEqual(session["mode"], "wander")
 
 
 class RecoveryTests(unittest.TestCase):

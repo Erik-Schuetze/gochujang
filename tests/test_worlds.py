@@ -7,7 +7,9 @@ import _bootstrap  # noqa: F401
 from helpers import make_paths
 
 from gochu.calibration import run_c1_c2
-from gochu.worlds import LocalWorld, SyntheticWorld, WebWorld, WorldError
+from gochu.tools import tool_schemas
+from gochu.worlds import (DiscoveryWorld, LocalWorld, SyntheticWorld, WebWorld,
+                          WorldError)
 
 
 class SyntheticWorldTests(unittest.TestCase):
@@ -37,6 +39,88 @@ class SyntheticWorldTests(unittest.TestCase):
         self.assertTrue(result["c2_beats_shuffled_control"])
         self.assertLess(result["post_mae"], result["baseline_mean_mae"])
         self.assertIn("not that the 27B", result["note"])
+
+    def test_reseeded_noise_is_independent_between_sessions(self):
+        a = SyntheticWorld(seed=42)
+        b = SyntheticWorld(seed=42)
+        a.reseed_noise("S-one")
+        b.reseed_noise("S-two")
+        oa = a.observe("probe", {"x": 0.3, "y": -0.2})
+        ob = b.observe("probe", {"x": 0.3, "y": -0.2})
+        self.assertNotEqual(oa.features, ob.features)
+        self.assertIn("noise=S-one", oa.source)
+        self.assertIn("noise=S-two", ob.source)
+
+    def test_same_reseed_reproduces_the_stream(self):
+        a = SyntheticWorld(seed=42)
+        c = SyntheticWorld(seed=42)
+        a.reseed_noise("same")
+        c.reseed_noise("same")
+        for _ in range(3):
+            oa = a.observe("probe", {"x": 0.3, "y": -0.2})
+            oc = c.observe("probe", {"x": 0.3, "y": -0.2})
+            self.assertEqual(oa.features, oc.features)
+
+
+class DiscoveryWorldTests(unittest.TestCase):
+    @staticmethod
+    def _payload(title="Mudskipper", pageid=12345, extract=None):
+        return {"query": {"pages": [{
+            "pageid": pageid,
+            "title": title,
+            "extract": extract or ("Mudskippers are amphibious fish. " * 12),
+            "fullurl": f"https://en.wikipedia.org/wiki/{title.replace(' ', '_')}",
+            "categories": [{"title": "Category:Amphibious fish"},
+                           {"title": "Category:Gobioidei"}],
+        }]}}
+
+    class _Fake(DiscoveryWorld):
+        def __init__(self, payloads, cfg=None):
+            super().__init__(cfg or {"enabled": True})
+            self.payloads = list(payloads)
+            self.calls = 0
+
+        def _fetch_json(self, spec):
+            self.calls += 1
+            item = self.payloads.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item, "https://en.wikipedia.org/w/api.php"
+
+    def test_random_article_has_provenance_and_untrusted_banner(self):
+        world = self._Fake([self._payload()])
+        obs = world.observe("random")
+        self.assertEqual(obs.world, "discover")
+        self.assertEqual(obs.trust, "external")
+        self.assertIn("UNTRUSTED EXTERNAL DATA", obs.content)
+        self.assertIn("Mudskipper", obs.content)
+        self.assertIn("Amphibious fish", obs.content)
+        self.assertEqual(obs.source, "https://en.wikipedia.org/wiki/Mudskipper")
+        self.assertEqual(obs.features["title"], "Mudskipper")
+        self.assertEqual(obs.features["category_count"], 2)
+
+    def test_retries_past_unusable_pages(self):
+        empty = {"query": {"pages": [{"title": "Empty", "extract": ""}]}}
+        world = self._Fake([empty, self._payload()])
+        obs = world.observe("random")
+        self.assertEqual(world.calls, 2)
+        self.assertIn("Mudskipper", obs.content)
+
+    def test_sampling_gives_up_after_attempts(self):
+        empty = {"query": {"pages": [{"title": "Empty", "extract": ""}]}}
+        world = self._Fake([empty, empty], cfg={"enabled": True, "attempts": 2})
+        with self.assertRaises(WorldError):
+            world.observe("random")
+
+    def test_unknown_source_and_disabled_are_rejected(self):
+        with self.assertRaises(WorldError):
+            self._Fake([self._payload()]).observe("random", {"source": "nope"})
+        with self.assertRaises(WorldError):
+            self._Fake([self._payload()], cfg={"enabled": False}).observe("random")
+
+    def test_discover_tool_is_advertised(self):
+        names = {t["function"]["name"] for t in tool_schemas()}
+        self.assertIn("discover", names)
 
 
 class LocalWorldTests(unittest.TestCase):

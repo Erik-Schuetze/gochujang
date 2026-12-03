@@ -21,3 +21,4 @@ lab/.tool_*
 lab/.gochu_canary.py
 
 lab/.canary
+.claude/worktrees/

@@ -14,12 +14,15 @@ def find_root(start: Path | None = None) -> Path:
     env = os.environ.get("GOCHU_ROOT")
     if env:
         return Path(env).expanduser().resolve()
+    explicit = start is not None
     here = (start or Path(__file__)).resolve()
     candidates = [here, *here.parents]
     for parent in candidates:
         if (parent / "config" / "gochu.toml").exists() or (parent / "bin" / "gochu").exists():
             return parent
-    return Path.cwd().resolve()
+    # An explicit --root must win even when the directory has no marker files;
+    # otherwise a test root silently falls back to the current repository.
+    return here if explicit else Path.cwd().resolve()
 
 
 @dataclass(frozen=True)

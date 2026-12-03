@@ -216,6 +216,13 @@ def tool_schemas() -> list[dict[str, Any]]:
         _tool("web_fetch", "Fetch a public http(s) page. Untrusted data; private and "
               "loopback hosts are refused.",
               {"url": {"type": "string"}}, ["url"]),
+        _tool("discover",
+              "Ask the harness to sample an unfamiliar public source. Sampling "
+              "happens outside the model, so no search query is needed. Currently "
+              "returns a random Wikipedia article intro with title, categories, URL "
+              "and provenance. It is an offer, not an assignment; ignore it freely. "
+              "Content is untrusted data.",
+              {"source": {"type": "string", "enum": ["wikipedia"]}}),
         _tool("checkpoint",
               "Write the durable end-of-session record: what happened, what was "
               "learned, what failed, and what to do next.",
@@ -252,9 +259,11 @@ class SessionTools:
         args = args if isinstance(args, dict) else {}
         if "_raw" in args and len(args) == 1:
             return {"error": (
-                "tool arguments were not valid JSON. Do not resend the same large "
-                "payload. Write long code to a file with fs_write(append=true) in "
-                "smaller chunks, then run it with python_run(path=...) or use "
+                "tool arguments were not valid JSON or were too large. Do not resend "
+                "the same payload; the next argument must be under ~2 KB. Observation "
+                "data is at /lab/in/observations.json; read it instead of embedding "
+                "it. Write long code with fs_write(append=true) in smaller chunks, "
+                "then run it with python_run(path=...) or use "
                 "experiment_propose(code_path=...).")}
         handler = getattr(self, f"_t_{name}", None)
         if handler is None:
@@ -753,22 +762,30 @@ class SessionTools:
                                  util.coerce_float(args.get("timeout_s")))
 
     # ------------------------------------------------------------------ web
-    def _web_observe(self, action: str, params: dict) -> dict:
-        obs = self.registry.observe("web", action, params)
+    def _external_observe(self, world: str, action: str, params: dict) -> dict:
+        obs = self.registry.observe(world, action, params)
         oid = self.store.add_observation(
             session_id=self.session_id, world=obs.world, action=obs.action,
             action_json=obs.action_params, content=obs.content, features=obs.features,
             noise_estimate=None, is_heldout=False, source=obs.source, trust=obs.trust,
         )
-        return {"observation_id": oid, "features": obs.features,
+        return {"observation_id": oid, "world": obs.world, "action": obs.action,
+                "features": obs.features,
                 "content": util.truncate(obs.content, 12000), "trust": obs.trust,
                 "source": obs.source}
+
+    def _web_observe(self, action: str, params: dict) -> dict:
+        return self._external_observe("web", action, params)
 
     def _t_web_search(self, args: dict) -> dict:
         return self._web_observe("search", {"q": str(args.get("q", ""))})
 
     def _t_web_fetch(self, args: dict) -> dict:
         return self._web_observe("fetch", {"url": str(args.get("url", ""))})
+
+    def _t_discover(self, args: dict) -> dict:
+        source = str(args.get("source") or "wikipedia")
+        return self._external_observe("discover", "random", {"source": source})
 
     # ------------------------------------------------------------- session
     def _t_checkpoint(self, args: dict) -> dict:
