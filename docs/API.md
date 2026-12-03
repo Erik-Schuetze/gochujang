@@ -204,8 +204,10 @@ read-only root filesystem, `/data` mounted read-only, `/tmp` writable, and
 The read token must come from a Kubernetes `Secret` as `GOCHU_API_TOKEN`
 (a non-loopback bind requires authentication). CI publishes
 `ghcr.io/erik-schuetze/gochu-api` for `linux/amd64` on `main` with a
-`sha-<short>` tag; the cluster pins the reported digest. Use `/v1/health` for
-readiness and liveness (with the bearer token).
+`sha-<short>` tag; the cluster pins the reported digest. Current build:
+`sha-17cfbda93238`, digest
+`sha256:c4ef34e21b9ba0af5b79e99ca328e9bd4202eba691da07caaaab80c59b628122`.
+Use `/v1/health` for readiness and liveness (with the bearer token).
 
 ### Shutdown behavior
 
