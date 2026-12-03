@@ -14,7 +14,7 @@ from helpers import REPO, make_paths
 
 from gochu import util
 from gochu.backend import BackendError, ChatResult, MockBackend, ToolCall
-from gochu.config import load as load_config
+from gochu.config import DEFAULTS, load as load_config
 from gochu.db import Store
 from gochu.loop import (
     BRIEF_OBSERVATIONS_PER_SOURCE,
@@ -594,9 +594,12 @@ text_only_turns_hard = 999
         # produce a traceback there.
         self.assertIsInstance(cfg.get("budgets.tool_calls_hard"), int)
 
-    def test_sandbox_require_cgroup_defaults_false_and_is_consumed(self) -> None:
+    def test_sandbox_require_cgroup_baseline_and_is_consumed(self) -> None:
+        # The workstation baseline requires cgroups, while the code default
+        # stays false so hosts without usable cgroups can run best-effort.
         cfg = load_config(self.paths)
-        self.assertFalse(cfg.get("sandbox.require_cgroup"))
+        self.assertTrue(cfg.get("sandbox.require_cgroup"))
+        self.assertFalse(DEFAULTS["sandbox"]["require_cgroup"])
         (self.paths.config / "gochu.toml").write_text("""
 [sandbox]
 require_cgroup = "true"
@@ -604,7 +607,7 @@ require_cgroup = "true"
         self.assertTrue(load_config(self.paths).get("sandbox.require_cgroup"))
         # The shipped configuration documents the knob explicitly.
         shipped = (REPO / "config" / "gochu.toml").read_text()
-        self.assertIn("require_cgroup = false", shipped)
+        self.assertIn("require_cgroup = true", shipped)
 
 
 class WebPolicyTests(unittest.TestCase):

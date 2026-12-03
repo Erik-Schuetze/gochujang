@@ -51,9 +51,10 @@ text_only_retry_tokens = 1024
 [sandbox]
 enabled = true
 # Refuse to run when cgroup resource controls are unavailable instead of
-# degrading to best-effort limits.  Consumed by the sandbox backend; the
-# default keeps the current behavior on hosts without usable cgroups.
-require_cgroup = false
+# degrading to best-effort limits.  This workstation is the observation-period
+# baseline: cgroups are required here, while the code default (DEFAULTS) stays
+# false for portability to hosts without usable cgroups.
+require_cgroup = true
 memory_mib = 2048
 wall_s = 300
 wall_hard_s = 600
