@@ -13,12 +13,15 @@ M1 ships four adapters:
 
 from __future__ import annotations
 
+import errno
 import glob
 import json
 import os
 import random
 import secrets
 import shutil
+import stat
+import tempfile
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -377,7 +380,9 @@ class LocalWorld(World):
         for dirpath, _dirs, files in os.walk(self.lab):
             for name in files:
                 try:
-                    lab_bytes += (Path(dirpath) / name).stat().st_size
+                    # lstat: never follow a model-planted symlink out of the lab
+                    # (existence/size leak; the symlink's own size is reported).
+                    lab_bytes += (Path(dirpath) / name).lstat().st_size
                     lab_files += 1
                 except OSError:
                     pass
@@ -435,7 +440,9 @@ class LocalWorld(World):
             for name in names:
                 p = Path(dirpath) / name
                 try:
-                    size = p.stat().st_size
+                    # lstat: a symlink in the model-writable lab must not let it
+                    # probe host-file existence or sizes through this channel.
+                    size = p.lstat().st_size
                 except OSError:
                     continue
                 files += 1
@@ -453,6 +460,148 @@ class LocalWorld(World):
 # --------------------------------------------------------------------------
 # compute: sandboxed snippets the agent writes
 # --------------------------------------------------------------------------
+# The sandbox sees the harness-private scratch directory read-only at this
+# mount point.  It is never inside the model-writable lab, so a sandboxed
+# process cannot replace, link to, or otherwise tamper with the probe file.
+_COMPUTE_MOUNT = "/gochu-code"
+
+
+def _assert_real_directory(path: Path) -> None:
+    """Fail closed unless ``path`` and every component are real directories.
+
+    ``lstat`` does not follow the final component, so a symlink at any level is
+    rejected.  Probe files are only created beneath a directory that passed
+    this check.
+    """
+    current = Path(os.path.abspath(path))
+    while True:
+        try:
+            st = os.lstat(current)
+        except OSError as exc:
+            raise WorldError(
+                "compute scratch directory is unavailable; refusing to run"
+            ) from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise WorldError(
+                "compute scratch path has a symlink component; refusing to run")
+        if current.parent == current:
+            break
+        current = current.parent
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise WorldError(
+            "compute scratch path is not a real directory; refusing to run")
+
+
+def _create_private_file(directory: Path, suffix: str, data: bytes = b""
+                         ) -> tuple[Path, os.stat_result]:
+    """Create a fresh ``0600`` regular file with a random, exclusive name.
+
+    ``O_EXCL`` makes a pre-existing path (including a planted symlink) an
+    error rather than a target; ``O_NOFOLLOW`` additionally refuses a symlink
+    on platforms where the final component could be raced between lookup and
+    open.  The file is harness-owned inside a ``0700`` harness-owned directory.
+    """
+    _assert_real_directory(directory)
+    name = f"probe-{secrets.token_hex(16)}{suffix}"
+    path = directory / name
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError as exc:
+        raise WorldError(
+            "compute scratch file already exists; refusing to run") from exc
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR):
+            raise WorldError(
+                "compute scratch file is not a safe regular file; "
+                "refusing to run") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            raise WorldError(
+                "compute scratch file is not harness-owned; refusing to run")
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:  # pragma: no cover - defensive
+                raise WorldError("could not write compute scratch file")
+            view = view[written:]
+    except BaseException:
+        # Remove only the entry we just created; unlink never follows links.
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(fd)
+    return path, st
+
+
+def _read_private_result(path: Path, cap: int | None = None) -> str:
+    """Read a harness-created result file without following symlinks.
+
+    ``lstat`` first asserts a regular file owned by this process; the file is
+    then opened with ``O_NOFOLLOW`` and ``fstat`` is compared with the earlier
+    ``lstat`` so a swap between the two steps is detected.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        raise WorldError(
+            "compute result is unavailable; refusing to read") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise WorldError("compute result is not a regular file; refusing to read")
+    if st.st_uid != os.geteuid():
+        raise WorldError(
+            "compute result is not harness-owned; refusing to read")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise WorldError(
+            "compute result could not be opened safely; refusing to read") from exc
+    try:
+        fst = os.fstat(fd)
+        if (not stat.S_ISREG(fst.st_mode)
+                or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino)
+                or fst.st_uid != os.geteuid()):
+            raise WorldError(
+                "compute result changed while being read; refusing to read")
+        chunks: list[bytes] = []
+        remaining = cap
+        while remaining is None or remaining > 0:
+            size = 65536 if remaining is None else min(65536, remaining)
+            chunk = os.read(fd, size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            if remaining is not None:
+                remaining -= len(chunk)
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8", "replace")
+
+
+def _cleanup_private_directory(directory: Path,
+                               names: list[str]) -> None:
+    """Remove only the known entries we created; never follow links."""
+    for name in names:
+        try:
+            os.unlink(directory / name)
+        except OSError:
+            pass
+    try:
+        os.rmdir(directory)
+    except OSError:
+        pass
+
+
 class ComputeWorld(World):
     name = "compute"
     description = (
@@ -483,39 +632,61 @@ class ComputeWorld(World):
             raise WorldError("empty code")
         timeout = min(float(params.get("timeout_s", 120)), self.cfg.get("wall_s", 300))
         if language == "python":
-            inner = self.lab / ".compute_probe.py"
-            inner.write_text(code)
-            command = ["/usr/bin/python3", "-I", "/lab/.compute_probe.py"]
+            suffix = ".py"
+            command_prefix = ["/usr/bin/python3", "-I"]
         elif language == "shell":
-            inner = self.lab / ".compute_probe.sh"
-            inner.write_text(code)
-            command = ["/bin/sh", "/lab/.compute_probe.sh"]
+            suffix = ".sh"
+            command_prefix = ["/bin/sh"]
         else:
             raise WorldError("language must be python or shell")
+
+        # Never place the probe in the model-writable lab.  It lives in a fresh
+        # harness-owned 0700 directory, is created with a cryptographically
+        # random name under O_CREAT|O_EXCL|O_NOFOLLOW, and is bound read-only
+        # into the sandbox.  A sandboxed process therefore cannot replace it
+        # with a symlink or pre-create it.
+        private_dir = Path(tempfile.mkdtemp(prefix="gochu-compute-"))
+        cleanup_names: list[str] = []
         try:
-            result: RunResult = sandbox_run(command, lab=self.lab, cfg=self.cfg,
-                                            timeout_s=timeout)
-        finally:
+            _assert_real_directory(private_dir)
+            probe, _probe_stat = _create_private_file(
+                private_dir, suffix, code.encode("utf-8"))
+            cleanup_names.append(probe.name)
+            out_path, _out_stat = _create_private_file(private_dir, ".out")
+            cleanup_names.append(out_path.name)
+            err_path = out_path.with_suffix(out_path.suffix + ".err")
+            cleanup_names.append(err_path.name)
+            command = command_prefix + [f"{_COMPUTE_MOUNT}/{probe.name}"]
+            result: RunResult = sandbox_run(
+                command, lab=self.lab, cfg=self.cfg, timeout_s=timeout,
+                stdout_path=out_path,
+                extra_ro_binds=[(private_dir, _COMPUTE_MOUNT)])
             try:
-                inner.unlink()
-            except OSError:
-                pass
+                output_cap = int(self.cfg.get("output_bytes", 10 * 1024 * 1024))
+            except (TypeError, ValueError):
+                output_cap = 10 * 1024 * 1024
+            stdout = _read_private_result(out_path, max(1, output_cap))
+            stderr = _read_private_result(
+                err_path, max(1, min(output_cap, 1024 * 1024)))
+        finally:
+            _cleanup_private_directory(private_dir, cleanup_names)
+
         features = {
             "exit_code": result.exit_code,
             "wall_s": round(result.wall_time, 3),
-            "stdout_bytes": len(result.stdout.encode()),
-            "stderr_bytes": len(result.stderr.encode()),
-            "stdout_lines": result.stdout.count("\n"),
+            "stdout_bytes": len(stdout.encode()),
+            "stderr_bytes": len(stderr.encode()),
+            "stdout_lines": stdout.count("\n"),
             "timed_out": result.timed_out,
         }
-        excerpt = util.truncate(result.stdout, 3000)
+        excerpt = util.truncate(stdout, 3000)
         content = (
             f"compute run ({language}) exit={result.exit_code} "
             f"wall={features['wall_s']}s timed_out={result.timed_out}\n"
             f"--- stdout ---\n{excerpt}"
         )
-        if result.stderr:
-            content += "\n--- stderr ---\n" + util.truncate(result.stderr, 1200)
+        if stderr:
+            content += "\n--- stderr ---\n" + util.truncate(stderr, 1200)
         return Observation(
             world=self.name, action="run", content=content, features=features,
             source=f"compute:{language}", trust=self.trust, is_heldout=heldout,
@@ -974,12 +1145,24 @@ class DiscoveryWorld(World):
             raise WorldError(f"discover world has no action {action!r}")
         if not bool(self.cfg.get("enabled", True)):
             raise WorldError("discovery is disabled by configuration")
-        source_key = str((params or {}).get("source") or self._default_source())
-        spec = DISCOVERY_SOURCES.get(source_key)
-        if spec is None:
-            raise WorldError(
-                f"unknown discovery source {source_key!r}; "
-                f"have {sorted(DISCOVERY_SOURCES)}")
+        # A model-supplied source is a hint only: it must be one of the
+        # harness-configured [discovery].sources.  Unknown or disabled sources
+        # fail closed instead of silently widening the fetch surface.
+        requested_source = (params or {}).get("source")
+        allowed_sources = self._configured_sources()
+        if requested_source:
+            source_key = str(requested_source)
+            if source_key not in allowed_sources:
+                if source_key not in DISCOVERY_SOURCES:
+                    raise WorldError(
+                        f"unknown discovery source {source_key!r}; "
+                        f"have {sorted(DISCOVERY_SOURCES)}")
+                raise WorldError(
+                    f"discovery source {source_key!r} is not allowed by "
+                    f"[discovery].sources (allowed: {allowed_sources})")
+        else:
+            source_key = self._default_source()
+        spec = DISCOVERY_SOURCES[source_key]
         page = self._sample(spec)
         categories = page.get("categories") or []
         category_text = ", ".join(categories[:8]) if categories else "(none returned)"
@@ -1005,15 +1188,22 @@ class DiscoveryWorld(World):
             "title": page["title"],
             "source": source_key,
         }
+        # ``page["url"]`` is the human article/work URL (a citation), not the
+        # URL we actually fetched.  The response metadata describes the API
+        # request and must drive final_url/status/type/hash; never present the
+        # unfetched article URL as the fetched final URL.
+        article_url = page["url"]
+        api_final_url = page.get("api_final_url")
         provenance: dict[str, Any] = {
             "source": source_key,
             "label": spec["label"],
             "title": page["title"],
-            "url": page["url"],
+            "url": article_url,
+            "article_url": article_url,
             "retrieved_at": retrieved_at,
             "attribution": spec["license"],
             "requested_url": page.get("requested_url"),
-            "api_final_url": page.get("api_final_url"),
+            "api_final_url": api_final_url,
             "http_status": page.get("http_status"),
             "content_type": page.get("content_type"),
             "raw_sha256": page.get("raw_sha256"),
@@ -1024,9 +1214,9 @@ class DiscoveryWorld(World):
             provenance["doi"] = page["doi"]
         return Observation(
             world=self.name, action="random", content=content, features=features,
-            source=page["url"], trust=self.trust, is_heldout=heldout,
+            source=article_url, trust=self.trust, is_heldout=heldout,
             action_params={"source": source_key},
-            requested_url=page.get("requested_url"), final_url=page["url"],
+            requested_url=page.get("requested_url"), final_url=api_final_url,
             retrieved_at=retrieved_at, http_status=page.get("http_status"),
             content_type=page.get("content_type"),
             raw_sha256=page.get("raw_sha256"), provenance=provenance,

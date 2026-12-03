@@ -3,23 +3,28 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import os
+import stat
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import _bootstrap  # noqa: F401
 from helpers import make_paths
 
-from gochu import net
+from gochu import net, sandbox
 from gochu.calibration import run_c1_c2
+from gochu.sandbox import RunResult
 from gochu.tools import tool_schemas
-from gochu.worlds import (DISCOVERY_SOURCES, DiscoveryWorld, LocalWorld,
-                          Observation, SyntheticWorld, WebWorld, WorldError,
-                          _deinvert_abstract, _parse_openalex,
-                          _parse_random_page)
+from gochu.worlds import (DISCOVERY_SOURCES, ComputeWorld, DiscoveryWorld,
+                          LocalWorld, Observation, SyntheticWorld, WebWorld,
+                          WorldError, _create_private_file, _deinvert_abstract,
+                          _parse_openalex, _parse_random_page,
+                          _read_private_result)
 
 
 # --------------------------------------------------------------------------
@@ -288,6 +293,188 @@ class LocalWorldTests(unittest.TestCase):
             self.skipTest("numpy unavailable")
         self.assertGreater(obs.features["mean_ms"], 0)
         self.assertEqual(obs.features["reps"], 3)
+
+    def test_lab_tree_does_not_follow_symlinks(self):
+        """A model-planted lab symlink must not leak host size/existence."""
+        host_file = Path(self.tmp.name) / "host_secret.bin"
+        host_file.write_bytes(b"x" * 1_000_000)
+        link = self.paths.lab / "host_link"
+        os.symlink(host_file, link)
+        real = self.paths.lab / "real.txt"
+        real.write_bytes(b"abc")
+
+        obs = self.world.observe("lab_tree", {"depth": 3})
+        expected_bytes = os.lstat(link).st_size + os.lstat(real).st_size
+        self.assertEqual(obs.features["bytes"], expected_bytes)
+        self.assertLess(obs.features["bytes"], 1_000_000)
+        self.assertEqual(obs.features["files"], 2)
+
+        disk = self.world.observe("disk")
+        self.assertEqual(disk.features["lab_bytes"], expected_bytes)
+
+
+# --------------------------------------------------------------------------
+# compute: harness-private probe files
+# --------------------------------------------------------------------------
+
+def _fake_run(stdout: bytes = b"fake ok\n", *, on_call=None):
+    def run(command, *, lab, cfg, timeout_s=None, env=None, stdout_path=None,
+            extra_ro_binds=None):
+        if on_call is not None:
+            on_call(command=command, lab=lab, stdout_path=stdout_path,
+                    extra_ro_binds=extra_ro_binds)
+        if stdout_path is not None:
+            if not stdout_path.exists():
+                stdout_path.write_bytes(stdout)
+            elif not stdout_path.is_symlink():
+                stdout_path.write_bytes(stdout)
+            err = stdout_path.with_suffix(stdout_path.suffix + ".err")
+            if not err.exists() and not err.is_symlink():
+                err.write_bytes(b"")
+        return RunResult(
+            exit_code=0, stdout=stdout.decode("utf-8", "replace"), stderr="",
+            wall_time=0.01, timed_out=False, truncated=False,
+            argv=list(command))
+    return run
+
+
+class ComputeWorldTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.paths = make_paths(self.tmp.name)
+        self.host_file = Path(self.tmp.name) / "host_secret.txt"
+        self.host_file.write_text("HOST SECRET — must not change")
+        self.world = ComputeWorld(self.paths.lab, {"wall_s": 30})
+
+    def test_private_probe_is_random_harness_owned_and_cleaned_up(self):
+        record: dict = {}
+
+        def inspect(*, command, lab, stdout_path, extra_ro_binds):
+            private = extra_ro_binds[0][0]
+            record["private"] = private
+            record["mount"] = extra_ro_binds[0][1]
+            record["lab"] = lab
+            record["command"] = list(command)
+            name = command[-1].rsplit("/", 1)[-1]
+            probe = private / name
+            record["probe_name"] = name
+            st = os.lstat(probe)
+            record["probe_mode"] = stat.S_IMODE(st.st_mode)
+            record["probe_uid"] = st.st_uid
+            record["probe_content"] = probe.read_text()
+            record["lab_files"] = sorted(
+                p.name for p in Path(lab).iterdir() if p.is_file())
+
+        with mock.patch("gochu.worlds.sandbox_run", _fake_run(on_call=inspect)):
+            obs = self.world.observe(
+                "run", {"language": "python", "code": "print('ok')"})
+
+        self.assertEqual(record["probe_content"], "print('ok')")
+        self.assertRegex(record["probe_name"], r"^probe-[0-9a-f]{32}\.py$")
+        self.assertEqual(record["probe_mode"], 0o600)
+        self.assertEqual(record["probe_uid"], os.geteuid())
+        self.assertEqual(record["mount"], "/gochu-code")
+        self.assertFalse(str(record["private"]).startswith(str(self.paths.lab)))
+        self.assertEqual(record["lab_files"], [])
+        self.assertFalse(record["private"].exists(),
+                         "harness scratch directory must be removed")
+        self.assertIn("fake ok", obs.content)
+
+    def test_two_probes_use_distinct_random_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            first, _ = _create_private_file(directory, ".py", b"a")
+            second, _ = _create_private_file(directory, ".py", b"b")
+            self.assertNotEqual(first.name, second.name)
+            self.assertRegex(first.name, r"^probe-[0-9a-f]{32}\.py$")
+
+    def test_probe_creation_refuses_preexisting_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            fixed = "a" * 32
+            target = directory / f"probe-{fixed}.py"
+            os.symlink(self.host_file, target)
+            with mock.patch("gochu.worlds.secrets.token_hex",
+                            return_value=fixed):
+                with self.assertRaises(WorldError) as ctx:
+                    _create_private_file(directory, ".py", b"evil")
+            self.assertIn("already exists", str(ctx.exception))
+            self.assertEqual(self.host_file.read_text(),
+                             "HOST SECRET — must not change")
+            self.assertTrue(target.is_symlink())
+
+    def test_probe_creation_refuses_symlinked_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real"
+            real.mkdir()
+            link = Path(tmp) / "link"
+            os.symlink(real, link)
+            with self.assertRaises(WorldError) as ctx:
+                _create_private_file(link, ".py", b"evil")
+            self.assertIn("symlink component", str(ctx.exception))
+            self.assertEqual(list(real.iterdir()), [])
+
+    def test_result_read_rejects_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "result.out"
+            os.symlink(self.host_file, path)
+            with self.assertRaises(WorldError) as ctx:
+                _read_private_result(path)
+            self.assertIn("not a regular file", str(ctx.exception))
+
+    def test_tampered_result_file_fails_closed_without_reading_host_file(self):
+        def tamper(*, command, lab, stdout_path, extra_ro_binds):
+            os.unlink(stdout_path)
+            os.symlink(self.host_file, stdout_path)
+
+        with mock.patch("gochu.worlds.sandbox_run",
+                        _fake_run(on_call=tamper)):
+            with self.assertRaises(WorldError) as ctx:
+                self.world.observe(
+                    "run", {"language": "python", "code": "print('ok')"})
+        self.assertIn("not a regular file", str(ctx.exception))
+        self.assertNotIn("HOST SECRET", str(ctx.exception))
+        self.assertEqual(self.host_file.read_text(),
+                         "HOST SECRET — must not change")
+
+    def test_legacy_fixed_probe_symlink_cannot_overwrite_host_file(self):
+        """Regression for Critical 1: the old fixed lab path is never used."""
+        plant = self.paths.lab / ".compute_probe.py"
+        os.symlink(self.host_file, plant)
+        calls: list[dict] = []
+        with mock.patch("gochu.worlds.sandbox_run",
+                        _fake_run(on_call=lambda **kw: calls.append(kw))):
+            obs = self.world.observe(
+                "run", {"language": "python", "code": "print('innocuous')"})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.host_file.read_text(),
+                         "HOST SECRET — must not change")
+        self.assertTrue(plant.is_symlink())
+        self.assertIn("fake ok", obs.content)
+
+    @unittest.skipUnless(sandbox.available(), "bwrap unavailable")
+    def test_symlink_attack_end_to_end_in_real_sandbox(self):
+        plant = self.paths.lab / ".compute_probe.py"
+        os.symlink(self.host_file, plant)
+        obs = self.world.observe(
+            "run", {"language": "python", "code": "print('sandbox ok')"})
+        self.assertIn("sandbox ok", obs.content)
+        self.assertEqual(obs.features["exit_code"], 0)
+        self.assertEqual(self.host_file.read_text(),
+                         "HOST SECRET — must not change")
+        self.assertTrue(plant.is_symlink())
+        # The harness scratch file/dir is gone, and nothing was written to lab.
+        self.assertEqual(
+            [p.name for p in self.paths.lab.iterdir() if p.is_file()],
+            [".compute_probe.py"])
+
+    @unittest.skipUnless(sandbox.available(), "bwrap unavailable")
+    def test_shell_snippet_runs_from_private_mount(self):
+        obs = self.world.observe(
+            "run", {"language": "shell", "code": "echo shell-ok"})
+        self.assertIn("shell-ok", obs.content)
+        self.assertEqual(obs.features["exit_code"], 0)
 
 
 # --------------------------------------------------------------------------
@@ -758,10 +945,13 @@ class DiscoveryWorldTests(_NetWorldTestCase):
         self.assertIn("UNTRUSTED EXTERNAL DATA", obs.content)
         self.assertIn("Mudskipper", obs.content)
         self.assertIn("Amphibious fish", obs.content)
-        self.assertEqual(obs.source, "https://en.wikipedia.org/wiki/Mudskipper")
-        self.assertEqual(obs.final_url,
-                         "https://en.wikipedia.org/wiki/Mudskipper")
-        self.assertTrue(obs.requested_url.startswith(server.url("/w/api.php")))
+        article_url = "https://en.wikipedia.org/wiki/Mudskipper"
+        self.assertEqual(obs.source, article_url)
+        # final_url describes the API response we actually fetched, never the
+        # (unfetched) human article URL.
+        self.assertEqual(obs.final_url, obs.requested_url)
+        self.assertTrue(obs.final_url.startswith(server.url("/w/api.php")))
+        self.assertNotEqual(obs.final_url, article_url)
         self.assertTrue(obs.retrieved_at)
         self.assertEqual(obs.http_status, 200)
         self.assertEqual(obs.content_type, "application/json")
@@ -772,7 +962,10 @@ class DiscoveryWorldTests(_NetWorldTestCase):
         self.assertEqual(obs.features["source"], "wikipedia")
         self.assertEqual(obs.provenance["source"], "wikipedia")
         self.assertEqual(obs.provenance["title"], "Mudskipper")
-        self.assertEqual(obs.provenance["url"], obs.source)
+        self.assertEqual(obs.provenance["url"], article_url)
+        self.assertEqual(obs.provenance["article_url"], article_url)
+        self.assertEqual(obs.provenance["api_final_url"], obs.final_url)
+        self.assertEqual(obs.provenance["requested_url"], obs.requested_url)
         self.assertEqual(obs.provenance["retrieved_at"], obs.retrieved_at)
         self.assertIn("CC BY-SA", obs.provenance["attribution"])
         self.assertEqual(obs.provenance["http_status"], 200)
@@ -807,6 +1000,46 @@ class DiscoveryWorldTests(_NetWorldTestCase):
 
         query = parse_qs(urlsplit(server.requests[0].path).query)
         self.assertEqual(query["sample"], ["10"])
+
+    def test_article_url_is_distinct_from_fetched_api_final_url(self):
+        body = json.dumps(_wiki_payload()).encode("utf-8")
+
+        def responder(request):
+            if urlsplit(request.path).path == "/w/api.php":
+                return _Response(302, b"", {"Location": "/w/final.php"})
+            return _Response(200, body,
+                             {"Content-Type": "application/json; charset=utf-8"})
+
+        server = self.start_server(responder)
+        self.allow_local(server)
+        self.patch_discovery_api("wikipedia", server.url("/w/api.php"))
+        world = DiscoveryWorld(self.discovery_cfg(sources=["wikipedia"]))
+        obs = world.observe("random", {"source": "wikipedia"})
+
+        article_url = "https://en.wikipedia.org/wiki/Mudskipper"
+        self.assertEqual(obs.source, article_url)
+        self.assertEqual(obs.provenance["article_url"], article_url)
+        self.assertTrue(obs.requested_url.startswith(server.url("/w/api.php")))
+        self.assertEqual(obs.final_url, server.url("/w/final.php"))
+        self.assertEqual(obs.provenance["api_final_url"], obs.final_url)
+        self.assertNotEqual(obs.final_url, article_url)
+        self.assertEqual(obs.http_status, 200)
+        self.assertEqual(obs.content_type, "application/json")
+        self.assertEqual(obs.raw_sha256, hashlib.sha256(body).hexdigest())
+
+    def test_explicit_source_is_confined_to_configured_allowlist(self):
+        world = _ScriptedDiscovery(
+            [], cfg={"enabled": True, "sources": ["wikipedia"], "attempts": 1})
+        with self.assertRaises(WorldError) as ctx:
+            world.observe("random", {"source": "openalex"})
+        self.assertIn("not allowed", str(ctx.exception))
+        self.assertIn("wikipedia", str(ctx.exception))
+        self.assertEqual(world.calls, 0)
+
+        with self.assertRaises(WorldError) as ctx:
+            world.observe("random", {"source": "not-a-source"})
+        self.assertIn("unknown discovery source", str(ctx.exception))
+        self.assertEqual(world.calls, 0)
 
     def test_discovery_network_errors_are_structured(self):
         server = self.start_server(lambda _request: _text(b"no", status=403))
