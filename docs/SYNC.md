@@ -551,26 +551,39 @@ The publisher exports only research data:
   database (including observation content, step `detail_json`, URLs,
   provenance and redirect fields), the canonical manifest, the status document,
   and each artifact body. A value is scanned raw, percent-decoded (up to two
-  levels) and after bounded base64 decoding, so encoded credentials are not a
-  bypass. High-signal denylist patterns cover private-key markers, common
-  credential prefixes (`sk-`, `sk-proj-`, `sk-ant-`, `gsk_`, `hf_`, AWS
-  `AKIA`, GitHub, Slack, Google, GitLab, npm, PyPI), `Authorization: Basic`/
-  `Bearer` headers, bearer tokens, URL userinfo, query-string tokens, and
+  levels), after bounded base64 decoding, and after expanding JSON backslash
+  escapes (`\n`, `\r`, `\t`, `\b`, `\f`, `\"`, `\\`, `\/` and bounded
+  `\uXXXX`, including surrogate pairs, up to three passes) so a delimiter
+  hidden as an escape in a canonical manifest string or a row value cannot
+  mask a following host path. Raw and every decoded form are scanned. High-
+  signal denylist patterns cover private-key markers, common credential
+  prefixes (`sk-`, `sk-proj-`, `sk-ant-`, `gsk_`, `hf_`, AWS `AKIA`, GitHub,
+  Slack, Google, GitLab, npm, PyPI), `Authorization: Basic`/`Bearer` headers,
+  bearer tokens, URL userinfo, query-string tokens, and
   `api_key`/`token`/`password`/`secret`/`private_key` assignments. Absolute
   host-path patterns are not applied to the contents of an `http(s)` URL (path
   or query): a search-result URL such as `?file=/tmp/x` or
   `https://example.com/home/alice` is normal URL text, not a host-path leak.
-  A URL span ends at punctuation that is not URL text in this context —
-  `)`, `,`, `;`, `|`, `]`, `}`, quotes, angle brackets and Unicode whitespace
-  such as NBSP — so a real host path following the delimiter (for example
-  `https://example.com/x)/home/alice`) is still scanned. Bracket-balanced URLs
-  are preserved: `https://en.wikipedia.org/wiki/Foo_(bar)` keeps its closing
-  `)` inside the URL, while an unmatched closing or opening bracket ends the
-  span so the following text is scanned (conservatively preferring an aborted
-  publication over a leaked host path). Credential patterns still apply
-  everywhere, including URL query strings. A
-  hit aborts publication and reports the pattern and field; nothing is
-  uploaded. Row-level scanning always runs even when a whole-file scan is
+  A URL span ends at every Unicode whitespace code point (`str.isspace()`,
+  including U+1680, U+2028/U+2029, U+202F, U+205F and U+3000), zero-width or
+  format characters (U+200B/U+200C/U+200D, U+FEFF), C0/C1 controls and 0x7F.
+  The check decodes UTF-8 code points instead of enumerating bytes, so a new
+  whitespace character cannot bypass it, while continuation bytes inside a
+  valid non-ASCII URL path are never mistaken for a terminator.
+  `,`, `;` and `|` are valid URL bytes: they end a span only when a
+  host-path-looking value follows before the next token boundary and no query
+  or fragment marker precedes it. Thus `...x,/home/alice` still aborts while an
+  ordinary search-result URL such as `?q=alpha,beta&file=/tmp/x` publishes.
+  A balanced `)`, `]` or `}` stays in the URL (for example Wikipedia's
+  `Foo_(bar)`), but the span ends immediately after the closer so a path that
+  merely follows the bracket is still scanned
+  (`Foo_(bar)/etc/passwd` aborts). A direct `?`/`#` continuation, or a bracket
+  already inside a query/fragment (`?q=Foo_(bar)&x=1`), remains URL-scoped.
+  An unmatched closing or opening bracket ends the span so the following text
+  is scanned (conservatively preferring an aborted publication over a leaked
+  host path). Credential patterns still apply everywhere, including URL query
+  strings. A hit aborts publication and reports the pattern and field; nothing
+  is uploaded. Row-level scanning always runs even when a whole-file scan is
   clean.
 
 The replica API applies its existing status sanitizer again at serve time as

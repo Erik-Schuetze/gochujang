@@ -204,6 +204,28 @@ class SnapshotTests(unittest.TestCase):
                             self.paths.lab_notes),
             status_stale_seconds=900, build_dir=build)
 
+    def _build_aborts_with_note(self, text: str, name: str) -> None:
+        """Prove a real publication build rejects ``text`` as a note.
+
+        A fresh fixture per case keeps earlier (intentionally leaking) notes
+        from masking whether this specific value is detected.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, ids = _fixture(tmp)
+            store = Store(paths)
+            store.migrate()
+            store.add_note(session_id=ids["session"], text=text)
+            store.close()
+            with self.assertRaises(SanitizationError):
+                build_snapshot(
+                    paths,
+                    artifact_roots=(paths.lab_artifacts,
+                                    paths.lab_experiments,
+                                    paths.lab_theories,
+                                    paths.lab_notes),
+                    status_stale_seconds=900,
+                    build_dir=Path(tmp) / name)
+
     def test_sanitizes_pid_model_meta_and_status(self) -> None:
         result = self._build()
         conn = sqlite3.connect(f"file:{result.db_path}?mode=ro", uri=True)
@@ -464,15 +486,34 @@ class SnapshotTests(unittest.TestCase):
 
     def test_balanced_url_brackets_still_publish(self) -> None:
         # Parenthesised path components are common (for example Wikipedia).
+        # A direct query/fragment continuation after the balanced closer is
+        # still URL-scoped.
         for url in ("https://en.wikipedia.org/wiki/Foo_(bar)",
                     "https://en.wikipedia.org/wiki/Foo_(bar)?file=/tmp/x",
-                    "https://example.com/wiki/File_(data)/home/alice",
                     "https://example.com/a[b]",
                     "https://example.com/a{b}",
+                    "https://example.com/a[b]?file=/tmp/x",
+                    "https://example.com/a{b}?file=/var/lib/foo",
+                    "https://example.com/search?q=Foo_(bar)&file=/tmp/x",
+                    "https://example.com/search?q=a[b]&file=/var/lib/foo",
                     "see https://en.wikipedia.org/wiki/Foo_(bar) for details"):
             with self.subTest(url=url):
                 self.assertFalse(scan_manifest({"value": url}),
                                  msg=f"false positive: {url}")
+
+    def test_balanced_url_brackets_do_not_hide_following_host_paths(self) -> None:
+        # Text after a balanced closer is scanned: a path merely following the
+        # bracket is not part of the URL.
+        for value in ("https://example.com/Foo_(bar)/etc/passwd",
+                      "https://example.com/Foo_(bar)/home/alice",
+                      "https://example.com/wiki/File_(data)/home/alice",
+                      "https://example.com/a[b]/tmp/x",
+                      "https://example.com/a{b}/var/log",
+                      "https://example.com/Foo_(bar)/etc/passwd?x=1",
+                      "https://example.com/Foo_(bar)/Users/alice"):
+            with self.subTest(value=value):
+                self.assertTrue(scan_manifest({"value": value}),
+                                msg=f"not detected: {value!r}")
 
     def test_unicode_url_paths_still_publish(self) -> None:
         # A non-ASCII path must not be mistaken for a span-ending whitespace
@@ -484,6 +525,137 @@ class SnapshotTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertFalse(scan_manifest({"value": url}),
                                  msg=f"false positive: {url}")
+
+    def test_url_separator_matrix_does_not_hide_host_paths(self) -> None:
+        # Every Unicode whitespace (str.isspace), zero-width/format character
+        # and C0/C1 control must terminate the URL span.  The table is not
+        # exhaustive on purpose: the implementation decodes UTF-8 code points.
+        separators = {
+            "u1680": "\u1680", "u2028": "\u2028", "u2029": "\u2029",
+            "u2000": "\u2000", "u202f": "\u202f", "u205f": "\u205f",
+            "u3000": "\u3000", "u00a0": "\u00a0", "u0085": "\u0085",
+            "u200b": "\u200b", "u200c": "\u200c", "u200d": "\u200d",
+            "ufeff": "\ufeff", "del": "\x7f",
+            "c0-01": "\x01", "c0-07": "\x07", "c0-0b": "\x0b",
+            "c0-1b": "\x1b", "c0-1f": "\x1f",
+            "c1-80": "\x80", "c1-9b": "\x9b", "c1-9f": "\x9f",
+        }
+        for label, separator in separators.items():
+            for path in ("/home/alice", "/etc/passwd"):
+                value = f"https://example.com/x{separator}{path}"
+                with self.subTest(separator=label, path=path):
+                    self.assertTrue(scan_manifest({"value": value}),
+                                    msg=f"not detected: {label} {path}")
+
+    def test_url_separator_matrix_aborts_a_real_build(self) -> None:
+        # Same matrix through a real snapshot build: the DB row scan must see
+        # the host path after the separator, not just the manifest scan.
+        separators = {
+            "u1680": "\u1680", "u2028": "\u2028", "u2029": "\u2029",
+            "u2000": "\u2000", "u202f": "\u202f", "u205f": "\u205f",
+            "u3000": "\u3000", "u00a0": "\u00a0", "u0085": "\u0085",
+            "u200b": "\u200b", "u200c": "\u200c", "u200d": "\u200d",
+            "ufeff": "\ufeff", "del": "\x7f",
+            "c0-01": "\x01", "c0-07": "\x07", "c0-0b": "\x0b",
+            "c0-1b": "\x1b", "c0-1f": "\x1f",
+            "c1-80": "\x80", "c1-9b": "\x9b", "c1-9f": "\x9f",
+        }
+        for label, separator in separators.items():
+            with self.subTest(separator=label):
+                self._build_aborts_with_note(
+                    f"https://example.com/x{separator}/home/alice",
+                    f"separator-{label}")
+
+    def test_json_escaped_host_paths_are_detected_in_manifest(self) -> None:
+        # Raw (literal backslash) escapes, as they appear inside a canonical
+        # manifest string or a note that stores the escape text itself.
+        values = {
+            "newline": r"https://example.com/x\n/etc/passwd",
+            "tab": r"https://example.com/x\t/var/log",
+            "carriage-return": r"https://example.com/x\r/root/x",
+            "backspace": r"https://example.com/x\b/usr/local",
+            "form-feed": r"https://example.com/x\f/opt/x",
+            "unicode-newline": r"https://example.com/x\u000a/etc/passwd",
+            "unicode-tab": r"https://example.com/x\u0009/var/log",
+            "unicode-space": r"https://example.com/x\u0020/home/alice",
+            "windows": r"https://example.com/x\nC:\Users\alice",
+            "escaped-quote": r'https://example.com/x\"/home/alice',
+            "real-newline": "https://example.com/x\n/etc/passwd",
+        }
+        for label, value in values.items():
+            with self.subTest(escape=label):
+                self.assertTrue(scan_manifest({"value": value}),
+                                msg=f"not detected: {label} {value!r}")
+
+    def test_json_escaped_host_paths_abort_a_real_build(self) -> None:
+        values = {
+            "newline": r"https://example.com/x\n/etc/passwd",
+            "tab": r"https://example.com/x\t/var/log",
+            "carriage-return": r"https://example.com/x\r/root/x",
+            "backspace": r"https://example.com/x\b/usr/local",
+            "form-feed": r"https://example.com/x\f/opt/x",
+            "unicode-newline": r"https://example.com/x\u000a/etc/passwd",
+            "unicode-tab": r"https://example.com/x\u0009/var/log",
+            "unicode-space": r"https://example.com/x\u0020/home/alice",
+            "windows": r"https://example.com/x\nC:\Users\alice",
+            "escaped-quote": r'https://example.com/x\"/home/alice',
+            "real-newline": "https://example.com/x\n/etc/passwd",
+        }
+        for label, value in values.items():
+            with self.subTest(escape=label):
+                self._build_aborts_with_note(value, f"json-{label}")
+
+    def test_balanced_bracket_host_path_aborts_a_real_build(self) -> None:
+        self._build_aborts_with_note(
+            "https://example.com/Foo_(bar)/etc/passwd", "bracket")
+
+    def test_url_query_credentials_abort(self) -> None:
+        for value in ("https://example.com/Foo_(bar)?token=AbCd1234",
+                      "https://example.com/a[b]?api_key=AbCd1234",
+                      "https://example.com/a,b?token=AbCd1234",
+                      "https://example.com/x\u2028?token=AbCd1234"):
+            with self.subTest(value=value):
+                self.assertTrue(scan_manifest({"value": value}),
+                                msg=f"not detected: {value!r}")
+
+    def test_punctuation_in_url_path_does_not_abort(self) -> None:
+        # Commas and semicolons are valid URL text.  When the URL later enters
+        # a query, host-looking query values stay URL-scoped, so ordinary
+        # search-result URLs must publish.
+        urls = (
+            "https://example.com/search?q=alpha,beta&file=/tmp/x",
+            "https://en.wikipedia.org/wiki/Foo,_bar?file=/tmp/x",
+            "https://example.com/a;jsessionid=abc?file=/var/lib/foo",
+            "https://example.com/a,b;c?file=/opt/foo",
+            "https://example.com/list?items=1,2,3&path=/Users/alice",
+            "https://example.com/a,b",
+            "https://example.com/a;b",
+            "https://example.com/a|b",
+        )
+        for url in urls:
+            with self.subTest(url=url):
+                self.assertFalse(scan_manifest({"value": url}),
+                                 msg=f"false positive: {url}")
+        store = Store(self.paths)
+        store.migrate()
+        for url in urls:
+            store.add_note(session_id=self.ids["session"],
+                           text=f"source: {url}")
+        store.close()
+        result = self._build("url-punctuation-publish")
+        self.assertEqual(result.integrity, "ok")
+
+    def test_punctuation_still_separates_host_paths(self) -> None:
+        # Reduce false positives above without reopening the original bypass.
+        for value in ("https://example.com/x,/home/alice",
+                      "https://example.com/x;/etc/passwd",
+                      "https://example.com/x|/root/.ssh/id_rsa",
+                      "https://example.com/x,/tmp/x",
+                      "https://example.com/x;(/home/alice",
+                      "https://example.com/x|C:\\Users\\alice"):
+            with self.subTest(value=value):
+                self.assertTrue(scan_manifest({"value": value}),
+                                msg=f"not detected: {value!r}")
 
     def test_url_host_path_components_publish_cleanly(self) -> None:
         store = Store(self.paths)
