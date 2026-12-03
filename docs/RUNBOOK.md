@@ -146,7 +146,8 @@ Limits come from `[sandbox]` in `config/gochu.toml`:
 | `cpus` | `CPUQuota=<cpus*100>%` on the whole tree | no quota; per-process `RLIMIT_CPU` backstop of `ceil(cpus * timeout_s) + 5`s (or `cpu_hard_s`), applied independently to each process |
 | `tasks` | `TasksMax` on the whole tree (aggregate) | `RLIMIT_NPROC` per sandbox user namespace; bounds that namespace, not a cgroup task count |
 | `fsize_mib` | `RLIMIT_FSIZE` per file | `RLIMIT_FSIZE` per file |
-| `dir_mib` | growth detection only (below) | growth detection only (below) |
+| `dir_mib` | byte growth detection only (below) | byte growth detection only (below) |
+| `max_files` | new-file count detection only (below; `0` disables the static bound) | new-file count detection only (below) |
 | wall clock | `timeout_s`/`wall_s` kill | `timeout_s`/`wall_s` kill |
 
 The in-sandbox trampoline applies `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`,
@@ -167,13 +168,26 @@ able to reach the user bus (`DBUS_SESSION_BUS_ADDRESS` / `XDG_RUNTIME_DIR`).
 ### Disk growth is detection, not a hard quota
 
 `dir_mib` is a budget for *growth* of the run's lab directory relative to the
-size measured before the run (`0` disables it). It is sampled every 0.5 s while
+size measured before the run (`0` disables it). It is sampled every 10 ms while
 the run is live **and once after exit**, and the same post-exit check runs on
 cleanup/exception paths. A quick writer that exits between samples is therefore
 still marked `limit_hit="disk"` and logged, but the bytes already written cannot
 be prevented: grow faster than one sample interval and the run can overshoot by
 an arbitrary amount. On a disk hit the harness does **not** delete lab outputs.
 Use `fsize_mib` for a hard per-file cap; `dir_mib` is not a filesystem quota.
+
+`max_files` (and the per-session `[session] max_files_hard`, default 5,000)
+bounds the number of **new regular files**, including zero-byte files. A byte
+budget alone cannot stop a run from creating tens of thousands of empty files:
+that consumes inodes and makes each 10 ms accounting scan progressively more
+expensive. Every model-initiated sandbox run receives the smaller of the static
+`max_files` bound and the session's remaining file budget; the poller kills the
+run when growth exceeds it and the post-run scan charges every new file even if
+the run exited first. Reaching either budget exactly is accepted once and then
+exhausts the session: further file writes, artifacts and sandbox runs are
+refused. Lab outputs are never deleted, and both byte and file accounting are
+persisted under `state/session_budget/`. If that state cannot be read or
+written, the session fails closed instead of restoring an empty budget.
 
 ### How failures are classified
 

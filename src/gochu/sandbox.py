@@ -435,8 +435,8 @@ def _release_scope(unit: str | None) -> None:
 
 # ---------------------------------------------------------------------- disk
 
-def disk_usage_bytes(path: Path) -> int:
-    """Recursive byte count that fails closed instead of under-reporting.
+def disk_usage(path: Path) -> tuple[int, int]:
+    """Recursive ``(bytes, regular_file_count)`` that fails closed.
 
     Symlinks are never followed (they cannot retain bytes inside the lab).
     Any *unreadable* directory or entry that cannot be classified raises
@@ -444,8 +444,12 @@ def disk_usage_bytes(path: Path) -> int:
     retained data from the write budget.  Entries that vanish mid-scan
     (``FileNotFoundError``) are normal races and are ignored -- they retained
     nothing.  ``PermissionError`` and every other ``OSError`` are failures.
+
+    The file count includes zero-byte files: a run can exhaust inodes (and
+    make accounting scans slow) without growing the byte total at all.
     """
     total = 0
+    files = 0
     stack = [os.fspath(path)]
     while stack:
         current = stack.pop()
@@ -470,12 +474,18 @@ def disk_usage_bytes(path: Path) -> int:
                 stack.append(entry.path)
             elif stat.S_ISREG(info.st_mode):
                 total += info.st_size
+                files += 1
             else:
                 # FIFO/socket/device/etc: unaccountable and not allowed.
                 raise DiskAuditError(
                     f"special file {entry.path!r} cannot be accounted for "
                     f"(mode {stat.S_IFMT(info.st_mode):#o})")
-    return total
+    return total, files
+
+
+def disk_usage_bytes(path: Path) -> int:
+    """Backward-compatible byte-only wrapper around :func:`disk_usage`."""
+    return disk_usage(path)[0]
 
 
 # Per-run override for the lab growth budget.  The tool layer sets this around
@@ -484,23 +494,37 @@ def disk_usage_bytes(path: Path) -> int:
 # still write.  ``None`` means "no override"; ``0`` means "no growth allowed".
 _RUN_GROWTH_CAP: contextvars.ContextVar[int | None] = contextvars.ContextVar(
     "gochu_sandbox_run_growth_cap", default=None)
+# Per-run override for the number of *new* regular files.  Zero-byte files
+# consume inodes and make repeated accounting scans expensive even though they
+# add no bytes, so the tool layer passes the session's remaining file budget
+# here alongside the byte cap.
+_RUN_FILE_CAP: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "gochu_sandbox_run_file_cap", default=None)
 
 
 @contextmanager
-def growth_cap(limit_bytes: int | None) -> Iterator[None]:
-    """Bound lab growth for sandbox runs in this context to *limit_bytes*.
+def growth_cap(limit_bytes: int | None,
+               limit_files: int | None = None) -> Iterator[None]:
+    """Bound lab growth for sandbox runs in this context.
 
     The cap applies to every :func:`run` call in the context, including calls
     made indirectly (for example the compute world), and takes precedence over
     the static ``dir_mib`` setting when it is smaller.  A zero cap still
     enforces "no growth"; only ``None`` disables the override.
+
+    ``limit_files`` bounds the number of new regular files (including
+    zero-byte files) and otherwise follows the same precedence rules as
+    ``limit_bytes``.
     """
     token = _RUN_GROWTH_CAP.set(
         None if limit_bytes is None else max(0, int(limit_bytes)))
+    file_token = _RUN_FILE_CAP.set(
+        None if limit_files is None else max(0, int(limit_files)))
     try:
         yield
     finally:
         _RUN_GROWTH_CAP.reset(token)
+        _RUN_FILE_CAP.reset(file_token)
 
 
 def _disk_budget_bytes(cfg: dict[str, Any]) -> int | None:
@@ -512,6 +536,17 @@ def _disk_budget_bytes(cfg: dict[str, Any]) -> int | None:
         return static or None
     cap = max(0, int(cap))
     # A dynamic session cap narrows (never widens) the static per-run budget.
+    return cap if static == 0 else min(static, cap)
+
+
+def _file_budget_count(cfg: dict[str, Any]) -> int | None:
+    """Resolve the new-file count budget (``None`` disables the check)."""
+    value = util.coerce_int(cfg.get("max_files"), 0)
+    static = max(0, value or 0)
+    cap = _RUN_FILE_CAP.get()
+    if cap is None:
+        return static or None
+    cap = max(0, int(cap))
     return cap if static == 0 else min(static, cap)
 
 
@@ -654,27 +689,41 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
     started = time.monotonic()
 
     disk_budget = _disk_budget_bytes(cfg)
+    file_budget = _file_budget_count(cfg)
     disk_poll_s = _disk_poll_seconds(cfg)
     disk_exceeded = False
+    file_count_exceeded = False
     audit_failure: str | None = None
     # Fail closed before spawning (and before any capture directory is
     # created) if the baseline itself is unmeasurable: an unreadable directory
-    # or special file could hide already-retained bytes.
-    disk_baseline = disk_usage_bytes(lab) if disk_budget is not None else 0
+    # or special file could hide already-retained bytes or files.
+    disk_baseline = 0
+    file_baseline = 0
+    if disk_budget is not None or file_budget is not None:
+        disk_baseline, file_baseline = disk_usage(lab)
 
     def _sample_disk() -> bool:
         """Sample growth, turning an accounting failure into a containment hit.
 
-        Returns ``True`` when the run must be stopped (growth or audit
-        failure).  ``disk_exceeded`` is set for both so existing termination
-        and classification paths apply.
+        Returns ``True`` when the run must be stopped (byte growth, file-count
+        growth, or audit failure).  ``disk_exceeded`` is set for all of them so
+        existing termination and classification paths apply.
         """
-        nonlocal disk_exceeded, audit_failure
+        nonlocal disk_exceeded, file_count_exceeded, audit_failure
         if disk_exceeded:
             return True
         try:
-            if _disk_over_budget(lab, disk_baseline, disk_budget):
-                disk_exceeded = True
+            if disk_budget is not None or file_budget is not None:
+                # One scan serves both budgets: walking the lab twice at a
+                # 10 ms cadence is measurably expensive for large file counts.
+                bytes_now, files_now = disk_usage(lab)
+                if (disk_budget is not None
+                        and bytes_now - disk_baseline > disk_budget):
+                    disk_exceeded = True
+                if (file_budget is not None
+                        and files_now - file_baseline > file_budget):
+                    file_count_exceeded = True
+                    disk_exceeded = True
         except DiskAuditError as exc:
             audit_failure = str(exc)
             disk_exceeded = True
@@ -811,6 +860,9 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
         if audit_failure:
             detail = ("disk accounting failed closed (unreadable directory or "
                       f"special file): {audit_failure}")
+        elif file_count_exceeded:
+            detail = (f"file-count growth budget {file_budget} files "
+                      "exceeded")
         else:
             detail = {
                 "wall_timeout": f"wall-clock timeout after {limit:g}s",
