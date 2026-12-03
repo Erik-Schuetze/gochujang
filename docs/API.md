@@ -205,8 +205,8 @@ The read token must come from a Kubernetes `Secret` as `GOCHU_API_TOKEN`
 (a non-loopback bind requires authentication). CI publishes
 `ghcr.io/erik-schuetze/gochu-api` for `linux/amd64` on `main` with a
 `sha-<short>` tag; the cluster pins the reported digest. Current build:
-`sha-17cfbda93238`, digest
-`sha256:c4ef34e21b9ba0af5b79e99ca328e9bd4202eba691da07caaaab80c59b628122`.
+`sha-6aec80d1e3db`, digest
+`sha256:5aa2bbbf10c78940acf29dcdede14292f9c1f8f9b3a4357379680c3e452df725`.
 Use `/v1/health` for readiness and liveness (with the bearer token).
 
 ### Shutdown behavior

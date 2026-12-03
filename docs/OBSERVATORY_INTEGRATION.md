@@ -190,9 +190,9 @@ Live mode keeps its original behavior; `/v1/sync` there returns
 
 - Image: `ghcr.io/erik-schuetze/gochu-api` (private, linux/amd64), pinned by
   digest in the cluster manifests. The digest is reported by CI on every main
-  push. Current build (commit `17cfbda93238`):
-  `ghcr.io/erik-schuetze/gochu-api:sha-17cfbda93238`
-  digest `sha256:c4ef34e21b9ba0af5b79e99ca328e9bd4202eba691da07caaaab80c59b628122`.
+  push. Current build (commit `6aec80d1e3db`):
+  `ghcr.io/erik-schuetze/gochu-api:sha-6aec80d1e3db`
+  digest `sha256:5aa2bbbf10c78940acf29dcdede14292f9c1f8f9b3a4357379680c3e452df725`.
 - Non-root, stdlib only, read-only root filesystem, `/data` read-only,
   `/tmp` writable.
 - Default command:
