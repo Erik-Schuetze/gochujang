@@ -1,0 +1,50 @@
+# Gochu Observatory read-only API (template).
+#
+# Copy to /etc/systemd/system/gochu-api.service and replace:
+#   REPLACE_USER, REPLACE_GROUP, /home/REPLACE_USER/workspace/gochujang
+#
+# Loopback-only (default) needs no token.  For LAN access:
+#   - change ExecStart to --host 0.0.0.0 --port 8091
+#   - create state/api.token (chmod 600) or use an EnvironmentFile with
+#     GOCHU_API_TOKEN=... (mode 0600)
+#   - set api.allowed_networks in config/gochu.toml and restrict the host
+#     firewall to the Observatory/k3s CIDR.
+#
+# The API is read-only and writes nothing, but it must run as a user that can
+# read state/ (mode 0700) and lab/.
+
+[Unit]
+Description=Gochu Observatory read-only API
+Documentation=file:///home/REPLACE_USER/workspace/gochujang/docs/API.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=REPLACE_USER
+Group=REPLACE_GROUP
+WorkingDirectory=/home/REPLACE_USER/workspace/gochujang
+Environment=GOCHU_ROOT=/home/REPLACE_USER/workspace/gochujang
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+# Prefer a 0600 environment file over Environment= for secrets:
+#EnvironmentFile=/home/REPLACE_USER/.config/gochu-api.env
+ExecStart=/home/REPLACE_USER/workspace/gochujang/bin/gochu-api --host 127.0.0.1 --port 8091
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

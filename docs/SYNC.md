@@ -1,0 +1,459 @@
+# Gochu research synchronization protocol
+
+Status: **draft v1 — canonical bridge contract**. The Gochu implementation owns
+this document and the publisher; the observatory implementation owns the
+cluster-side receiver. Changes that affect the wire format require a protocol
+version bump and a coordinated change on both sides.
+
+This document is the contract between:
+
+- the **publisher** on the Gochu workstation (`../gochujang`, Python), and
+- the **ingestion service** in the k3s DMZ (`../gochujang-observatory`, Go).
+
+It also defines the additive API metadata that lets the observatory distinguish
+current, stale and last-known data.
+
+## 1. Roles and trust boundary
+
+```text
+workstation (private LAN)                     k3s cluster (DMZ)
+┌──────────────────────────┐   HTTPS/443     ┌─────────────────────────────┐
+│ Gochu + SQLite (writer)  │ ──────────────► │ Caddy → ingestion service   │
+│ snapshot publisher       │  upload only    │   → durable research volume │
+│ local API (systemd)      │                 │ portable API (read-only)    │
+└──────────────────────────┘                 │   → observatory frontend    │
+        canonical source                      └─────────────────────────────┘
+```
+
+- The workstation **initiates** every connection. The cluster never connects
+  into the private LAN. There is no SSH and no shared writable filesystem.
+- Gochu's SQLite database remains the only writable database and the canonical
+  source. The publisher reads it with the SQLite backup API; it never copies
+  live `-wal`/`-shm` files independently.
+- The cluster stores immutable, validated generations. The replicated API
+  serves them read-only. Nothing in the cluster writes research records.
+- Publication failure must never interrupt, delay or invalidate research. The
+  publisher is a separate process from the research loop.
+
+## 2. Publication unit: a generation
+
+A generation is a self-contained, content-addressed research snapshot:
+
+```text
+generation
+├── manifest.json            canonical JSON, describes and checksums everything
+├── snapshot/gochu.db        sanitized SQLite backup, journal_mode=DELETE
+└── status/status.json       sanitized status export used by /v1/status
+artifacts/<sha256>           content-addressed blobs, stored once, shared by
+                             all generations that reference them
+```
+
+Generation directories are immutable once activated. A new publication writes a
+new directory; it never edits an active one. Artifact blobs are global and
+deduplicated across generations.
+
+### Identity and ordering
+
+- `source_id`: stable random identifier generated once per Gochu installation,
+  `src-` followed by 32 lowercase hex characters. It is not a hostname and must
+  not encode host or user information.
+- `sequence`: positive integer, strictly increasing per source, persisted by the
+  publisher. Ordered activation uses `sequence`, never wall-clock time.
+- `manifest_sha256`: SHA-256 of the canonical manifest core (all fields except
+  `generation_id` and `manifest_sha256`), hex lowercase.
+- `generation_id`: `g-<sequence zero-padded to 10>-<first 16 hex of
+  manifest_sha256>`, e.g. `g-0000000042-3f9a1c0b77de54aa`.
+
+Canonical JSON means UTF-8, keys sorted, separators `,` and `:` with no extra
+whitespace, no trailing newline. All timestamps are RFC 3339 UTC
+(`2026-12-03T18:30:00Z`).
+
+## 3. Manifest v1
+
+```json
+{
+  "format": "gochu-research-snapshot",
+  "format_version": 1,
+  "protocol_version": 1,
+  "generation_id": "g-0000000042-3f9a1c0b77de54aa",
+  "manifest_sha256": "<64 hex>",
+  "sequence": 42,
+  "source_id": "src-<32 hex>",
+  "source_version": "0.1.0",
+  "schema_version": 1,
+  "created_at": "2026-12-03T18:30:00Z",
+  "snapshot": {
+    "path": "snapshot/gochu.db",
+    "sha256": "<64 hex>",
+    "size": 409600,
+    "integrity": "ok",
+    "journal_mode": "delete"
+  },
+  "status": {
+    "path": "status/status.json",
+    "sha256": "<64 hex>",
+    "size": 1536,
+    "generated_at": "2026-12-03T18:29:41Z",
+    "state": "thinking",
+    "stale_after_seconds": 900
+  },
+  "artifacts": [
+    {
+      "id": "ART-0123456789abcdef",
+      "sha256": "<64 hex>",
+      "size": 173,
+      "name": "result.json",
+      "kind": "experiment_output",
+      "recorded_path": "lab/artifacts/EXP-.../result.json"
+    }
+  ],
+  "counts": {
+    "sessions": 3, "steps": 66, "observations": 39, "questions": 1,
+    "theories": 0, "predictions": 0, "experiments": 0, "experiment_runs": 0,
+    "episodes": 2, "artifacts": 0, "notes": 2, "retrieval_log": 1
+  },
+  "sanitization": {
+    "version": 1,
+    "rules": ["drop-session-pid", "strip-model-host-port", "redact-absolute-paths"]
+  }
+}
+```
+
+`manifest_core` is this object with `generation_id` and `manifest_sha256`
+removed. The receiver recomputes `manifest_sha256` and `generation_id` and
+rejects a mismatch with `422 manifest_checksum_mismatch`.
+
+`artifacts` lists only registered `artifacts` rows whose recorded path resolves
+to a regular file inside Gochu's allowed roots, with no symlink component. A
+registered artifact whose file is missing is listed with `"missing": true` and
+is not uploaded; the API then reports it as not retrievable.
+
+## 4. Authentication and transport
+
+- Base URL: `https://gochu-ingest.erik-schuetze.dev/v1/ingest`.
+- Every request carries `Authorization: Bearer <ingest-token>`. The token is a
+  dedicated, random 32-byte value, distinct from the observatory read token.
+- TLS certificates are verified against the system trust store. Redirects are
+  not followed; a redirect is an error. Proxy environment variables are ignored
+  by the publisher.
+- The ingestion endpoint is the only public write surface. It is not linked
+  from the observatory and is not useful without the token. Caddy terminates
+  TLS and forwards over the cluster network.
+- The token lives on the workstation at `~/.config/gochu/publish.env`
+  (mode 0600), outside the repository, `state/` and the agent-accessible `lab/`.
+  In the cluster it is a Secret, never in Git. Rotation requires a restart of
+  the ingestion Deployment and an update to the workstation env file. The
+  Gochu implementation accepts `GOCHU_INGEST_TOKEN` or
+  `GOCHU_PUBLISH_TOKEN` as the token variable name.
+- The read API token (`GOCHU_API_TOKEN`) is separate and used only between the
+  observatory and the in-cluster API. Neither token is accepted in the other
+  role.
+- **Direct ingress address (DMZ topology).** The tested workstation can reach
+  the cluster Caddy LoadBalancer at `192.0.2.90:443`, while public-DNS
+  hairpin from the private LAN does not complete TLS. The publisher therefore
+  supports an optional `GOCHU_PUBLISH_CONNECT_ADDR=host:port` (or `--connect-addr`):
+  the TCP connection goes to that address, while SNI, the HTTP `Host` header and
+  certificate verification still use the hostname in `GOCHU_PUBLISH_URL`. This
+  is not TLS verification bypass; the presented certificate must be valid for
+  the configured hostname. If a firewall rule is needed at all, the minimum is
+  workstation `192.0.2.76` → Caddy `192.0.2.90:443/TCP`; no DMZ→LAN rule
+  is required or permitted.
+
+## 5. HTTP protocol
+
+All bodies are JSON unless stated otherwise. Errors have the shape:
+
+```json
+{"error": "code", "message": "human readable", "request_id": "..."}
+```
+
+| Code | Meaning |
+|---|---|
+| 400 | malformed request / manifest |
+| 401 | missing or invalid token |
+| 404 | unknown generation |
+| 409 | stale sequence, source mismatch, or state conflict |
+| 413 | declared or actual body exceeds a limit |
+| 422 | validation failed (checksum, schema, integrity) |
+| 429 | rate limited; honour `Retry-After` |
+| 503 | storage unavailable; safe to retry |
+
+### 5.1 Begin a generation
+
+`POST /v1/ingest/generations` — body: the full manifest.
+
+The receiver validates the manifest envelope, computes the identity, and creates
+a `pending` generation. Response `200`:
+
+```json
+{
+  "generation_id": "g-0000000042-3f9a1c0b77de54aa",
+  "state": "pending",
+  "sequence": 42,
+  "missing_artifacts": ["<sha256>", "..."],
+  "existing_artifacts": ["<sha256>", "..."],
+  "snapshot_present": false,
+  "status_present": false,
+  "limits": {"artifact_bytes": 104857600, "generation_bytes": 1073741824}
+}
+```
+
+- Replaying the same `generation_id` and manifest is idempotent: the same
+  response is returned and pending progress is preserved.
+- If the generation is already active, respond `200` with `"state": "active"`
+  and `"duplicate": true`; the publisher stops.
+- If `sequence` is lower than the source's current sequence, respond `409`
+  `stale_generation` with `current_sequence` and `current_generation_id`. The
+  publisher must not retry blindly; it reconciles its local sequence and logs.
+- If `source_id` differs from the active source, respond `409`
+  `source_mismatch`. A human must resolve this; the receiver never silently
+  replaces another source's history.
+- Same `sequence` with a different `manifest_sha256` → `409` `sequence_conflict`.
+
+### 5.2 Upload artifacts
+
+`PUT /v1/ingest/artifacts/{sha256}` — body: raw bytes,
+`Content-Type: application/octet-stream`, exact `Content-Length`; optional
+`X-Gochu-Size` must match.
+
+- The receiver streams to a staging file, hashes it, and only then moves it into
+  the content-addressed store. A hash or size mismatch returns `422` and leaves
+  no partial blob.
+- If the blob already exists, respond `200` with `"deduplicated": true` and do
+  not read or replace the body (the receiver may still drain it).
+- Retrying is always safe. Artifacts are never modified in place.
+
+### 5.3 Upload snapshot and status
+
+- `PUT /v1/ingest/generations/{generation_id}/snapshot` — raw SQLite bytes.
+- `PUT /v1/ingest/generations/{generation_id}/status` — JSON status export.
+
+Both are staged, hashed and verified against the manifest. A repeated upload
+replaces only the staging file for that generation; it never touches an active
+generation. Uploading to an active generation is idempotent (`duplicate: true`)
+and does not modify it.
+
+The publisher uploads the snapshot first, then status, then artifacts. Any
+order is acceptable to the receiver; `commit` is the barrier.
+
+### 5.4 Commit and activate
+
+`POST /v1/ingest/generations/{generation_id}/commit` — empty body.
+
+The receiver, in order:
+
+1. Confirms the manifest identity and version.
+2. Confirms the snapshot and status blobs are present with matching size and
+   SHA-256, and every non-missing artifact blob is present with matching size
+   and hash.
+3. Opens the staged database read-only and runs `PRAGMA integrity_check`
+   (must be `ok`), checks required tables exist, reads `schema_migrations`
+   (`max(version)` must equal `schema_version`), and confirms row counts match
+   the manifest. Unknown/higher schema versions are rejected.
+4. Rejects any staged path that is not a regular file, is a symlink, or escapes
+   the generation's staging directory.
+5. Atomically activates: `rename` the fully validated staging directory to
+   `generations/<generation_id>/`, then atomically replace `current.json`
+   (`write temp → fsync → rename → fsync directory`).
+6. Applies retention (below).
+
+Response `200`:
+
+```json
+{
+  "state": "active",
+  "generation_id": "g-0000000042-3f9a1c0b77de54aa",
+  "sequence": 42,
+  "activated_at": "2026-12-03T18:31:02Z",
+  "previous_generation_id": "g-0000000041-...",
+  "retained": ["g-0000000042-...", "g-0000000041-..."]
+}
+```
+
+A failed validation returns `422` with a code such as
+`integrity_check_failed`, `schema_mismatch`, `count_mismatch` or
+`missing_blob`; `current.json` is untouched. The last known valid generation
+remains active.
+
+### 5.5 Status and introspection
+
+- `GET /v1/ingest/generations/{generation_id}` → state
+  (`pending|receiving|validated|active|failed|superseded`), which blobs are
+  present, last error, and timestamps. Used by the publisher to resume.
+- `GET /v1/ingest/status` → the active generation, the recent generations,
+  storage usage, retention settings, protocol version and server time.
+- `GET /v1/ingest/health` → `200` when the research volume is readable and
+  writable, independent of the active generation.
+
+## 6. Idempotency, retries and incomplete publications
+
+- Every request is idempotent by `(generation_id, sha256)`; there are no
+  one-shot identifiers. Replaying a request after an ambiguous timeout is safe.
+- The publisher persists the pending generation (manifest + upload progress) in
+  `state/publish/pending.json`. On the next trigger it calls
+  `GET /v1/ingest/generations/{id}` and resumes only what is missing.
+- Retries use bounded exponential backoff with jitter: roughly 1s, 2s, 4s, 8s,
+  16s, 32s, 60s, capped at 5 minutes, with a configurable attempt budget per
+  run. State is persisted, so a new process continues where the old one
+  stopped. Transient network errors, `429` and `503` are retried; `4xx`
+  validation errors are not (they are reported and the generation stays
+  pending for inspection).
+- Uploads are whole-file. An interrupted upload is discarded and restarted; the
+  receiver never treats a partial file as valid.
+- Staging directories older than 24 hours are garbage-collected. A failed or
+  abandoned generation never becomes active and never affects `current.json`.
+- Receiver retention: keep the active generation plus the 4 most recent valid
+  predecessors (5 total, configurable). Delete older generations and
+  unreferenced artifact blobs. Never delete the active generation or any blob it
+  references. Retention runs only after a successful activation.
+
+## 7. Replicated API contract additions
+
+The API keeps every existing endpoint and response field. In replica mode it
+adds:
+
+- `GET /v1/health`: `"mode": "replica"` and a `sync` object.
+- `GET /v1/status`, `/v1/current`, `/v1/health`: a `sync` object.
+- `GET /v1/sync`: the same object as a standalone resource (new, additive).
+
+```json
+"sync": {
+  "mode": "replica",
+  "available": true,
+  "source_id": "src-...",
+  "generation_id": "g-0000000042-...",
+  "sequence": 42,
+  "schema_version": 1,
+  "snapshot_created_at": "2026-12-03T18:30:00Z",
+  "received_at": "2026-12-03T18:31:02Z",
+  "age_seconds": 63.4,
+  "stale": false,
+  "stale_after_seconds": 1800,
+  "artifact_count": 0
+}
+```
+
+Honesty rules:
+
+- In replica mode the platform is never reported as currently running. Health
+  adds `"reachability": "unknown"` and `gochu.state` is `"unknown"` when the
+  status export is older than `status_stale_seconds`; the previous value is
+  exposed as `gochu.last_reported_state` with `last_reported_at`.
+- `status_export.stale` keeps its existing meaning (the export itself is old).
+  `sync.stale` means the cluster has not received a successful publication for
+  longer than `sync_stale_seconds` (default 1800).
+- `current.session` retains the last recorded session but adds
+  `"current": false` when it comes from a stale export or a session whose status
+  is `running` but whose export is stale. The observatory renders “last reported”
+  rather than “running now”.
+- Live mode keeps current behavior and omits `sync` (or reports
+  `"mode": "live"`); consumers must tolerate both.
+
+A request reads `current.json` once and pins that generation for its whole
+lifetime (database and artifacts from the same directory). A concurrent
+activation affects only later requests. Superseded generations are retained long
+enough that an in-flight request cannot observe a mix.
+
+## 8. API configuration (both environments)
+
+| Variable / flag | Default | Meaning |
+|---|---|---|
+| `GOCHU_API_MODE` / `--mode` | `live` | `live` reads `state/gochu.db`; `replica` reads `current.json` + generation |
+| `GOCHU_REPLICA_ROOT` / `--replica-root` | `/data` | Replica data root containing `current.json` |
+| `GOCHU_API_HOST`, `GOCHU_API_PORT` | `127.0.0.1`, `8091` | Bind address |
+| `GOCHU_API_TOKEN`, `GOCHU_API_TOKEN_FILE` | — | Read token; required for non-loopback |
+| `GOCHU_SYNC_STALE_SECONDS` | `1800` | Age at which replication is flagged stale |
+| `GOCHU_API_STATUS_STALE_SECONDS` | `900` | Existing status-export stale threshold |
+
+In replica mode the API opens `generations/<id>/snapshot/gochu.db` with
+`mode=ro&immutable=1` and `PRAGMA query_only=ON`; it opens the status file and
+artifacts from the same generation directory. It never writes to the volume and
+requires no inference backend, GPU, model or research daemon.
+
+Artifact resolution in replica mode is by content hash: `artifacts.id` →
+database `hash` → `<replica_root>/artifacts/<sha256>`. The recorded `path` is
+metadata only and is never used for filesystem access. Blob names must match
+`^[a-f0-9]{64}$`.
+
+Container: a small Python image (stdlib only), non-root, read-only root
+filesystem, `/data` mounted read-only, `/tmp` an emptyDir, `/v1/health` used for
+readiness/liveness. The image is built and published by Gochu's CI and pinned by
+digest in the cluster manifests. The existing local systemd service continues to
+run in `live` mode with no change to its configuration.
+
+## 9. Sanitization requirements
+
+The publisher exports only research data:
+
+- `sessions.pid` is removed; `sessions.model_meta_json` keeps `kind`, `model`
+  and `stream` but drops `host` and `port`.
+- Absolute filesystem paths in host-metadata fields (`model`, `config`,
+  `provenance`, experiment paths, artifact `path`) are redacted or made
+  repository-relative. Model reasoning and research text are preserved.
+- `status.json` drops process ids, host paths, model binary/model/template
+  paths, `owned`, and argv details; it keeps the honest research state,
+  timestamps, counts and evidence balance.
+- Only registered artifacts inside the allowed roots are included, as regular
+  files with no symlink component. Logs, `state/server/`, tokens, journal files,
+  config, input drop-boxes and unpublished files are never exported.
+- Before upload, the publisher scans the sanitized database, status and artifact
+  bytes for a denylist (`/home/`, `/Users/`, `api.token`, private-key markers,
+  common credential prefixes). A hit aborts publication and reports the field;
+  it does not silently publish.
+
+The replica API applies its existing status sanitizer again at serve time as
+defense in depth.
+
+## 10. Versioning and compatibility
+
+- `protocol_version` covers the wire format; `format_version` covers the
+  manifest shape; `schema_version` covers Gochu's SQLite schema.
+- The receiver accepts protocol/format version 1 and schema version ≤ the
+  version it was built for. Higher versions are rejected with
+  `unsupported_version`; the active generation is untouched.
+- Additive manifest fields are ignored by a v1 receiver only if the core
+  identity and checksums still validate; unknown required semantics require a
+  version bump.
+- The HTTP API contract is versioned at `/v1` independently; additive response
+  fields are allowed, removals are not.
+
+## 11. Implementation notes (Gochu publisher, v1)
+
+These notes describe the shipped implementation; they do not change the wire
+format.
+
+- Launchers: `bin/gochu-publish` and `gochu publish` (same surface). Useful
+  flags: `--status`, `--dry-run`, `--force`, `--url`, `--token-file`,
+  `--connect-addr`, `--attempts`, `--timeout`.
+- Local state under `state/publish/` (0700, never published):
+  `state.json` (source identity/sequence), `pending.json` plus
+  `pending/<generation_id>/` (safe resume), `uploaded.json` (artifact hash
+  cache), `abandoned/` (conflict inspection), and `publish.lock` (one
+  publisher at a time).
+- Snapshot creation uses `sqlite3.Connection.backup()` on a read-only source
+  connection. The copy is sanitized, vacuumed with `secure_delete=ON`, forced to
+  `journal_mode=delete`, and checked with `PRAGMA integrity_check`.
+- The status export is sanitized before it enters the generation. The replica
+  API applies the existing status sanitizer again at serve time.
+- Artifacts are re-hashed at snapshot time; the snapshot database's
+  `artifacts.hash`/`size` are updated to the actual content so replica
+  resolution by hash works. Missing allowed-root files are listed with
+  `"missing": true`; forbidden/outside/symlink paths are omitted.
+- The denylist is applied to the sanitized database bytes, status bytes, each
+  artifact body and the canonical manifest. A hit aborts the whole publication
+  with a precise location; nothing is uploaded.
+- Triggers: manual, the `gochu-publish.timer` systemd unit (~5 minutes), and a
+  best-effort detached process after a completed or interrupted `gochu run`.
+  The research loop never waits for the publisher and makes no network call on
+  its hot path.
+- The replicated API is the same code as the live API. Per request it reads
+  `current.json` once, pins `generations/<id>`, opens the snapshot with
+  `mode=ro&immutable=1`/`query_only=ON`, and reads status and artifact blobs
+  from the same generation. `sync` metadata and the honesty rules in section 7
+  are implemented; live mode omits `sync` and reports `mode: live`.
+- Receiver-side layout, the atomically replaced `current.json` fields, error
+  handling and an identity test vector are documented in
+  `docs/OBSERVATORY_INTEGRATION.md`.
+- Container: `Dockerfile` (python:3.14-slim, non-root, stdlib only, `/data`
+  read-only). CI publishes `ghcr.io/erik-schuetze/gochu-api` for `linux/amd64`
+  on `main` with a `sha-<short>` tag; the cluster pins the reported digest.

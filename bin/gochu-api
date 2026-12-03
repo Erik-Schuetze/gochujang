@@ -1,0 +1,5 @@
+#!/bin/sh
+# Isolated launcher for the read-only Observatory API.  It shares the Gochu
+# package but has its own process lifecycle and never starts a research session.
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+exec python3 -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); sys.argv[0]="gochu-api"; from gochu.api.cli import main; raise SystemExit(main())' "$ROOT/src" "$@"

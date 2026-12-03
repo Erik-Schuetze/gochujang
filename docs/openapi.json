@@ -1,0 +1,4897 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Gochu Observatory API",
+    "version": "0.1.0",
+    "description": "Read-only HTTP JSON interface to the Gochu research harness. SQLite remains the canonical source of truth; the API uses read-only connections and never starts, stops, or controls Gochu. The API runs independently so it stays available while Gochu is idle or stopped. Threads, the research graph, skills and the self-model are reported only where real harness data exists; unimplemented capabilities are explicitly marked unavailable.",
+    "license": {
+      "name": "Repository license"
+    }
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8091",
+      "description": "Default loopback bind"
+    },
+    {
+      "url": "http://gochu.lan:8091",
+      "description": "Example explicit LAN bind (requires a token)"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    },
+    {
+      "apiKeyAuth": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "read"
+    },
+    {
+      "name": "sessions"
+    },
+    {
+      "name": "activity"
+    },
+    {
+      "name": "research"
+    },
+    {
+      "name": "experiments"
+    },
+    {
+      "name": "artifacts"
+    },
+    {
+      "name": "graph"
+    },
+    {
+      "name": "memory"
+    },
+    {
+      "name": "metrics"
+    }
+  ],
+  "paths": {
+    "/v1": {
+      "get": {
+        "summary": "API index",
+        "description": "List of endpoints and documentation pointers.",
+        "operationId": "api_index",
+        "tags": [
+          "read"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Index"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/health": {
+      "get": {
+        "summary": "Health and operational status",
+        "description": "Process uptime, database availability, schema compatibility, status-export freshness, and Gochu operational flags. Returns 503 only when the canonical database cannot be used.",
+        "operationId": "health_and_operational_status",
+        "tags": [
+          "read"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/capabilities": {
+      "get": {
+        "summary": "Implemented and unavailable capabilities",
+        "description": "Honest capability map, including derived views and features not implemented in M1 (self-model, controls).",
+        "operationId": "implemented_and_unavailable_capabilities",
+        "tags": [
+          "read"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Capabilities"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/openapi.json": {
+      "get": {
+        "summary": "OpenAPI document",
+        "description": "This specification. Requires authentication when a token is configured.",
+        "operationId": "openapi_document",
+        "tags": [
+          "read"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/status": {
+      "get": {
+        "summary": "Harness status export",
+        "description": "Reads state/status.json (falling back to lab/out/status.json). Absolute host paths and secret-like fields are removed. If no export is readable, a clearly labeled read-only derivation from the database is returned.",
+        "operationId": "harness_status_export",
+        "tags": [
+          "read"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/current": {
+      "get": {
+        "summary": "Current activity, investigation and session",
+        "description": "Convenience aggregation of the latest session, status export, active/open questions, unresolved predictions, recent steps, and latest records.",
+        "operationId": "current_activity,_investigation_and_session",
+        "tags": [
+          "read"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Current"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/sessions": {
+      "get": {
+        "summary": "List sessions",
+        "description": "Historical research sessions with derived provenance (real, mock, calibration, unknown). Provenance is computed only from recorded trigger/mode/model metadata.",
+        "operationId": "list_sessions",
+        "tags": [
+          "sessions"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Session"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Since"
+          },
+          {
+            "$ref": "#/components/parameters/Until"
+          },
+          {
+            "$ref": "#/components/parameters/Status"
+          },
+          {
+            "$ref": "#/components/parameters/Mode"
+          },
+          {
+            "$ref": "#/components/parameters/Trigger"
+          },
+          {
+            "$ref": "#/components/parameters/Provenance"
+          }
+        ]
+      }
+    },
+    "/v1/sessions/{id}": {
+      "get": {
+        "summary": "Get a session",
+        "description": "One session by stable id.",
+        "operationId": "get_a_session",
+        "tags": [
+          "sessions"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/activity": {
+      "get": {
+        "summary": "Chronological research activity",
+        "description": "Lightweight harness-recorded step metadata across sessions. Model text and reasoning are not included here; fetch /v1/steps/{id} for the recorded detail. Model-phase text is model output, not a harness fact.",
+        "operationId": "chronological_research_activity",
+        "tags": [
+          "activity"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Step"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Since"
+          },
+          {
+            "$ref": "#/components/parameters/Until"
+          },
+          {
+            "$ref": "#/components/parameters/SessionFilter"
+          },
+          {
+            "$ref": "#/components/parameters/Phase"
+          },
+          {
+            "$ref": "#/components/parameters/Kind"
+          },
+          {
+            "$ref": "#/components/parameters/StepStatus"
+          }
+        ]
+      }
+    },
+    "/v1/steps/{id}": {
+      "get": {
+        "summary": "Get a recorded step",
+        "description": "Full harness-recorded detail for one step, including bounded model text and reasoning excerpts when phase=model.",
+        "operationId": "get_a_recorded_step",
+        "tags": [
+          "activity"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Step"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/observations": {
+      "get": {
+        "summary": "List observations",
+        "description": "Harness-recorded observations with parsed features and trust labels.",
+        "operationId": "list_observations",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Observation"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Since"
+          },
+          {
+            "$ref": "#/components/parameters/Until"
+          },
+          {
+            "$ref": "#/components/parameters/SessionFilter"
+          },
+          {
+            "$ref": "#/components/parameters/World"
+          },
+          {
+            "$ref": "#/components/parameters/Trust"
+          },
+          {
+            "$ref": "#/components/parameters/Q"
+          }
+        ]
+      }
+    },
+    "/v1/observations/{id}": {
+      "get": {
+        "summary": "Get an observation",
+        "description": "One observation by stable id.",
+        "operationId": "get_an_observation",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Observation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/questions": {
+      "get": {
+        "summary": "List questions",
+        "description": "Questions with kind (exploratory/formal), status, parent thread, and origin evidence.",
+        "operationId": "list_questions",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Question"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Since"
+          },
+          {
+            "$ref": "#/components/parameters/Until"
+          },
+          {
+            "$ref": "#/components/parameters/SessionFilter"
+          },
+          {
+            "$ref": "#/components/parameters/QuestionKind"
+          },
+          {
+            "$ref": "#/components/parameters/QuestionStatus"
+          },
+          {
+            "$ref": "#/components/parameters/ParentId"
+          },
+          {
+            "$ref": "#/components/parameters/Q"
+          }
+        ]
+      }
+    },
+    "/v1/questions/{id}": {
+      "get": {
+        "summary": "Get a question",
+        "description": "One question by stable id.",
+        "operationId": "get_a_question",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Question"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/questions/{id}/thread": {
+      "get": {
+        "summary": "Get a question thread",
+        "description": "Derived thread view: the question, ancestors, child questions, linked theories/predictions/experiments/revisions, and cited origin observations. Missing cited ids are reported, not fabricated.",
+        "operationId": "get_a_question_thread",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Thread"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/threads": {
+      "get": {
+        "summary": "List root questions as threads",
+        "description": "Root questions (no parent, or missing parent) with counts of child questions, theories, predictions and experiments. Derived from questions.parent_id.",
+        "operationId": "list_root_questions_as_threads",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/ThreadSummary"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Since"
+          },
+          {
+            "$ref": "#/components/parameters/Until"
+          },
+          {
+            "$ref": "#/components/parameters/SessionFilter"
+          },
+          {
+            "$ref": "#/components/parameters/QuestionKind"
+          },
+          {
+            "$ref": "#/components/parameters/QuestionStatus"
+          },
+          {
+            "$ref": "#/components/parameters/Q"
+          }
+        ]
+      }
+    },
+    "/v1/theories": {
+      "get": {
+        "summary": "List theories",
+        "description": "Versioned theories and hypotheses; superseding never deletes older versions.",
+        "operationId": "list_theories",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Theory"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Since"
+          },
+          {
+            "$ref": "#/components/parameters/Until"
+          },
+          {
+            "$ref": "#/components/parameters/SessionFilter"
+          },
+          {
+            "$ref": "#/components/parameters/QuestionId"
+          },
+          {
+            "$ref": "#/components/parameters/TheoryKind"
+          },
+          {
+            "$ref": "#/components/parameters/Q"
+          }
+        ]
+      }
+    },
+    "/v1/theories/{id}": {
+      "get": {
+        "summary": "Get a theory",
+        "description": "One theory by stable id.",
+        "operationId": "get_a_theory",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Theory"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/predictions": {
+      "get": {
+        "summary": "List predictions",
+        "description": "Pre-registered predictions, their targets, and harness-scored errors.",
+        "operationId": "list_predictions",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Prediction"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Since"
+          },
+          {
+            "$ref": "#/components/parameters/Until"
+          },
+          {
+            "$ref": "#/components/parameters/SessionFilter"
+          },
+          {
+            "$ref": "#/components/parameters/TheoryId"
+          },
+          {
+            "$ref": "#/components/parameters/QuestionId"
+          },
+          {
+            "$ref": "#/components/parameters/Resolved"
+          },
+          {
+            "$ref": "#/components/parameters/IsHeldout"
+          }
+        ]
+      }
+    },
+    "/v1/predictions/{id}": {
+      "get": {
+        "summary": "Get a prediction",
+        "description": "One prediction by stable id.",
+        "operationId": "get_a_prediction",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Prediction"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/revisions": {
+      "get": {
+        "summary": "List revisions",
+        "description": "Append-only theory revision history.",
+        "operationId": "list_revisions",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Revision"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Since"
+          },
+          {
+            "$ref": "#/components/parameters/Until"
+          },
+          {
+            "$ref": "#/components/parameters/SessionFilter"
+          },
+          {
+            "$ref": "#/components/parameters/TheoryId"
+          }
+        ]
+      }
+    },
+    "/v1/revisions/{id}": {
+      "get": {
+        "summary": "Get a revision",
+        "description": "One revision by stable id.",
+        "operationId": "get_a_revision",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Revision"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/actions": {
+      "get": {
+        "summary": "List actions",
+        "description": "Harness-recorded candidate/chosen actions when present.",
+        "operationId": "list_actions",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Action"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Since"
+          },
+          {
+            "$ref": "#/components/parameters/Until"
+          },
+          {
+            "$ref": "#/components/parameters/SessionFilter"
+          },
+          {
+            "$ref": "#/components/parameters/QuestionId"
+          },
+          {
+            "$ref": "#/components/parameters/Chosen"
+          }
+        ]
+      }
+    },
+    "/v1/actions/{id}": {
+      "get": {
+        "summary": "Get an action",
+        "description": "One action by stable id.",
+        "operationId": "get_an_action",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Action"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/experiments": {
+      "get": {
+        "summary": "List experiments",
+        "description": "Frozen experiments with mode, criteria, status, result and conclusion.",
+        "operationId": "list_experiments",
+        "tags": [
+          "experiments"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Experiment"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Since"
+          },
+          {
+            "$ref": "#/components/parameters/Until"
+          },
+          {
+            "$ref": "#/components/parameters/SessionFilter"
+          },
+          {
+            "$ref": "#/components/parameters/QuestionId"
+          },
+          {
+            "$ref": "#/components/parameters/TheoryId"
+          },
+          {
+            "$ref": "#/components/parameters/ExperimentMode"
+          },
+          {
+            "$ref": "#/components/parameters/ExperimentStatus"
+          }
+        ]
+      }
+    },
+    "/v1/experiments/{id}": {
+      "get": {
+        "summary": "Get an experiment",
+        "description": "One experiment by stable id.",
+        "operationId": "get_an_experiment",
+        "tags": [
+          "experiments"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Experiment"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/experiment-runs": {
+      "get": {
+        "summary": "List experiment runs",
+        "description": "Run records with exit code, metrics, criteria verdicts (inside result_json on the experiment), stdout hash and artifacts.",
+        "operationId": "list_experiment_runs",
+        "tags": [
+          "experiments"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/ExperimentRun"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Since"
+          },
+          {
+            "$ref": "#/components/parameters/Until"
+          },
+          {
+            "$ref": "#/components/parameters/ExperimentId"
+          },
+          {
+            "$ref": "#/components/parameters/RunStatus"
+          },
+          {
+            "$ref": "#/components/parameters/ExitCode"
+          }
+        ]
+      }
+    },
+    "/v1/experiment-runs/{id}": {
+      "get": {
+        "summary": "Get an experiment run",
+        "description": "One run by stable id.",
+        "operationId": "get_an_experiment_run",
+        "tags": [
+          "experiments"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentRun"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/surprises": {
+      "get": {
+        "summary": "List surprises",
+        "description": "Prediction violations with expected/observed values and classification.",
+        "operationId": "list_surprises",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Surprise"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Since"
+          },
+          {
+            "$ref": "#/components/parameters/Until"
+          },
+          {
+            "$ref": "#/components/parameters/SessionFilter"
+          },
+          {
+            "$ref": "#/components/parameters/PredictionId"
+          },
+          {
+            "$ref": "#/components/parameters/Classification"
+          }
+        ]
+      }
+    },
+    "/v1/surprises/{id}": {
+      "get": {
+        "summary": "Get a surprise",
+        "description": "One surprise by stable id.",
+        "operationId": "get_a_surprise",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Surprise"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/episodes": {
+      "get": {
+        "summary": "List episodes",
+        "description": "Durable session summaries/checkpoints with outcome, tags and next steps.",
+        "operationId": "list_episodes",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Episode"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Since"
+          },
+          {
+            "$ref": "#/components/parameters/Until"
+          },
+          {
+            "$ref": "#/components/parameters/SessionFilter"
+          },
+          {
+            "$ref": "#/components/parameters/Outcome"
+          },
+          {
+            "$ref": "#/components/parameters/Tag"
+          },
+          {
+            "$ref": "#/components/parameters/Q"
+          }
+        ]
+      }
+    },
+    "/v1/episodes/{id}": {
+      "get": {
+        "summary": "Get an episode",
+        "description": "One episode by stable id.",
+        "operationId": "get_an_episode",
+        "tags": [
+          "research"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Episode"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/notes": {
+      "get": {
+        "summary": "List notes",
+        "description": "Informal research notes (persistent memory).",
+        "operationId": "list_notes",
+        "tags": [
+          "memory"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Note"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Since"
+          },
+          {
+            "$ref": "#/components/parameters/Until"
+          },
+          {
+            "$ref": "#/components/parameters/SessionFilter"
+          },
+          {
+            "$ref": "#/components/parameters/Q"
+          }
+        ]
+      }
+    },
+    "/v1/notes/{id}": {
+      "get": {
+        "summary": "Get a note",
+        "description": "One note by stable id.",
+        "operationId": "get_a_note",
+        "tags": [
+          "memory"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Note"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/retrieval-log": {
+      "get": {
+        "summary": "List retrieval log",
+        "description": "Harness-recorded memory search history.",
+        "operationId": "list_retrieval_log",
+        "tags": [
+          "memory"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/RetrievalEntry"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Since"
+          },
+          {
+            "$ref": "#/components/parameters/Until"
+          },
+          {
+            "$ref": "#/components/parameters/SessionFilter"
+          }
+        ]
+      }
+    },
+    "/v1/artifacts": {
+      "get": {
+        "summary": "List artifacts",
+        "description": "Registered artifacts with safe retrieval metadata. Paths are repository-relative; retrieval is by id only.",
+        "operationId": "list_artifacts",
+        "tags": [
+          "artifacts"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Artifact"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Since"
+          },
+          {
+            "$ref": "#/components/parameters/Until"
+          },
+          {
+            "$ref": "#/components/parameters/SessionFilter"
+          },
+          {
+            "$ref": "#/components/parameters/ArtifactKind"
+          }
+        ]
+      }
+    },
+    "/v1/artifacts/{id}": {
+      "get": {
+        "summary": "Get artifact metadata",
+        "description": "One artifact with availability and content metadata.",
+        "operationId": "get_artifact_metadata",
+        "tags": [
+          "artifacts"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Artifact"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/artifacts/{id}/content": {
+      "get": {
+        "summary": "Download artifact content",
+        "description": "Streams the file only if its recorded path resolves inside a permitted artifact root, is a regular non-symlink file, and passes a post-open descriptor check. HTML/SVG/JS/XML are served as application/octet-stream attachments. No Range support.",
+        "operationId": "download_artifact_content",
+        "tags": [
+          "artifacts"
+        ],
+        "responses": {
+          "200": {
+            "description": "Artifact bytes",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not modified (If-None-Match matched)"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          }
+        ]
+      }
+    },
+    "/v1/graph": {
+      "get": {
+        "summary": "Research graph",
+        "description": "Derived nodes and relationships from recorded foreign keys, cite lists, and experiment/artifact manifests. No graph table exists in M1.",
+        "operationId": "research_graph",
+        "tags": [
+          "graph"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Graph"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/SessionIdGraph"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeObservations"
+          },
+          {
+            "$ref": "#/components/parameters/GraphLimit"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/memory": {
+      "get": {
+        "summary": "Persistent memory overview",
+        "description": "Counts, recent notes, recent retrieval log, available search kinds, skills availability, and honest self-model availability.",
+        "operationId": "persistent_memory_overview",
+        "tags": [
+          "memory"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Memory"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/memory/search": {
+      "get": {
+        "summary": "Search persistent memory",
+        "description": "SQLite FTS5 over observations, questions, theories, episodes and notes. lower bm25 score is better.",
+        "operationId": "search_persistent_memory",
+        "tags": [
+          "memory"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemorySearch"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/SearchQuery"
+          },
+          {
+            "$ref": "#/components/parameters/Kinds"
+          },
+          {
+            "$ref": "#/components/parameters/SearchLimit"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/skills": {
+      "get": {
+        "summary": "List skills",
+        "description": "Directory listing of lab/skills. No execution. Symlinks are skipped.",
+        "operationId": "list_skills",
+        "tags": [
+          "memory"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Skills"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/self-model": {
+      "get": {
+        "summary": "Operational self-model",
+        "description": "Always reports available=false in M1. No summary is fabricated.",
+        "operationId": "operational_self-model",
+        "tags": [
+          "memory"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfModel"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/metrics": {
+      "get": {
+        "summary": "Runtime, model and resource metrics",
+        "description": "API uptime/process metrics, database size and row counts, session/model token usage, tool-call counts, experiment run totals, evidence balance, and sanitized model provenance.",
+        "operationId": "runtime,_model_and_resource_metrics",
+        "tags": [
+          "metrics"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Metrics"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
+      }
+    },
+    "/v1/steps": {
+      "get": {
+        "summary": "List step metadata alias",
+        "description": "Alias for /v1/activity: chronological harness-recorded step metadata without detail.",
+        "operationId": "list_step_metadata_alias",
+        "tags": [
+          "activity"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Since"
+          },
+          {
+            "$ref": "#/components/parameters/Until"
+          },
+          {
+            "$ref": "#/components/parameters/SessionFilter"
+          },
+          {
+            "$ref": "#/components/parameters/Phase"
+          },
+          {
+            "$ref": "#/components/parameters/Kind"
+          },
+          {
+            "$ref": "#/components/parameters/StepStatus"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Step"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/retrieval-log/{id}": {
+      "get": {
+        "summary": "Get a retrieval entry",
+        "description": "One harness-recorded memory retrieval entry by integer id.",
+        "operationId": "get_a_retrieval_entry",
+        "tags": [
+          "memory"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetrievalEntry"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/sync": {
+      "get": {
+        "summary": "Replication state",
+        "description": "Returns the sync object for the pinned replica generation. In live mode this endpoint reports mode=live and available=false. Additive resource; existing endpoints and fields are unchanged.",
+        "operationId": "replication_state",
+        "tags": [
+          "read"
+        ],
+        "responses": {
+          "200": {
+            "description": "Replication state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Sync"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Replica current.json or generation is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Token from GOCHU_API_TOKEN or state/api.token."
+      },
+      "apiKeyAuth": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-API-Key",
+        "description": "Alternative to the Authorization header."
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "error"
+          },
+          "api_version": {
+            "type": "string"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "detail": {}
+            },
+            "required": [
+              "code",
+              "message",
+              "status"
+            ]
+          }
+        },
+        "required": [
+          "object",
+          "error"
+        ],
+        "additionalProperties": true
+      },
+      "Pagination": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "total": {
+            "type": "integer"
+          },
+          "returned": {
+            "type": "integer"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "order": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "limit",
+          "offset",
+          "total",
+          "returned",
+          "has_more",
+          "order"
+        ],
+        "additionalProperties": true
+      },
+      "ListEnvelope": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "list"
+          },
+          "api_version": {
+            "type": "string"
+          },
+          "resource": {
+            "type": "string"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "items": {
+            "type": "array",
+            "items": {}
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/Pagination"
+          }
+        },
+        "required": [
+          "object",
+          "api_version",
+          "resource",
+          "generated_at",
+          "items",
+          "pagination"
+        ],
+        "additionalProperties": true
+      },
+      "Session": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string"
+          },
+          "api_version": {
+            "type": "string",
+            "const": "v1"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "status": {
+            "type": "string"
+          },
+          "trigger": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provenance": {
+            "type": "string",
+            "enum": [
+              "real",
+              "mock",
+              "calibration",
+              "unknown"
+            ]
+          },
+          "config": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "model_meta": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "budget": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_step": {
+            "type": "integer"
+          },
+          "duration_seconds": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "Step": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "step"
+          },
+          "id": {
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "n": {
+            "type": "integer"
+          },
+          "phase": {
+            "type": "string",
+            "enum": [
+              "model",
+              "action"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "detail": {
+            "type": [
+              "object",
+              "array",
+              "null"
+            ]
+          },
+          "detail_url": {
+            "type": "string"
+          },
+          "detail_is_model_text": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": true
+      },
+      "Observation": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string"
+          },
+          "api_version": {
+            "type": "string",
+            "const": "v1"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "world": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "description": "Action name (for example probe)."
+          },
+          "content": {
+            "type": "string"
+          },
+          "features": {
+            "type": [
+              "object",
+              "array",
+              "null"
+            ]
+          },
+          "noise_estimate": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "is_heldout": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trust": {
+            "type": "string"
+          },
+          "content_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "params": {
+            "type": [
+              "object",
+              "array",
+              "null"
+            ],
+            "description": "Parsed action_json parameters."
+          }
+        },
+        "additionalProperties": true
+      },
+      "Question": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string"
+          },
+          "api_version": {
+            "type": "string",
+            "const": "v1"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "text": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "exploratory",
+              "formal"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "measurable_outcome": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "falsification": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "required_evidence": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "estimated_cost": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "origin": {
+            "type": [
+              "object",
+              "array",
+              "null"
+            ]
+          },
+          "mission_link": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "predicted_lp": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "realized_lp": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "Theory": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string"
+          },
+          "api_version": {
+            "type": "string",
+            "const": "v1"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "question_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "statement": {
+            "type": "string"
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mechanism": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "assumptions": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parameters": {},
+          "competing": {},
+          "confidence": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "model_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "supersedes": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "Prediction": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string"
+          },
+          "api_version": {
+            "type": "string",
+            "const": "v1"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "theory_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "question_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {},
+          "expected": {},
+          "probability": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "tolerance": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "error_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_value": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "brier": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "resolved": {
+            "type": "boolean"
+          },
+          "resolved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "is_heldout": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": true
+      },
+      "Revision": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string"
+          },
+          "api_version": {
+            "type": "string",
+            "const": "v1"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "theory_id": {
+            "type": "string"
+          },
+          "from_version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "to_version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "prediction_error_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "Action": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string"
+          },
+          "api_version": {
+            "type": "string",
+            "const": "v1"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "question_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "action": {},
+          "cost": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "expected_lp": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "chosen": {
+            "type": "boolean"
+          },
+          "rationale": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "realized_gain": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "Surprise": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string"
+          },
+          "api_version": {
+            "type": "string",
+            "const": "v1"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "prediction_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected": {},
+          "observed": {},
+          "error_value": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "classification": {
+            "type": "string"
+          },
+          "noise_estimate": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "follow_up": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "Experiment": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string"
+          },
+          "api_version": {
+            "type": "string",
+            "const": "v1"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "question_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "theory_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prediction_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "exploratory",
+              "confirmatory"
+            ]
+          },
+          "protocol": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "criteria": {},
+          "entrypoint": {
+            "type": "string"
+          },
+          "frozen_dir": {
+            "type": "string"
+          },
+          "code_hash": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "result": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "conclusion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "ExperimentRun": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string"
+          },
+          "api_version": {
+            "type": "string",
+            "const": "v1"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "experiment_id": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stdout_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stderr_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stdout_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metrics": {},
+          "artifacts": {},
+          "env_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seed": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "wall_time": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "intent_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "duration_seconds": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "Episode": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string"
+          },
+          "api_version": {
+            "type": "string",
+            "const": "v1"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "title": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "artifacts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "causal_summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "Artifact": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string"
+          },
+          "api_version": {
+            "type": "string",
+            "const": "v1"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string",
+            "description": "Repository-relative recorded path."
+          },
+          "hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "manifest": {},
+          "retrievable": {
+            "type": "boolean"
+          },
+          "content_url": {
+            "type": "string"
+          },
+          "file": {
+            "type": "object",
+            "properties": {
+              "content_type": {
+                "type": "string"
+              },
+              "inline": {
+                "type": "boolean"
+              },
+              "retrievable": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "size_on_disk": {
+                "type": "integer"
+              },
+              "modified_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "Note": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string"
+          },
+          "api_version": {
+            "type": "string",
+            "const": "v1"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "text": {
+            "type": "string"
+          },
+          "observation_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "RetrievalEntry": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "retrieval"
+          },
+          "id": {
+            "type": "integer"
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "query": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "used": {
+            "type": "boolean"
+          },
+          "helped": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "additionalProperties": true
+      },
+      "Thread": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "thread"
+          },
+          "question": {
+            "$ref": "#/components/schemas/Question"
+          },
+          "ancestors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Question"
+            }
+          },
+          "children": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Question"
+            }
+          },
+          "theories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Theory"
+            }
+          },
+          "predictions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Prediction"
+            }
+          },
+          "experiments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Experiment"
+            }
+          },
+          "revisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Revision"
+            }
+          },
+          "origin_observations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Observation"
+            }
+          },
+          "missing_origin_observation_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "counts": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": true
+      },
+      "ThreadSummary": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "thread"
+          },
+          "question": {
+            "$ref": "#/components/schemas/Question"
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "origin_observation_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "counts": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": true
+      },
+      "Graph": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "graph"
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "include_observations": {
+            "type": "boolean"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "counts": {
+            "type": "object"
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "edges": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "Health": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "health"
+          },
+          "status": {
+            "type": "string"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "uptime_seconds": {
+            "type": "number"
+          },
+          "api": {
+            "type": "object"
+          },
+          "database": {
+            "type": "object"
+          },
+          "gochu": {
+            "type": "object"
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "replica"
+            ]
+          },
+          "sync": {
+            "$ref": "#/components/schemas/Sync"
+          }
+        },
+        "additionalProperties": true
+      },
+      "Capabilities": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "capabilities"
+          },
+          "read_only": {
+            "type": "boolean"
+          },
+          "database": {
+            "type": "object"
+          },
+          "authentication": {
+            "type": "object"
+          },
+          "capabilities": {
+            "type": "object"
+          },
+          "provenance": {
+            "type": "object"
+          },
+          "limitations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "Status": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "status"
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "age_seconds": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "stale": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "status": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "derived": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "operational": {
+            "type": "object"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "replica"
+            ]
+          },
+          "sync": {
+            "$ref": "#/components/schemas/Sync"
+          }
+        },
+        "additionalProperties": true
+      },
+      "Current": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "current"
+          },
+          "status": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "session": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "active_question": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "open_questions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Question"
+            }
+          },
+          "unresolved_predictions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Prediction"
+            }
+          },
+          "recent_activity": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Step"
+            }
+          },
+          "latest_episode": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "evidence_balance": {
+            "type": "object"
+          },
+          "counts": {
+            "type": "object"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "replica"
+            ]
+          },
+          "sync": {
+            "$ref": "#/components/schemas/Sync"
+          }
+        },
+        "additionalProperties": true
+      },
+      "Metrics": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "metrics"
+          },
+          "api": {
+            "type": "object"
+          },
+          "database": {
+            "type": "object"
+          },
+          "gochu": {
+            "type": "object"
+          },
+          "model": {},
+          "resources": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": true
+      },
+      "Memory": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "memory"
+          },
+          "counts": {
+            "type": "object"
+          },
+          "recent_notes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Note"
+            }
+          },
+          "recent_retrieval": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RetrievalEntry"
+            }
+          },
+          "search": {
+            "type": "object"
+          },
+          "skills": {
+            "type": "object"
+          },
+          "self_model": {
+            "type": "object"
+          },
+          "evidence_balance": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": true
+      },
+      "MemorySearch": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "memory_search"
+          },
+          "query": {
+            "type": "string"
+          },
+          "terms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      },
+      "Skills": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "skills"
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "root": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "skipped_symlinks": {
+            "type": "integer"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      },
+      "SelfModel": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "self_model"
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "implemented": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "expected_sources": {
+            "type": "array",
+            "items": {}
+          }
+        },
+        "additionalProperties": true
+      },
+      "Index": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "index"
+          },
+          "api_version": {
+            "type": "string"
+          },
+          "release": {
+            "type": "string"
+          },
+          "read_only": {
+            "type": "boolean"
+          },
+          "documentation": {
+            "type": "string"
+          },
+          "openapi": {
+            "type": "string"
+          },
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "Sync": {
+        "type": "object",
+        "description": "Replication state for the generation pinned by the current request. Live mode reports mode=live and available=false.",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "replica"
+            ]
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "source_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "generation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sequence": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "snapshot_created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "received_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "age_seconds": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "stale": {
+            "type": "boolean"
+          },
+          "stale_after_seconds": {
+            "type": "integer"
+          },
+          "artifact_count": {
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "parameters": {
+      "Pretty": {
+        "name": "pretty",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        },
+        "description": "Pretty-print JSON."
+      },
+      "Limit": {
+        "name": "limit",
+        "in": "query",
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 50
+        },
+        "description": "Page size (server maximum 500 by default)."
+      },
+      "Offset": {
+        "name": "offset",
+        "in": "query",
+        "schema": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "description": "Offset pagination. Can shift while the harness writes; use since/until for polling."
+      },
+      "Order": {
+        "name": "order",
+        "in": "query",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "asc",
+            "desc"
+          ],
+          "default": "desc"
+        },
+        "description": "Direction on the resource timestamp, then id."
+      },
+      "Since": {
+        "name": "since",
+        "in": "query",
+        "schema": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "description": "Inclusive lower bound (ISO-8601, normalized to UTC)."
+      },
+      "Until": {
+        "name": "until",
+        "in": "query",
+        "schema": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "description": "Inclusive upper bound (ISO-8601, normalized to UTC)."
+      },
+      "Id": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Stable record id (or integer id for steps/retrieval-log)."
+      },
+      "SessionFilter": {
+        "name": "session_id",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "SessionIdGraph": {
+        "name": "session_id",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        },
+        "description": "Restrict the graph to one session and its records."
+      },
+      "Q": {
+        "name": "q",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        },
+        "description": "FTS5 lexical filter (observations, questions, theories, episodes, notes)."
+      },
+      "SearchQuery": {
+        "name": "q",
+        "in": "query",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Search text."
+      },
+      "Kinds": {
+        "name": "kinds",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        },
+        "description": "Comma-separated memory kinds: observations,questions,theories,episodes,notes."
+      },
+      "SearchLimit": {
+        "name": "limit",
+        "in": "query",
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 20
+        }
+      },
+      "Status": {
+        "name": "status",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Mode": {
+        "name": "mode",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Trigger": {
+        "name": "trigger",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Provenance": {
+        "name": "provenance",
+        "in": "query",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "real",
+            "mock",
+            "calibration",
+            "unknown"
+          ]
+        },
+        "description": "Derived from recorded trigger/mode/model metadata."
+      },
+      "Phase": {
+        "name": "phase",
+        "in": "query",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "model",
+            "action"
+          ]
+        }
+      },
+      "Kind": {
+        "name": "kind",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "StepStatus": {
+        "name": "status",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "World": {
+        "name": "world",
+        "in": "query",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "synthetic",
+            "local",
+            "compute",
+            "web"
+          ]
+        }
+      },
+      "Trust": {
+        "name": "trust",
+        "in": "query",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "harness",
+            "local",
+            "compute",
+            "external"
+          ]
+        }
+      },
+      "QuestionKind": {
+        "name": "kind",
+        "in": "query",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "exploratory",
+            "formal"
+          ]
+        }
+      },
+      "QuestionStatus": {
+        "name": "status",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "ParentId": {
+        "name": "parent_id",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "QuestionId": {
+        "name": "question_id",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "TheoryId": {
+        "name": "theory_id",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "TheoryKind": {
+        "name": "kind",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "ExperimentId": {
+        "name": "experiment_id",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "PredictionId": {
+        "name": "prediction_id",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Resolved": {
+        "name": "resolved",
+        "in": "query",
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "IsHeldout": {
+        "name": "is_heldout",
+        "in": "query",
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "Chosen": {
+        "name": "chosen",
+        "in": "query",
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "ExperimentMode": {
+        "name": "mode",
+        "in": "query",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "exploratory",
+            "confirmatory"
+          ]
+        }
+      },
+      "ExperimentStatus": {
+        "name": "status",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "RunStatus": {
+        "name": "status",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "ExitCode": {
+        "name": "exit_code",
+        "in": "query",
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "Classification": {
+        "name": "classification",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Outcome": {
+        "name": "outcome",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Tag": {
+        "name": "tag",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "ArtifactKind": {
+        "name": "kind",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "IncludeObservations": {
+        "name": "include_observations",
+        "in": "query",
+        "schema": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "GraphLimit": {
+        "name": "limit",
+        "in": "query",
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20000,
+          "default": 5000
+        },
+        "description": "Maximum graph nodes; edges are only emitted between retained nodes."
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Invalid query parameter or request",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "Missing or invalid bearer token",
+        "headers": {
+          "WWW-Authenticate": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "Client or artifact path is not permitted",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Unknown endpoint or record",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "MethodNotAllowed": {
+        "description": "The API is read-only",
+        "headers": {
+          "Allow": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "Database or dependent export unavailable",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    }
+  }
+}

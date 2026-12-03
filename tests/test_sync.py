@@ -1,0 +1,581 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import _bootstrap  # noqa: F401
+from helpers import REPO, make_paths
+
+from gochu import util
+from gochu.config import load as load_config
+from gochu.db import Store
+from gochu.sync import PROTOCOL_VERSION
+from gochu.sync.canonical import (canonical_bytes, canonical_text,
+                                  generation_id, seal, verify)
+from gochu.sync.config import (PublishConfigError, load_publish_settings,
+                               parse_env_file)
+from gochu.sync.publisher import Publisher, local_status
+from gochu.sync.snapshot import (SanitizationError, build_snapshot,
+                                 resolve_artifact)
+from gochu.sync.state import (load_pending, load_state, load_uploaded,
+                              publish_root)
+from fake_ingest import TOKEN, FakeIngest, make_cert
+
+ARTIFACT_BYTES = b'{"mae": 0.01}\n'
+
+
+def _fixture(tmp: str):
+    paths = make_paths(tmp)
+    store = Store(paths)
+    store.migrate()
+    session = store.create_session(
+        mode="open", trigger="cli",
+        config_json=util.dumps({"mode": "open",
+                                "model": {"path": "/home/alice/model.gguf"}}),
+        model_meta_json=util.dumps({
+            "kind": "llama", "host": "127.0.0.1", "port": 8083,
+            "model": "qwen3.8-27b", "stream": True, "secret_extra": "drop-me"}),
+        budget_json="{}", pid=4242)
+    store.update_session(session, ended_at=util.now_iso(), status="finished")
+    obs = store.add_observation(
+        session_id=session, world="synthetic", action="probe",
+        action_json={"x": 0.0}, content="probe(0,0) -> y1=0.1",
+        features={"y1": 0.1}, trust="harness", source="synthetic:seed=1")
+    question = store.add_question(
+        session_id=session, text="Is the output linear?",
+        kind="formal", scope="synthetic", measurable_outcome="residual",
+        falsification="residual > 0.2", required_evidence="grid",
+        origin={"observation_ids": [obs]})
+    note = store.add_note(session_id=session, text="a research note",
+                          observation_ids=[obs])
+
+    artifact_path = paths.lab_artifacts / "EXP-test" / "result.json"
+    artifact_path.parent.mkdir(parents=True, exist_ok=True)
+    artifact_path.write_bytes(ARTIFACT_BYTES)
+    artifact = store.add_artifact(
+        session_id=session, name="result.json",
+        path=str(artifact_path.relative_to(paths.root)),
+        hash=util.sha256_file(artifact_path), size=artifact_path.stat().st_size,
+        kind="experiment_output", manifest={"experiment_id": "EXP-test"})
+    # Permitted path whose file is missing.
+    missing = store.add_artifact(
+        session_id=session, name="missing.json",
+        path="lab/artifacts/EXP-test/missing.json", hash=None, size=None)
+    # Inside the repository but outside the artifact roots.
+    outside_file = paths.lab_out / "secret.txt"
+    outside_file.parent.mkdir(parents=True, exist_ok=True)
+    outside_file.write_text("not an artifact")
+    outside = store.add_artifact(
+        session_id=session, name="secret.txt",
+        path=str(outside_file.relative_to(paths.root)), hash=None, size=None)
+    # Symlink under an allowed root.
+    link = paths.lab_artifacts / "evil-link"
+    symlink = None
+    try:
+        link.symlink_to("/etc/passwd")
+        symlink = store.add_artifact(
+            session_id=session, name="evil-link",
+            path="lab/artifacts/evil-link", hash=None, size=None)
+    except OSError:
+        pass
+
+    status = {
+        "generated_at": util.now_iso(),
+        "state": "finished",
+        "session": {"id": session, "status": "finished", "mode": "open"},
+        "model": {
+            "owned": True, "pid": 999, "port": 8083,
+            "provenance": {
+                "binary": "/home/alice/bin/llama-server",
+                "argv_hash": "abc",
+                "model": {"path": "/home/alice/model.gguf", "size": 10},
+                "template": {"path": "/home/alice/template.jinja"},
+            },
+        },
+        "counts": {"sessions": 1},
+        "token": "should-not-leak",
+    }
+    util.atomic_write(paths.status_json, json.dumps(status, indent=2), mode=0o600)
+    store.close()
+    return paths, {
+        "session": session, "note": note, "artifact": artifact,
+        "missing": missing, "outside": outside, "symlink": symlink,
+        "question": question,
+    }
+
+
+def _settings(paths, fake, *, attempts: int = 1, timeout_s: float = 5.0,
+              url: str | None = None, connect_addr: str | None = None):
+    cfg = load_config(paths)
+    return load_publish_settings(
+        paths, cfg, url=url or fake.base_url(), token=TOKEN,
+        connect_addr=connect_addr, attempts=attempts, timeout_s=timeout_s,
+        env_file=str(Path(paths.root) / "no-publish.env"))
+
+
+class CanonicalTests(unittest.TestCase):
+    def test_canonical_and_identity(self) -> None:
+        manifest = {"sequence": 42, "source_id": "src-" + "a" * 32,
+                    "format": "gochu-research-snapshot",
+                    "format_version": 1, "protocol_version": PROTOCOL_VERSION}
+        text = canonical_text(manifest)
+        self.assertEqual(text, '{"format":"gochu-research-snapshot",'
+                               '"format_version":1,"protocol_version":1,'
+                               '"sequence":42,"source_id":"src-' + "a" * 32 + '"}')
+        sealed = seal(manifest)
+        self.assertTrue(sealed["generation_id"].startswith("g-0000000042-"))
+        self.assertEqual(len(sealed["manifest_sha256"]), 64)
+        ok, digest, gid = verify(sealed)
+        self.assertTrue(ok)
+        self.assertEqual(digest, sealed["manifest_sha256"])
+        self.assertEqual(gid, sealed["generation_id"])
+        tampered = dict(sealed)
+        tampered["sequence"] = 43
+        self.assertFalse(verify(tampered)[0])
+
+    def test_canonical_is_stable_for_unicode(self) -> None:
+        a = canonical_bytes({"b": "café", "a": 1})
+        b = canonical_bytes({"a": 1, "b": "café"})
+        self.assertEqual(a, b)
+        self.assertNotIn(b" ", a)
+
+
+class SnapshotTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paths, self.ids = _fixture(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _build(self, name: str = "build"):
+        build = Path(self.tmp.name) / name
+        return build_snapshot(
+            self.paths,
+            artifact_roots=(self.paths.lab_artifacts,
+                            self.paths.lab_experiments,
+                            self.paths.lab_theories,
+                            self.paths.lab_notes),
+            status_stale_seconds=900, build_dir=build)
+
+    def test_sanitizes_pid_model_meta_and_status(self) -> None:
+        result = self._build()
+        conn = sqlite3.connect(f"file:{result.db_path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute("SELECT pid, model_meta_json FROM sessions").fetchone()
+            self.assertIsNone(row["pid"])
+            meta = json.loads(row["model_meta_json"])
+            self.assertEqual(set(meta), {"kind", "model", "stream"})
+            self.assertNotIn("host", meta)
+            self.assertNotIn("port", meta)
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0],
+                             "delete")
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0],
+                             "ok")
+        finally:
+            conn.close()
+        status = json.loads(result.status_path.read_text())
+        self.assertEqual(status["stale_after_seconds"], 900)
+        self.assertEqual(status["state"], "finished")
+        self.assertNotIn("pid", status["model"])
+        self.assertNotIn("owned", status["model"])
+        self.assertNotIn("token", status)
+        serialized = json.dumps(status)
+        self.assertNotIn("/home/", serialized)
+        self.assertNotIn("should-not-leak", serialized)
+        raw = result.db_path.read_bytes()
+        for marker in (b"/home/", b"/Users/", b"api.token", b"PRIVATE KEY"):
+            self.assertNotIn(marker, raw)
+        self.assertNotIn(b"/home/", result.status_path.read_bytes())
+
+    def test_denylist_aborts_with_precise_location(self) -> None:
+        store = Store(self.paths)
+        store.migrate()
+        store.add_note(session_id=self.ids["session"],
+                       text="leaked host path /home/alice/private")
+        store.close()
+        with self.assertRaises(SanitizationError) as caught:
+            self._build("leak")
+        hits = caught.exception.hits
+        self.assertTrue(any("notes.text" in hit["location"] for hit in hits),
+                        msg=json.dumps(hits))
+
+    def test_artifact_manifest_and_hash_update(self) -> None:
+        result = self._build()
+        by_id = {entry.id: entry for entry in result.artifacts}
+        included = by_id[self.ids["artifact"]]
+        self.assertFalse(included.missing)
+        self.assertEqual(included.sha256, util.sha256_bytes(ARTIFACT_BYTES))
+        self.assertEqual(included.size, len(ARTIFACT_BYTES))
+        self.assertEqual(included.recorded_path, "lab/artifacts/EXP-test/result.json")
+        self.assertTrue(by_id[self.ids["missing"]].missing)
+        self.assertIsNone(by_id[self.ids["missing"]].sha256)
+        self.assertNotIn(self.ids["outside"], by_id)
+        if self.ids["symlink"]:
+            self.assertNotIn(self.ids["symlink"], by_id)
+        conn = sqlite3.connect(f"file:{result.db_path}?mode=ro", uri=True)
+        try:
+            digest, size = conn.execute(
+                "SELECT hash, size FROM artifacts WHERE id=?",
+                (self.ids["artifact"],)).fetchone()
+            self.assertEqual(digest, util.sha256_bytes(ARTIFACT_BYTES))
+            self.assertEqual(size, len(ARTIFACT_BYTES))
+            missing_digest = conn.execute(
+                "SELECT hash FROM artifacts WHERE id=?",
+                (self.ids["missing"],)).fetchone()[0]
+            self.assertIsNone(missing_digest)
+        finally:
+            conn.close()
+
+    def test_resolve_artifact_rejects_escapes(self) -> None:
+        allowed = (self.paths.lab_artifacts,)
+        for raw in ("../../etc/passwd", "/etc/passwd", "~/secret"):
+            self.assertEqual(resolve_artifact(raw, self.paths.root, allowed).status,
+                             "forbidden")
+        ok = resolve_artifact("lab/artifacts/EXP-test/result.json",
+                              self.paths.root, allowed)
+        self.assertEqual(ok.status, "ok")
+        self.assertIsNotNone(ok.path)
+
+    def test_concurrent_snapshot_is_consistent(self) -> None:
+        stop = threading.Event()
+        errors: list[BaseException] = []
+        inserted = [0]
+
+        def writer() -> None:
+            try:
+                store = Store(self.paths)
+                store.migrate()
+                while not stop.is_set():
+                    store.add_note(session_id=self.ids["session"],
+                                   text=f"concurrent note {inserted[0]}")
+                    inserted[0] += 1
+                    time.sleep(0.002)
+                store.close()
+            except BaseException as exc:  # noqa: BLE001 - surfaced in the test
+                errors.append(exc)
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        observed: list[int] = []
+        try:
+            for index in range(4):
+                result = self._build(f"concurrent-{index}")
+                conn = sqlite3.connect(f"file:{result.db_path}?mode=ro", uri=True)
+                try:
+                    self.assertEqual(
+                        conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                    observed.append(int(conn.execute(
+                        "SELECT COUNT(*) FROM notes").fetchone()[0]))
+                finally:
+                    conn.close()
+                self.assertEqual(result.journal_mode, "delete")
+                self.assertFalse(Path(str(result.db_path) + "-wal").exists())
+                self.assertFalse(Path(str(result.db_path) + "-shm").exists())
+        finally:
+            stop.set()
+            thread.join(10)
+        self.assertFalse(errors, msg=repr(errors))
+        self.assertGreater(inserted[0], 0)
+        self.assertEqual(observed, sorted(observed))
+
+    def test_status_derived_when_export_missing(self) -> None:
+        self.paths.status_json.unlink()
+        (self.paths.lab_out / "status.json").unlink(missing_ok=True)
+        result = self._build("derived")
+        self.assertEqual(result.status_doc["state"], "finished")
+        self.assertEqual(result.status_doc.get("source"), "derived-from-snapshot")
+
+    @unittest.skipUnless((REPO / "state" / "gochu.db").exists(),
+                         "canonical real database is not present")
+    def test_real_database_snapshot(self) -> None:
+        from gochu.paths import Paths
+
+        real = Paths(REPO)
+        build = Path(self.tmp.name) / "real"
+        result = build_snapshot(
+            real, artifact_roots=(real.lab_artifacts,),
+            status_stale_seconds=900, build_dir=build)
+        conn = sqlite3.connect("file:" + str(REPO / "state" / "gochu.db")
+                               + "?mode=ro", uri=True)
+        try:
+            expected = int(conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
+        finally:
+            conn.close()
+        self.assertGreaterEqual(result.counts["sessions"], expected)
+        conn = sqlite3.connect(f"file:{result.db_path}?mode=ro", uri=True)
+        try:
+            pids = [row[0] for row in conn.execute("SELECT pid FROM sessions")]
+        finally:
+            conn.close()
+        self.assertTrue(all(pid is None for pid in pids))
+
+
+class PublisherTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paths, self.ids = _fixture(self.tmp.name)
+        self.fake = FakeIngest(Path(self.tmp.name) / "receiver").start()
+
+    def tearDown(self) -> None:
+        self.fake.stop()
+        self.tmp.cleanup()
+
+    def test_full_publish_and_commit(self) -> None:
+        outcome = Publisher(self.paths, _settings(self.paths, self.fake)).publish()
+        self.assertTrue(outcome.ok, msg=json.dumps(outcome.as_dict()))
+        self.assertEqual(outcome.state, "active")
+        self.assertEqual(outcome.sequence, 1)
+        self.assertEqual(self.fake.active_gid, outcome.generation_id)
+        self.assertTrue((self.fake.root / "current.json").is_file())
+        current = json.loads((self.fake.root / "current.json").read_text())
+        self.assertEqual(current["generation_id"], outcome.generation_id)
+        manifest = json.loads((self.fake.generation_dir(
+            outcome.generation_id) / "manifest.json").read_text())
+        self.assertEqual(manifest["counts"]["sessions"], 1)
+        expected_artifacts = 4 if self.ids["symlink"] else 3
+        self.assertEqual(manifest["counts"]["artifacts"], expected_artifacts)
+        self.assertIn(util.sha256_bytes(ARTIFACT_BYTES),
+                      {entry["sha256"] for entry in manifest["artifacts"]})
+        self.assertIsNone(load_pending(self.paths))
+        state = load_state(self.paths)
+        self.assertEqual(state["sequence"], 1)
+        self.assertEqual(state["last_generation_id"], outcome.generation_id)
+
+    def test_unchanged_artifacts_are_not_retransmitted(self) -> None:
+        self.assertTrue(Publisher(self.paths, _settings(self.paths, self.fake))
+                        .publish().ok)
+        self.assertEqual(self.fake.artifact_puts, 1)
+        store = Store(self.paths)
+        store.migrate()
+        store.add_note(session_id=self.ids["session"], text="second generation")
+        store.close()
+        second = Publisher(self.paths, _settings(self.paths, self.fake)).publish()
+        self.assertTrue(second.ok, msg=json.dumps(second.as_dict()))
+        self.assertEqual(second.sequence, 2)
+        self.assertEqual(self.fake.artifact_puts, 1)
+        self.assertIn(util.sha256_bytes(ARTIFACT_BYTES),
+                      second.skipped_artifacts)
+
+    def test_interrupted_upload_resumes(self) -> None:
+        self.fake.fail_next_commit = 1
+        first = Publisher(self.paths, _settings(self.paths, self.fake,
+                                                attempts=1)).publish()
+        self.assertFalse(first.ok)
+        self.assertTrue(first.retryable)
+        pending = load_pending(self.paths)
+        self.assertIsNotNone(pending)
+        self.assertEqual(self.fake.snapshot_puts, 1)
+        self.assertEqual(self.fake.status_puts, 1)
+        self.assertEqual(self.fake.commit_calls, 1)
+
+        second = Publisher(self.paths, _settings(self.paths, self.fake,
+                                                 attempts=3)).publish()
+        self.assertTrue(second.ok, msg=json.dumps(second.as_dict()))
+        self.assertEqual(second.generation_id, pending["generation_id"])
+        self.assertEqual(self.fake.snapshot_puts, 1)
+        self.assertEqual(self.fake.status_puts, 1)
+        self.assertGreaterEqual(self.fake.get_calls, 1)
+
+    def test_stale_generation_reconciles_sequence(self) -> None:
+        self.fake.current_sequence = 5
+        outcome = Publisher(self.paths, _settings(self.paths, self.fake)).publish()
+        self.assertFalse(outcome.ok)
+        self.assertEqual(outcome.code, "stale_generation")
+        self.assertEqual(load_state(self.paths)["sequence"], 5)
+        self.assertIsNone(load_pending(self.paths))
+        again = Publisher(self.paths, _settings(self.paths, self.fake)).publish()
+        self.assertTrue(again.ok, msg=json.dumps(again.as_dict()))
+        self.assertEqual(again.sequence, 6)
+
+    def test_source_mismatch_keeps_pending_for_human(self) -> None:
+        self.fake.source_id = "src-" + "b" * 32
+        outcome = Publisher(self.paths, _settings(self.paths, self.fake)).publish()
+        self.assertFalse(outcome.ok)
+        self.assertEqual(outcome.code, "source_mismatch")
+        self.assertIsNotNone(load_pending(self.paths))
+
+    def test_unreachable_endpoint_does_not_block_research(self) -> None:
+        import socket
+
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        cfg = load_config(self.paths)
+        settings = load_publish_settings(
+            self.paths, cfg, url=f"http://127.0.0.1:{port}/v1/ingest",
+            token=TOKEN, attempts=1, timeout_s=0.25,
+            env_file=str(Path(self.tmp.name) / "no-publish.env"))
+        outcome_box: list = []
+        thread = threading.Thread(
+            target=lambda: outcome_box.append(
+                Publisher(self.paths, settings).publish()))
+        store = Store(self.paths)
+        store.migrate()
+        before = int(store.connect().execute(
+            "SELECT COUNT(*) FROM notes").fetchone()[0])
+        thread.start()
+        for index in range(20):
+            store.add_note(session_id=self.ids["session"],
+                           text=f"research continues {index}")
+        thread.join(10)
+        after = int(store.connect().execute(
+            "SELECT COUNT(*) FROM notes").fetchone()[0])
+        self.assertEqual(store.integrity(), "ok")
+        store.close()
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(outcome_box[0].ok)
+        self.assertGreater(after, before + 10)
+
+    def test_connect_addr_plain_http_preserves_host(self) -> None:
+        cfg = load_config(self.paths)
+        with mock.patch.dict(os.environ,
+                             {"GOCHU_PUBLISH_ALLOW_INSECURE_HTTP": "1"}):
+            settings = load_publish_settings(
+                self.paths, cfg,
+                url=f"http://gochu-ingest.test:{self.fake.port}/v1/ingest",
+                token=TOKEN, connect_addr=f"127.0.0.1:{self.fake.port}",
+                attempts=1, timeout_s=5,
+                env_file=str(Path(self.tmp.name) / "no-publish.env"))
+            outcome = Publisher(self.paths, settings).publish()
+        self.assertTrue(outcome.ok, msg=json.dumps(outcome.as_dict()))
+        self.assertTrue(self.fake.host_headers)
+        self.assertTrue(self.fake.host_headers[-1].startswith("gochu-ingest.test"))
+
+    def test_connect_addr_tls_sni_and_verification(self) -> None:
+        if shutil.which("openssl") is None:
+            self.skipTest("openssl is not installed")
+        tls_root = Path(self.tmp.name) / "tls"
+        cert, key = make_cert(tls_root)
+        fake = FakeIngest(Path(self.tmp.name) / "tls-receiver")
+        fake.start(tls=True, certfile=cert, keyfile=key)
+        try:
+            cfg = load_config(self.paths)
+            with mock.patch.dict(os.environ, {"SSL_CERT_FILE": cert}):
+                settings = load_publish_settings(
+                    self.paths, cfg,
+                    url=f"https://gochu-ingest.test:{fake.port}/v1/ingest",
+                    token=TOKEN, connect_addr=f"127.0.0.1:{fake.port}",
+                    attempts=1, timeout_s=5,
+                    env_file=str(Path(self.tmp.name) / "no-publish.env"))
+                outcome = Publisher(self.paths, settings).publish()
+            self.assertTrue(outcome.ok, msg=json.dumps(outcome.as_dict()))
+            self.assertIn("gochu-ingest.test", fake.sni_names)
+            self.assertTrue(fake.host_headers)
+            self.assertTrue(fake.host_headers[-1].startswith("gochu-ingest.test"))
+        finally:
+            fake.stop()
+
+    def test_dry_run_does_not_consume_sequence(self) -> None:
+        before = load_state(self.paths)["sequence"]
+        outcome = Publisher(self.paths,
+                            _settings(self.paths, self.fake)).publish(dry_run=True)
+        self.assertTrue(outcome.ok)
+        self.assertTrue(outcome.dry_run)
+        self.assertEqual(outcome.counts["sessions"], 1)
+        self.assertEqual(load_state(self.paths)["sequence"], before)
+        self.assertIsNone(load_pending(self.paths))
+        self.assertEqual(self.fake.begin_calls, 0)
+
+    def test_force_abandons_pending(self) -> None:
+        self.fake.fail_next_commit = 1
+        first = Publisher(self.paths, _settings(self.paths, self.fake,
+                                                attempts=1)).publish()
+        self.assertFalse(first.ok)
+        old_pending = load_pending(self.paths)
+        self.assertIsNotNone(old_pending)
+        forced = Publisher(self.paths, _settings(self.paths, self.fake,
+                                                 attempts=2)).publish(force=True)
+        self.assertTrue(forced.ok, msg=json.dumps(forced.as_dict()))
+        self.assertNotEqual(forced.generation_id, old_pending["generation_id"])
+        abandoned = publish_root(self.paths) / "abandoned"
+        self.assertTrue(any(abandoned.iterdir()))
+
+    def test_local_status_never_prints_token(self) -> None:
+        settings = _settings(self.paths, self.fake)
+        payload = local_status(self.paths)
+        payload["config"] = settings.printable()
+        self.assertNotIn(TOKEN, json.dumps(payload))
+        self.assertTrue(payload["config"]["has_token"])
+
+
+class PublishConfigTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paths, _ids = _fixture(self.tmp.name)
+        self.cfg = load_config(self.paths)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_env_file_requires_0600_and_is_parsed(self) -> None:
+        env_file = Path(self.tmp.name) / "publish.env"
+        env_file.write_text(f"GOCHU_PUBLISH_TOKEN={TOKEN}\n"
+                            "GOCHU_PUBLISH_URL=http://127.0.0.1:9/v1/ingest\n")
+        os.chmod(env_file, 0o644)
+        with mock.patch.dict(os.environ,
+                             {"GOCHU_PUBLISH_ENV_FILE": str(env_file)}):
+            for key in ("GOCHU_PUBLISH_TOKEN", "GOCHU_PUBLISH_URL"):
+                os.environ.pop(key, None)
+            with self.assertRaises(PublishConfigError):
+                load_publish_settings(self.paths, self.cfg)
+        parsed = parse_env_file(env_file)
+        self.assertEqual(parsed["GOCHU_PUBLISH_TOKEN"], TOKEN)
+        os.chmod(env_file, 0o600)
+        with mock.patch.dict(os.environ,
+                             {"GOCHU_PUBLISH_ENV_FILE": str(env_file)}):
+            for key in ("GOCHU_PUBLISH_TOKEN", "GOCHU_PUBLISH_URL"):
+                os.environ.pop(key, None)
+            settings = load_publish_settings(self.paths, self.cfg)
+            self.assertEqual(settings.token, TOKEN)
+            self.assertEqual(settings.token_source, "env-file")
+
+    def test_connect_addr_parsing(self) -> None:
+        ok = load_publish_settings(
+            self.paths, self.cfg, url="http://127.0.0.1:9/v1/ingest",
+            token=TOKEN, connect_addr="192.0.2.90:443")
+        self.assertEqual(ok.connect_addr, ("192.0.2.90", 443))
+        v6 = load_publish_settings(
+            self.paths, self.cfg, url="http://127.0.0.1:9/v1/ingest",
+            token=TOKEN, connect_addr="[::1]:443")
+        self.assertEqual(v6.connect_addr, ("::1", 443))
+        for bad in ("192.0.2.90", "host:not-a-port", "host:70000"):
+            with self.assertRaises(PublishConfigError):
+                load_publish_settings(
+                    self.paths, self.cfg, url="http://127.0.0.1:9/v1/ingest",
+                    token=TOKEN, connect_addr=bad)
+
+    def test_plaintext_non_loopback_is_refused(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GOCHU_PUBLISH_ALLOW_INSECURE_HTTP", None)
+            with self.assertRaises(PublishConfigError):
+                load_publish_settings(
+                    self.paths, self.cfg,
+                    url="http://gochu-ingest.invalid/v1/ingest", token=TOKEN)
+
+    def test_missing_token_is_refused_for_upload(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in ("GOCHU_PUBLISH_TOKEN", "GOCHU_PUBLISH_ENV_FILE"):
+                os.environ.pop(key, None)
+            env_file = Path(self.tmp.name) / "missing.env"
+            with mock.patch.dict(os.environ,
+                                 {"GOCHU_PUBLISH_ENV_FILE": str(env_file)}):
+                with self.assertRaises(PublishConfigError):
+                    load_publish_settings(self.paths, self.cfg)
+                status_only = load_publish_settings(
+                    self.paths, self.cfg, require_token=False)
+                self.assertFalse(status_only.printable()["has_token"])
+
+
+if __name__ == "__main__":
+    unittest.main()

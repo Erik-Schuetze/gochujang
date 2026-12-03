@@ -1,0 +1,84 @@
+# Architecture (M0–M1)
+
+## Trust boundary
+
+```text
+CLI / Observatory (LAN, token)     bin/gochu-api (read-only, own process)
+        │                                  │
+        │                                  ├── SQLite mode=ro, query_only=ON
+        │                                  ├── state/status.json (sanitized)
+        │                                  └── permitted artifact roots
+        ▼
+GOCHU HARNESS (trusted, src/gochu/)
+  config · sessions · SQLite memory · prediction scoring
+  experiment freezing · status exports · server lifecycle
+        │                         │
+        ▼                         ▼
+llama-server :8083        tool layer (validated)
+owned, text-only                 │
+                    ┌────────────┴────────────┐
+                    ▼                         ▼
+             bwrap sandbox              web fetch policy
+        /lab only, no net, no GPU    harness egress, read-only
+```
+
+The agent never receives host paths and never opens the database. The sandbox
+mounts only `lab/`; experiments run from a frozen copy under `state/`, with
+`lab/` mounted read-only at `/lab/input`.
+
+`bin/gochu-api` is a separate read-only process with its own lifecycle. It opens
+`state/gochu.db` with `mode=ro`/`query_only=ON`, reads status exports and
+permitted artifact roots, and never starts, stops or signals the harness or
+model server. It therefore remains available while Gochu is idle or stopped. See
+`docs/API.md`.
+
+## One session
+
+1. Acquire the session flock; mark stale `running` sessions interrupted.
+2. Create a `sessions` row; assemble a compact brief from recent episodes, open
+   questions, unresolved predictions, recent theories and notes.
+3. Loop while budgets allow: model call -> tool calls -> harness records.
+4. Check pause/stop flags, wall time, model/tool/step/token budgets between calls.
+5. On exit, require a checkpoint episode or write an honest harness-generated one.
+6. Export status atomically; stop only a server this harness started.
+
+## Worlds
+
+| World | Character | Trust |
+|---|---|---|
+| `synthetic` | hidden affine map, seeded noise, held-out actions; calibration instrument | harness |
+| `local` | host metrics as values (CPU, load, memory, GPU sysfs, processes, disk, timing) | local |
+| `compute` | agent-written Python/shell in the sandbox | compute |
+| `web` | SearXNG search + public-IP-only fetch; untrusted envelope | external |
+
+Every observation stores `features_json` so predictions are scored numerically
+by the harness, not judged from prose.
+
+## Research records
+
+`sessions, steps, observations, questions, theories, predictions, revisions,
+actions, surprises, experiments, experiment_runs, episodes, artifacts, notes,
+retrieval_log` plus FTS. Theories are versioned; revisions are append-only;
+superseding never deletes evidence.
+
+M1 deliberately does **not** implement threads, the research graph, skills,
+self-predictions, strategy experiments, or the dashboard. Those are M2–M6.
+
+## Curiosity policy
+
+- Informal exploration first: notes, observations, tinkering need no contract.
+- A formal question requires scope, measurable outcome, falsification condition,
+  required evidence, and an origin observation id. It is a gate, not a topic.
+- Predictions must target computable features and are registered before the
+  observation/experiment that resolves them.
+- The harness scores errors; the model never scores itself.
+- No curriculum, topic quota, or productivity target. Evidence balance by trust
+  is a diagnostic, not a score.
+
+## Security
+
+- bwrap namespaces hide host home, network, GPU; prlimit bounds CPU/file/process.
+- Path tools use realpath confinement to `lab/`.
+- Web fetch rejects private/loopback/link-local hosts and re-checks redirects.
+- Only an owned server (PID + `/proc` start ticks + cmdline) is ever stopped.
+- `config/PROHIBITED.md` is policy text; enforcement is in code.

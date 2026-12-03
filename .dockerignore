@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+state
+lab
+tests
+reports
+deploy
+config
+bin/gochu
+*.md
+docs/*
+!docs/openapi.json
+**/__pycache__
+**/*.pyc
+*.log

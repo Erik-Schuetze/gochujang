@@ -1,0 +1,23 @@
+state/
+lab/out/
+lab/portfolio/
+# Research data and artifacts are canonical locally, never committed.
+lab/artifacts/
+lab/experiments/
+lab/theories/
+lab/notes/
+lab/in/
+lab/skills/
+__pycache__/
+*.pyc
+.venv/
+*.log
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+lab/.compute_probe.*
+lab/.tool_*
+lab/.gochu_canary.py
+
+lab/.canary

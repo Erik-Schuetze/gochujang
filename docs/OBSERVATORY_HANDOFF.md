@@ -1,0 +1,164 @@
+# Observatory handoff (M6 delegated)
+
+The localhost dashboard and static visual portfolio are delegated to a separate
+Claude Code session. This document is the contract. The Gochu harness session
+retains ownership of the canonical database, status exports, research records,
+and operational controls.
+
+## Implemented read-only API (preferred integration)
+
+The harness now ships a separate, versioned HTTP JSON API:
+
+```sh
+./bin/gochu-api --check
+./bin/gochu-api                 # loopback: http://127.0.0.1:8091/v1
+```
+
+- Contract and examples: `docs/API.md`; OpenAPI: `docs/openapi.json` and
+  `/v1/openapi.json`.
+- Read-only: `state/gochu.db` is opened `mode=ro` / `query_only=ON`; the API
+  never writes, migrates, starts/stops Gochu, or calls the model.
+- Independent lifecycle: it stays available while Gochu is idle or stopped.
+- Default loopback with no token. LAN binding requires a bearer token from
+  `GOCHU_API_TOKEN` or `state/api.token`, supports source CIDR restrictions, and
+  disables CORS by default.
+- Artifacts are id-addressed and confined to `lab/artifacts`,
+  `lab/experiments`, `lab/theories` and `lab/notes`; traversal and symlink
+  escapes are rejected.
+- Unavailable capabilities are explicit: no stored thread/graph tables (views
+  are derived), no self-model, no skill execution, no control endpoints, no
+  model polling, no web dashboard.
+
+The file-level ownership rules below remain valid. An Observatory that prefers
+direct reads may still use them, but it should not expect absolute host paths or
+credentials in API responses. Use the API for new integration work; record any
+missing field here or in an issue rather than inventing a write path.
+
+The "bind loopback only" rule below applies to the Observatory's own dashboard
+process. The API's explicit LAN bind is configured on the Gochu host, requires a
+token, and is the intended remote path for the k3s Observatory.
+
+
+## Ownership boundary
+
+**The observatory may:**
+
+- read `state/gochu.db` through a read-only SQLite connection;
+- read `lab/out/status.json`, `lab/out/status.md`, `lab/out/feed.md`;
+- read `state/status.json` and `state/journal.md` (the latter contains bounded
+  assistant text and truncated reasoning excerpts from `steps`; it is for human
+  inspection, not a harness fact or a research record);
+- read `lab/artifacts/`, `lab/theories/`, `lab/experiments/`, `lab/notes/`;
+- write only under `lab/portfolio/` and its own dashboard source directory
+  (e.g. `observatory/`), plus read-only tests;
+- bind an HTTP server to `127.0.0.1` only.
+
+**The observatory must not:**
+
+- write the database, add tables, or open a second writer;
+- modify `src/gochu/`, `config/`, `governance/`, `eval/`, `state/`, or the
+  harness-owned fields of `lab/`;
+- start, stop, or signal `llama-server`;
+- create a scheduler, daemon, or anything that changes research behavior;
+- present model claims as harness facts;
+- publish, upload, or bind to a non-loopback address.
+
+If a page needs a field that does not exist, record the request here and in an
+issue; do not invent a write path. The harness owns schema migrations.
+
+## Canonical database
+
+Path: `state/gochu.db` (SQLite, WAL). It is `chmod 0700` via its directory.
+Read-only connection:
+
+```python
+import sqlite3
+conn = sqlite3.connect("file:/abs/path/state/gochu.db?mode=ro", uri=True)
+conn.row_factory = sqlite3.Row
+conn.execute("PRAGMA query_only=ON")
+conn.execute("PRAGMA busy_timeout=15000")
+```
+
+Because WAL is enabled, a reader also needs read access to `gochu.db-wal` and
+`gochu.db-shm`. Do not copy a live DB without using SQLite's backup API or
+`VACUUM INTO`; a plain file copy can miss WAL frames.
+
+### Tables the dashboard needs (M1)
+
+| Table | Use |
+|---|---|
+| `sessions` | timeline, states, mode, summary, started/ended |
+| `steps` | per-step trail (`phase`, `kind`, `status`, `detail_json`) |
+| `observations` | world, action, features, trust, noise, held-out flag, hash |
+| `questions` | text, kind (exploratory/formal), status, origin_json |
+| `theories` | versions, statement, mechanism, confidence, supersedes |
+| `predictions` | target/expected, resolved, error_kind/value, Brier |
+| `revisions` | theory update history |
+| `experiments` | frozen dir, code hash, mode, criteria, result, conclusion |
+| `experiment_runs` | stdout paths, exit code, metrics, artifacts |
+| `surprises` | prediction violations and classification |
+| `episodes` | durable session summaries and next steps |
+| `artifacts` | path, hash, size, manifest |
+| `notes` | free-form research notes |
+| `retrieval_log` | query/result history |
+
+FTS tables (`observations_fts`, `questions_fts`, `theories_fts`,
+`episodes_fts`, `notes_fts`) may be queried read-only.
+
+Useful invariants for the UI:
+
+- A prediction is unresolved while `resolved=0`; error fields are null.
+- A theory with `supersedes` is a new version; show the chain, never delete old.
+- `experiments.mode=confirmatory` implies a pre-registered prediction;
+  exploratory experiments are tinkering and must not be shown as confirmations.
+- `observations.trust` is `harness`, `local`, `compute`, or `external`.
+  Evidence balance is a diagnostic, not a score.
+- `steps.status` is harness-recorded. Do not derive activity counts from model
+  text in `detail_json`.
+
+## Status files
+
+- `lab/out/status.json` and `state/status.json` are identical, regenerated
+  atomically after steps and at session end. Fields: `generated_at`, `state`,
+  `session`, `last_action`, `open_questions`, `unresolved_predictions`,
+  `last_surprise`, `last_artifact`, `evidence_balance`, `counts`, `model`,
+  `budgets`, `last_tool`.
+- `lab/out/status.md` is a human-readable rendering of the same record.
+- `lab/out/feed.md` is an append-only, bounded event feed written from real
+  harness steps (session start/end, tool name, error marker). It is not a model
+  diary.
+
+## Safe operational interfaces
+
+- Read status files; do not poll the model server.
+- Pause/resume/stop are user CLI actions (`gochu pause|resume|stop`). A
+  dashboard may expose them only as explicit buttons that invoke those commands,
+  never automatically.
+- Do not add a token-authenticated control server in M6; the first dashboard is
+  read-only. Controls are a later, separately reviewed feature.
+- Bind `127.0.0.1:8090` only.
+- No external fonts, CDNs, telemetry, or network calls from the dashboard.
+
+## Suggested M6 pages (trail first, no vanity metrics)
+
+1. **Overview** — current state, active question, last action, model health.
+2. **Trail** — episodes in time order, with linked questions/theories/experiments.
+3. **Threads** — questions grouped by origin; parked and open.
+4. **Timeline** — steps and model calls; errors visible.
+5. **Surprises** — failed predictions with expected/observed/error.
+6. **Artifacts** — files with hashes and reproduction commands.
+7. **Memory search** — FTS over observations, questions, theories, notes.
+8. **Self-model** — only when harness-owned data exists; until then show
+   “not yet measured,” not a fabricated summary.
+9. **Static portfolio** — render the above to `lab/portfolio/index.html` after a
+   session, without a running server.
+
+## Acceptance for the delegated session
+
+- Works against a fixture copy of the DB; all writes are confined to
+  `lab/portfolio/` and the dashboard source tree.
+- The canonical DB is opened read-only (`mode=ro`, `query_only=ON`).
+- Nothing in `gochu/`, `config/`, `governance/`, `eval/`, `state/` is modified.
+- The UI distinguishes exploratory from confirmatory work, resolved from
+  unresolved predictions, and harness records from model narrative.
+- A static portfolio can be browsed without the daemon.
