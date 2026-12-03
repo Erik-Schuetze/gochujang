@@ -10,6 +10,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import subprocess
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import Any
 
 from . import status as status_mod
 from . import util
+from .api.serialize import sanitize_public
 from .backend import BackendError, ChatResult
 from .tools import SessionTools, tool_schemas
 
@@ -225,6 +227,41 @@ def _read_optional(path: Path, default: str) -> str:
         return path.read_text()
     except OSError:
         return default
+
+
+# The source checkout is the provenance target for the recording code, not the
+# (possibly separate) data root.  Installed or container deployments have no
+# .git directory; absence is tolerated and recorded as null.
+_SOURCE_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _git_commit(root: Path | str | None = None) -> str | None:
+    """Return the current commit hash, or None when this is not a checkout."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=str(root or _SOURCE_ROOT),
+            capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    commit = proc.stdout.strip()
+    if proc.returncode != 0 or not commit:
+        return None
+    return commit if all(ch in "0123456789abcdef" for ch in commit.lower()) else None
+
+
+def _effective_config(cfg: Any) -> dict[str, Any]:
+    as_dict = getattr(cfg, "as_dict", None)
+    data = as_dict() if callable(as_dict) else dict(cfg)
+    return data if isinstance(data, dict) else {}
+
+
+def _effective_overrides(cfg: Any) -> dict[str, Any]:
+    overrides = getattr(cfg, "effective_overrides", None)
+    if callable(overrides):
+        value = overrides()
+    else:
+        value = {}
+    return value if isinstance(value, dict) else {}
 
 
 def _session_counts(store, sid: str) -> dict[str, int]:
@@ -445,6 +482,7 @@ class SessionRunner:
         self.noise_salt: str | None = None
         self._text_only_turns = 0
         self._force_tool_next = False
+        self._system_prompt_text: str | None = None
         # Calibration observations are hidden from ordinary exploration unless
         # the config explicitly re-enables them; synthetic mode always sees them.
         self._include_synthetic = (
@@ -525,6 +563,33 @@ class SessionRunner:
                     "use local tools, and record what you have")
         return None
 
+    def _web_provenance(self, result: Any) -> dict[str, Any]:
+        """Best available provenance for a web tool result.
+
+        Direct web tools return a ``provenance`` mapping whose ``raw_bytes`` is
+        the size of the downloaded body.  A ``world_observe`` result omits it
+        from the tool payload but records the observation; look the persisted
+        provenance up by id so the session budget charges the raw download,
+        not the bounded extracted text.
+        """
+        if isinstance(result, dict):
+            provenance = result.get("provenance")
+            observation_id = result.get("observation_id")
+        else:
+            provenance = getattr(result, "provenance", None)
+            observation_id = getattr(result, "observation_id", None)
+        if not isinstance(provenance, dict):
+            provenance = {}
+        if observation_id:
+            row = self.store.one(
+                "SELECT provenance_json FROM observations WHERE id=?",
+                (str(observation_id),))
+            stored = util.loads(row["provenance_json"], {}) if row else {}
+            if isinstance(stored, dict):
+                # Explicit tool-result values win over the persisted copy.
+                provenance = {**stored, **provenance}
+        return provenance
+
     def _account_web_result(self, name: str, args: dict[str, Any],
                             result: dict[str, Any]) -> None:
         if self._web_activity(name, args) is None:
@@ -539,19 +604,44 @@ class SessionRunner:
             size = len(content.encode("utf-8"))
         features = result.get("features")
         if isinstance(features, dict):
+            # Older/embedded callers may still pass raw_bytes in features.
             for key in ("text_chars", "excerpt_chars", "raw_bytes"):
                 value = features.get(key)
-                if isinstance(value, (int, float)):
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
                     size = max(size, int(value))
+        # The raw body size lives in provenance (worlds.py), not features.
+        # A 2 MB fetch that yields 20 KB of text is charged 2 MB.
+        provenance = self._web_provenance(result)
+        raw_bytes = provenance.get("raw_bytes")
+        if isinstance(raw_bytes, (int, float)) and not isinstance(raw_bytes, bool):
+            size = max(size, int(raw_bytes))
         self.web_used["bytes"] += max(0, size)
 
     # ------------------------------------------------------------ prompt
     def _system_prompt(self) -> str:
-        base = _read_optional(self.paths.config / "prompts" / "system.md", SYSTEM_TEMPLATE)
-        prohibited = _read_optional(self.paths.config / "PROHIBITED.md", "")
-        if prohibited.strip():
-            base += "\n\n# Prohibited actions (enforced outside the model)\n\n" + prohibited
-        return base.strip()
+        if self._system_prompt_text is None:
+            base = _read_optional(self.paths.config / "prompts" / "system.md",
+                                  SYSTEM_TEMPLATE)
+            prohibited = _read_optional(self.paths.config / "PROHIBITED.md", "")
+            if prohibited.strip():
+                base += ("\n\n# Prohibited actions (enforced outside the model)"
+                         "\n\n" + prohibited)
+            self._system_prompt_text = base.strip()
+        return self._system_prompt_text
+
+    def _server_provenance(self, model_meta: dict[str, Any]) -> dict[str, Any]:
+        """Sanitized backend/server record safe to keep in a session row."""
+        server: dict[str, Any] = dict(model_meta) if isinstance(model_meta, dict) else {}
+        record_path = self.paths.server_dir / "server.json"
+        if record_path.exists():
+            try:
+                record = json.loads(record_path.read_text())
+            except (OSError, ValueError):
+                record = None
+            if isinstance(record, dict):
+                server.setdefault("record", record)
+        sanitized = sanitize_public(server)
+        return sanitized if isinstance(sanitized, dict) else {}
 
     def _brief_observation_rows(self,
                                 limit: int = BRIEF_OBSERVATIONS_SCAN) -> list[dict[str, Any]]:
@@ -720,7 +810,10 @@ class SessionRunner:
                 # A harness-injected discovery sample is web activity and must
                 # count against the same session-level download budget.
                 self._account_web_result("discover", {}, {
-                    "content": obs.content, "features": obs.features})
+                    "content": obs.content, "features": obs.features,
+                    # DiscoveryWorld puts the raw body size in provenance; the
+                    # session budget must charge that, not just the excerpt.
+                    "provenance": provenance})
                 sample = obs.content
             except Exception as exc:  # noqa: BLE001 - a failed sample must not block
                 sample = (f"(The harness could not sample a public source: "
@@ -854,13 +947,29 @@ class SessionRunner:
         token_hard = int(budgets_cfg.get("completion_tokens_hard", 20000))
         self._budget_nudged = False
 
+        # Provenance is captured once, before any model or tool work.  The
+        # prompt/config hashes identify exactly what this session ran, while
+        # server and override blobs are sanitized: they are metadata, not a
+        # channel for credentials or host paths.
+        system_prompt = self._system_prompt()
+        model_meta = self.backend.describe()
+        server_json = self._server_provenance(model_meta)
+        overrides_json = sanitize_public(_effective_overrides(self.cfg))
+        if not isinstance(overrides_json, dict):
+            overrides_json = {}
+
         self.session_id = store.create_session(
             mode=self.mode, trigger=self.trigger,
             config_json=util.dumps({"mode": self.mode,
                                     "context": self._context_descriptor(),
                                     "budgets": budgets_cfg}),
-            model_meta_json=util.dumps(self.backend.describe()),
+            model_meta_json=util.dumps(model_meta),
             budget_json=util.dumps(budgets_cfg), pid=os.getpid(),
+            prompt_sha256=util.sha256_text(system_prompt),
+            config_sha256=util.sha256_text(util.dumps(_effective_config(self.cfg))),
+            server_json=server_json,
+            git_commit=_git_commit(),
+            overrides_json=overrides_json,
         )
         sid = self.session_id
         # The k-th synthetic probe must not receive the k-th noise pair of every
@@ -1143,7 +1252,12 @@ class SessionRunner:
         }
 
     def _export(self, *, state: str, extra: dict[str, Any] | None = None) -> None:
-        status_mod.write_status(self.paths, self.store, state=state,
-                                session_id=self.session_id, extra=extra)
+        # The status export mirrors this session's effective research scope.
+        # A synthetic-mode session sees its calibration observations (and the
+        # brief contains them), so its own export must count them too.  Other
+        # exports keep the archival default that hides synthetic worlds.
+        status_mod.write_status(
+            self.paths, self.store, state=state, session_id=self.session_id,
+            extra=extra, include_synthetic=self._include_synthetic)
         status_mod.write_journal(self.paths, self.store,
                                  session_id=self.session_id)
