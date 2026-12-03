@@ -1039,6 +1039,161 @@ class WriteQuotaEnforcementToolTests(ToolTestBase):
                          "registering already-charged output must not charge twice")
 
 
+class WriteBudgetAuditToolTests(ToolTestBase):
+    """Fail-closed accounting, exact-budget exhaustion, and durable state."""
+
+    MIB = 1024 * 1024
+
+    @staticmethod
+    def _result() -> RunResult:
+        return RunResult(exit_code=0, stdout="", stderr="", wall_time=0.01,
+                         timed_out=False, truncated=False, argv=["python"])
+
+    def _compute_tools(self) -> SessionTools:
+        world = ComputeWorld(self.paths.lab, {"wall_s": 30})
+        return self.make_tools(registry=WorldRegistry({"compute": world}))
+
+    def _hidden_dir(self) -> Path:
+        hidden = self.paths.lab / "hidden"
+
+        def _restore() -> None:
+            try:
+                os.chmod(hidden, 0o700)
+            except OSError:
+                pass
+
+        self.addCleanup(_restore)
+        return hidden
+
+    def test_compute_hidden_directory_fails_closed_and_blocks_retry(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 10 * self.MIB
+        tools = self._compute_tools()
+        hidden = self._hidden_dir()
+        calls = {"count": 0}
+
+        def fake(command, *, lab, cfg, timeout_s=None, **kwargs):
+            calls["count"] += 1
+            hidden.mkdir(parents=True, exist_ok=True)
+            (hidden / "blob.bin").write_bytes(b"x" * (2 * self.MIB))
+            os.chmod(hidden, 0o000)
+            return self._result()
+
+        args = {"world": "compute", "action": "run",
+                "params": {"language": "python", "code": "print(1)"}}
+        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+            out = tools.dispatch("world_observe", args)
+            retry = tools.dispatch("world_observe", args)
+
+        # Never a successful "0 bytes written" report: the audit fails closed.
+        self.assertIn("error", out)
+        self.assertIn("failed closed", out["error"])
+        self.assertIsNotNone(tools.audit_failure)
+        self.assertTrue(tools.quota_exceeded)
+        self.assertIn("write budget exceeded", retry["error"])
+        self.assertEqual(calls["count"], 1,
+                         "an audit-failed session must not launch another run")
+
+    def test_compute_special_file_fails_closed_before_repair(self):
+        # A FIFO has no measurable byte count, so accounting must fail closed
+        # even though the post-run repair will unlink it from a harness dir.
+        self.cfg.data["session"]["written_bytes_hard"] = 10 * self.MIB
+        tools = self._compute_tools()
+        fifo = self.paths.lab / "out" / "pipe"
+
+        def fake(command, *, lab, cfg, timeout_s=None, **kwargs):
+            fifo.parent.mkdir(parents=True, exist_ok=True)
+            os.mkfifo(fifo)
+            return self._result()
+
+        args = {"world": "compute", "action": "run",
+                "params": {"language": "python", "code": "print(1)"}}
+        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+            out = tools.dispatch("world_observe", args)
+
+        self.assertIn("error", out)
+        self.assertIn("failed closed", out["error"])
+        self.assertIn("special file", out["error"])
+        self.assertTrue(tools.quota_exceeded)
+
+    def test_failed_run_audit_state_is_persisted_and_blocks_new_tools(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 10 * self.MIB
+        hidden = self._hidden_dir()
+
+        def fake(command, **kwargs):
+            hidden.mkdir(parents=True, exist_ok=True)
+            (hidden / "blob.bin").write_bytes(b"x" * (2 * self.MIB))
+            os.chmod(hidden, 0o000)
+            raise SandboxError("sandbox exploded")
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("python_run", {"code": "print(1)"})
+
+        self.assertIn("error", out)
+        self.assertIn("failed closed", out["error"])
+        self.assertTrue(self.tools.quota_exceeded)
+        self.assertIsNotNone(self.tools.audit_failure)
+
+        # A fresh SessionTools for the same session restores the persisted
+        # state instead of forgetting the failure and spending again.
+        fresh = self.make_tools()
+        self.assertTrue(fresh.quota_exceeded)
+        self.assertIsNotNone(fresh.audit_failure)
+        blocked = fresh.dispatch("fs_write", {
+            "path": "/lab/after_audit.txt", "content": "x"})
+        self.assertIn("write budget exceeded", blocked["error"])
+        self.assertFalse((self.paths.lab / "after_audit.txt").exists())
+
+    def test_exact_budget_write_exhausts_and_rejects_further_writes(self):
+        budget = 1000
+        self.cfg.data["session"]["written_bytes_hard"] = budget
+        out = self.tools.dispatch("fs_write", {
+            "path": "/lab/exact.txt", "content": "x" * budget})
+        self.assertNotIn("error", out)
+        self.assertEqual(self.tools.counters["written_bytes"], budget)
+        self.assertTrue(self.tools.quota_exceeded,
+                        "reaching the hard cap exactly must count as exhausted")
+        self.assertEqual(self.tools.quota_excess_bytes, 0)
+        self.assertEqual(self.tools.remaining_write_budget(), 0)
+
+        blocked = self.tools.dispatch("fs_write", {
+            "path": "/lab/over.txt", "content": "y"})
+        self.assertIn("write budget exceeded", blocked["error"])
+        self.assertFalse((self.paths.lab / "over.txt").exists())
+        theory = self.tools.dispatch("research_theory", {
+            "statement": "blocked at exact budget", "model_code": "x = 1\n"})
+        self.assertIn("write budget exceeded", theory["error"])
+
+    def test_theory_model_code_is_preflighted_before_writing(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 10
+        out = self.tools.dispatch("research_theory", {
+            "statement": "too big", "model_code": "y" * 50})
+        self.assertIn("write budget exceeded", out["error"])
+        self.assertFalse(list((self.paths.lab / "theories").rglob("model.py")),
+                         "an over-estimate must be refused before the write")
+
+    def test_experiment_proposal_is_preflighted_before_creating_state(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 10
+        out = self.tools.dispatch("experiment_propose", {
+            "title": "too big", "code": "x = 1\n" * 20})
+        self.assertIn("write budget exceeded", out["error"])
+        self.assertEqual(self.store.all("SELECT id FROM experiments"), [])
+        lab_experiments = self.paths.lab / "experiments"
+        self.assertFalse(
+            lab_experiments.exists() and any(lab_experiments.iterdir()))
+
+    def test_normal_directories_are_not_false_positives(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 1_000_000
+        out = self.tools.dispatch("fs_write", {
+            "path": "/lab/nested/dir/file.txt", "content": "hello"})
+        self.assertNotIn("error", out)
+        self.assertFalse(self.tools.quota_exceeded)
+        self.assertIsNone(self.tools.audit_failure)
+        snapshot = self.tools._lab_snapshot()
+        self.assertTrue(any(path.endswith("nested/dir/file.txt")
+                            for path in snapshot))
+        self.assertEqual(sum(sig[1] for sig in snapshot.values()), 5)
+
+
 class MockArtifactScopeToolTests(ToolTestBase):
     def setUp(self):
         super().setUp()

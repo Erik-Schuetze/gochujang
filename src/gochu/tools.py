@@ -19,7 +19,8 @@ from types import SimpleNamespace
 from typing import Any, Iterator
 
 from . import util
-from .sandbox import (SandboxError, growth_cap as sandbox_growth_cap,
+from .sandbox import (DiskAuditError, SandboxError,
+                      growth_cap as sandbox_growth_cap,
                       resolve_timeout as sandbox_resolve_timeout,
                       run as sandbox_run)
 from .worlds import Observation, WorldError, WorldRegistry
@@ -329,13 +330,20 @@ def _copy_file_nofollow(source: Path, dest: Path) -> tuple[str, int]:
     return digest.hexdigest(), size
 
 
-def _iter_regular_files(root: Path, *,
+def _iter_regular_files(root: Path, *, strict: bool = True,
                         skip_dirs: frozenset[str] = frozenset()) -> Iterator[Path]:
     """Yield regular files under ``root`` without following symlinks.
 
     Symlinked files and directories are skipped entirely: they are never
     opened, copied, or treated as evidence.  Recursion only descends into real
     directories, so every yielded path has a symlink-free component chain.
+
+    ``strict`` is for *accounting* scans.  A scan that cannot read a directory
+    or classify an entry cannot know how many bytes are retained, so silently
+    skipping it would let the write budget be bypassed (for example by
+    ``chmod 000``-ing a directory full of data).  In strict mode an unreadable
+    directory or a special file raises :class:`DiskAuditError`; a file that
+    vanishes mid-scan (``FileNotFoundError``) retained nothing and is skipped.
     """
     root = root.resolve()
     stack: list[Path] = [root]
@@ -343,12 +351,23 @@ def _iter_regular_files(root: Path, *,
         directory = stack.pop()
         try:
             entries = list(os.scandir(directory))
-        except OSError:
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if strict:
+                raise DiskAuditError(
+                    f"cannot read directory {os.fspath(directory)!r}: {exc}"
+                ) from exc
             continue
         for entry in entries:
             try:
                 info = entry.stat(follow_symlinks=False)
-            except OSError:
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                if strict:
+                    raise DiskAuditError(
+                        f"cannot stat {entry.path!r}: {exc}") from exc
                 continue
             if stat.S_ISLNK(info.st_mode):
                 continue
@@ -358,6 +377,10 @@ def _iter_regular_files(root: Path, *,
                 stack.append(Path(entry.path))
             elif stat.S_ISREG(info.st_mode):
                 yield Path(entry.path)
+            elif strict:
+                raise DiskAuditError(
+                    f"special file {entry.path!r} cannot be accounted for "
+                    f"(mode {stat.S_IFMT(info.st_mode):#o})")
 
 
 def _tool(name: str, description: str, properties: dict[str, Any],
@@ -629,6 +652,74 @@ class SessionTools:
         # outputs already produced are kept (never silently deleted).
         self.quota_exceeded = False
         self.quota_excess_bytes = 0
+        # Set when a lab scan could not account for everything (unreadable
+        # directory / special file).  This is a fail-closed state: it also sets
+        # ``quota_exceeded`` so every write path is rejected and the condition
+        # is reported instead of silently treating unreadable bytes as zero.
+        self.audit_failure: str | None = None
+        # Durable session-scoped copy of the above.  A failure path still
+        # leaves the exhausted/audit state behind (and a later SessionTools
+        # instance for the same session cannot spend the budget again).
+        self._restore_budget_state()
+
+    # ------------------------------------------------------- budget state io
+    def _budget_state_path(self) -> Path:
+        safe = "".join(
+            ch if (ch.isalnum() or ch in "-_.") else "_"
+            for ch in str(self.session_id))
+        return self.paths.state / "session_budget" / f"{safe}.json"
+
+    def _restore_budget_state(self) -> None:
+        try:
+            state = util.loads(self._budget_state_path().read_text("utf-8"), {})
+        except (OSError, ValueError):
+            return
+        if not isinstance(state, dict):
+            return
+        try:
+            written = max(0, int(state.get("written_bytes", 0)))
+        except (TypeError, ValueError):
+            written = 0
+        self.counters["written_bytes"] = max(
+            int(self.counters.get("written_bytes", 0)), written)
+        if bool(state.get("quota_exceeded")):
+            self.quota_exceeded = True
+        try:
+            self.quota_excess_bytes = max(
+                self.quota_excess_bytes,
+                int(state.get("quota_excess_bytes", 0)))
+        except (TypeError, ValueError):
+            pass
+        failure = state.get("audit_failure")
+        if isinstance(failure, str) and failure:
+            self.audit_failure = failure
+            self.quota_exceeded = True
+
+    def _persist_budget_state(self) -> None:
+        """Atomically persist quota/audit state under harness-owned state/."""
+        path = self._budget_state_path()
+        payload = util.dumps({
+            "written_bytes": int(self.counters.get("written_bytes", 0)),
+            "budget": self.written_bytes_budget(),
+            "quota_exceeded": bool(self.quota_exceeded),
+            "quota_excess_bytes": int(self.quota_excess_bytes),
+            "audit_failure": self.audit_failure,
+        })
+        tmp: Path | None = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+            with open(tmp, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
+        except OSError:  # accounting state is advisory persistence only
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     # ----------------------------------------------------------- bookkeeping
     def _current_step_id(self) -> int | None:
@@ -662,7 +753,13 @@ class SessionTools:
         return max(0, value)
 
     def remaining_write_budget(self) -> int:
-        """Bytes this session may still write before its hard cap is reached."""
+        """Bytes this session may still write before its hard cap is reached.
+
+        An audit failure leaves usage unmeasurable, not zero, so it also
+        reports zero remaining headroom.
+        """
+        if self.quota_exceeded:
+            return 0
         return max(0, self.written_bytes_budget()
                    - int(self.counters.get("written_bytes", 0)))
 
@@ -670,24 +767,74 @@ class SessionTools:
         budget = self.written_bytes_budget()
         used = int(self.counters.get("written_bytes", 0))
         excess = max(0, used - budget)
+        detail = ""
+        if self.audit_failure:
+            detail = (" Disk accounting also failed closed: "
+                      f"{self.audit_failure} Unreadable directories and "
+                      "special files are never treated as zero usage.")
         return ToolError(
             f"session write budget exceeded: {used} bytes written against the "
             f"{budget}-byte limit ({excess} bytes over). The excess was recorded, "
             "not deleted, but further file writes, artifacts and sandbox runs "
             "are disabled for this session. Record a pointer to the existing "
-            "outputs instead of writing more data.")
+            "outputs instead of writing more data." + detail)
+
+    def _mark_audit_failure(self, exc: BaseException | str) -> None:
+        """Fail closed because lab accounting is not trustworthy.
+
+        An unreadable directory or special entry may retain arbitrary bytes we
+        cannot measure.  Treat usage as exhausted (never as zero) and record
+        the condition on the session/tool state so every later write is
+        rejected and the failure can be reported.
+        """
+        message = str(exc) or type(exc).__name__
+        self.audit_failure = message
+        self.quota_exceeded = True
+        self._persist_budget_state()
 
     def _reject_if_quota_exceeded(self) -> None:
-        if self.quota_exceeded:
+        # Equality is exhaustion: a session that has written exactly the hard
+        # cap has no headroom left, so every write path must already be closed.
+        if (self.quota_exceeded
+                or int(self.counters.get("written_bytes", 0))
+                >= self.written_bytes_budget()):
+            if not self.quota_exceeded:
+                self.quota_exceeded = True
+                self.quota_excess_bytes = max(
+                    self.quota_excess_bytes,
+                    int(self.counters.get("written_bytes", 0))
+                    - self.written_bytes_budget())
+                self._persist_budget_state()
             raise self._quota_exceeded_error()
+
+    def _check_write_headroom(self, n: int) -> int:
+        """Reject a planned *new* write before any bytes are persisted.
+
+        Used where the size of a lab write is known up front (model code,
+        protocol text).  It is advisory: the post-hoc delta scan still records
+        the real bytes, including a small encoding/overwrite difference.
+        """
+        self._reject_if_quota_exceeded()
+        budget = self.written_bytes_budget()
+        used = int(self.counters.get("written_bytes", 0))
+        amount = max(0, int(n))
+        if used + amount > budget:
+            raise ToolError(
+                f"session write budget exceeded: {used} bytes already written, "
+                f"an estimated {amount} more would exceed the {budget}-byte "
+                "limit. Write a smaller artifact, append less, or record a "
+                "pointer instead of embedding the data.")
+        return amount
 
     def _charge_written_bytes(self, n: int) -> None:
         """Pre-flight charge: refuse before writing when the cap would be hit.
 
         This path never writes data before raising, so a refused write does not
-        exhaust the quota.  Actual over-budget growth measured after a run is
-        handled by :meth:`_account_written_bytes`, which always accounts for
-        what was written.
+        exhaust the quota.  Reaching the cap *exactly* is accepted once and
+        immediately marks the session exhausted, so the next write is refused.
+        Actual over-budget growth measured after a run is handled by
+        :meth:`_account_written_bytes`, which always accounts for what was
+        written.
         """
         self._reject_if_quota_exceeded()
         budget = self.written_bytes_budget()
@@ -699,23 +846,31 @@ class SessionTools:
                 f"{amount} more would exceed the {budget}-byte limit. Write a "
                 "smaller artifact, append less, or record a pointer instead of "
                 "embedding the data.")
-        self.counters["written_bytes"] = used + amount
+        total = used + amount
+        self.counters["written_bytes"] = total
+        if total >= budget:
+            self.quota_exceeded = True
+            self.quota_excess_bytes = max(self.quota_excess_bytes,
+                                          total - budget)
+        self._persist_budget_state()
 
     def _account_written_bytes(self, n: int) -> bool:
         """Post-hoc accounting for bytes already written, never refusing.
 
-        Returns ``True`` when the session is over budget (or already was).
-        The counter records the real growth, including any excess, so the
-        limit cannot be bypassed by growing a file first and failing later.
+        Returns ``True`` when the session is at or over budget (or already
+        was).  The counter records the real growth, including any excess, so
+        the limit cannot be bypassed by growing a file first and failing later.
+        Reaching the hard cap exactly also exhausts the session.
         """
         amount = max(0, int(n))
         total = int(self.counters.get("written_bytes", 0)) + amount
         self.counters["written_bytes"] = total
         budget = self.written_bytes_budget()
-        if total > budget:
+        if total >= budget:
             self.quota_exceeded = True
             self.quota_excess_bytes = max(self.quota_excess_bytes,
                                           total - budget)
+        self._persist_budget_state()
         return self.quota_exceeded
 
     # ------------------------------------------------------- artifact scope
@@ -755,17 +910,40 @@ class SessionTools:
     def _lab_snapshot(self, root: Path | None = None, *,
                       skip_dirs: frozenset[str] = frozenset()
                       ) -> dict[str, tuple[int, int, int]]:
-        """Symlink-safe signature of regular files under ``root`` (default lab)."""
+        """Symlink-safe, fail-closed signature of files under ``root``.
+
+        Any unreadable directory, unstatable entry, or special file makes the
+        snapshot untrustworthy: the audit is marked failed and the session is
+        put into its exhausted state.  Returning a partial map here would let
+        a model hide retained bytes (for example ``chmod 000`` on a directory
+        of 40 MiB files) and report ``written_bytes = 0``.
+        """
         base = (root or self.paths.lab).resolve()
         snapshot: dict[str, tuple[int, int, int]] = {}
-        for path in _iter_regular_files(base, skip_dirs=skip_dirs):
+        try:
+            paths = list(_iter_regular_files(base, strict=True,
+                                             skip_dirs=skip_dirs))
+        except DiskAuditError as exc:
+            self._mark_audit_failure(exc)
+            raise self._quota_exceeded_error() from exc
+        for path in paths:
             try:
                 info = os.lstat(path)
-            except OSError:
-                continue
+            except FileNotFoundError:
+                continue  # vanished after scandir: retained nothing
+            except OSError as exc:
+                self._mark_audit_failure(
+                    f"cannot stat {os.fspath(path)!r}: {exc}")
+                raise self._quota_exceeded_error() from exc
             if stat.S_ISREG(info.st_mode):
                 snapshot[str(path)] = (info.st_ino, info.st_size,
                                        info.st_mtime_ns)
+            elif stat.S_ISLNK(info.st_mode):
+                continue
+            else:
+                self._mark_audit_failure(
+                    f"special file {os.fspath(path)!r} cannot be accounted for")
+                raise self._quota_exceeded_error()
         return snapshot
 
     def _charge_lab_delta(self, before: dict[str, tuple[int, int, int]],
@@ -782,7 +960,14 @@ class SessionTools:
         ``(written_bytes, over_budget)`` and never raises for a quota overrun;
         the caller decides how to surface it.
         """
-        after = self._lab_snapshot(root, skip_dirs=skip_dirs)
+        try:
+            after = self._lab_snapshot(root, skip_dirs=skip_dirs)
+        except ToolError:
+            # ``_lab_snapshot`` already marked the audit/quota failure on the
+            # session/tool state.  This runs from a ``finally`` block, so do
+            # not raise (that would mask the original run error): report
+            # ``over`` and let the caller surface the quota error.
+            return 0, True
         written = 0
         changed: list[str] = []
         for path, signature in after.items():
@@ -942,10 +1127,12 @@ class SessionTools:
             error = exc
         finally:
             if is_compute:
-                repaired.extend(self.repair_harness_lab_dirs())
                 # Charge exactly once, whether the run succeeded or raised.
+                # Account before repair so a special entry the run planted is
+                # still visible to the fail-closed audit (repair may unlink it).
                 written, over = self._charge_lab_delta(
                     before or {}, label="compute run")
+                repaired.extend(self.repair_harness_lab_dirs())
         if over:
             raise self._quota_exceeded_error() from error
         if error is not None:
@@ -1162,6 +1349,10 @@ class SessionTools:
         model_hash = None
         code = args.get("model_code")
         if code:
+            # Pre-flight the estimated lab write before touching the lab, so a
+            # session near its cap is refused instead of writing first and
+            # only then discovering the overrun.
+            self._check_write_headroom(len(str(code).encode("utf-8", "replace")))
             before = self._lab_snapshot()
             # Verify (and repair only harness-created) directory components;
             # fail closed if the model redirected lab/theories at a host path.
@@ -1328,6 +1519,13 @@ class SessionTools:
             raise ToolError("entrypoint must be a bare filename")
         timeout_s = self.clamp_timeout(args.get("timeout_s"), default=120.0)
         protocol = str(args.get("protocol") or "")
+        # Pre-flight the estimated lab copy (code + protocol) before creating
+        # any state/ or lab/ artifacts: an exhausted session must be refused
+        # without writing more.  The frozen copy is not charged, but refusing
+        # before it exists avoids leaving a half-proposed experiment row.
+        self._check_write_headroom(
+            len(code.encode("utf-8", "replace"))
+            + len(protocol.encode("utf-8", "replace")))
         eid = util.new_id("EXP")
         # The frozen copy lives outside the mutable lab; it is still created
         # through the no-symlink helper so a stale/planted link cannot redirect
@@ -1467,6 +1665,10 @@ class SessionTools:
             written, over = self._charge_lab_delta(
                 frozen_before, root=frozen, skip_dirs=frozenset({"runs"}),
                 label="experiment output")
+            audit_error = getattr(result, "audit_failure", None)
+            if audit_error:
+                self._mark_audit_failure(audit_error)
+                over = True
         if error is not None:
             self.store.finish_run(rid, exit_code=-1, metrics={}, artifacts=[],
                                   wall_time=0.0, status="failed")
@@ -1577,8 +1779,14 @@ class SessionTools:
         out: list[dict[str, Any]] = []
         # Walk with lstat semantics: symlinked files/directories are skipped
         # entirely, so a planted link to /etc/passwd or state/api.token is never
-        # opened or copied.
-        for p in sorted(_iter_regular_files(frozen, skip_dirs=frozenset({"runs"}))):
+        # opened or copied.  Fail closed on anything unaccountable.
+        try:
+            files = sorted(_iter_regular_files(
+                frozen, strict=True, skip_dirs=frozenset({"runs"})))
+        except DiskAuditError as exc:
+            self._mark_audit_failure(exc)
+            raise self._quota_exceeded_error() from exc
+        for p in files:
             if p.name in skip:
                 continue
             rel = p.relative_to(frozen)
@@ -1776,7 +1984,14 @@ class SessionTools:
                 continue
             if stat.S_ISLNK(base_info.st_mode) or not stat.S_ISDIR(base_info.st_mode):
                 continue
-            for path in sorted(_iter_regular_files(base)):
+            try:
+                files = sorted(_iter_regular_files(base, strict=True))
+            except DiskAuditError as exc:
+                # An unreadable artifact directory hides retained output; do
+                # not report a partial inventory as if it were complete.
+                self._mark_audit_failure(exc)
+                raise self._quota_exceeded_error() from exc
+            for path in files:
                 if len(unregistered) >= limit:
                     break
                 try:
@@ -1936,10 +2151,17 @@ class SessionTools:
                     os.unlink(inner)
             except OSError:
                 pass
-            repaired = self.repair_harness_lab_dirs()
             # Charge exactly once, even when the run raised: bytes already
-            # written are still part of the session's data footprint.
+            # written are still part of the session's data footprint.  Account
+            # before repair so planted special entries remain visible.
             written, over = self._charge_lab_delta(before, label="sandbox run")
+            repaired = self.repair_harness_lab_dirs()
+            audit_error = getattr(result, "audit_failure", None)
+            if audit_error:
+                # The sandbox poller already killed the run; persist the
+                # fail-closed state even if the post-run scan races.
+                self._mark_audit_failure(audit_error)
+                over = True
         if over:
             raise self._quota_exceeded_error() from error
         if error is not None:
@@ -1980,8 +2202,12 @@ class SessionTools:
         except BaseException as exc:
             error = exc
         finally:
-            repaired = self.repair_harness_lab_dirs()
             written, over = self._charge_lab_delta(before, label="sandbox run")
+            repaired = self.repair_harness_lab_dirs()
+            audit_error = getattr(result, "audit_failure", None)
+            if audit_error:
+                self._mark_audit_failure(audit_error)
+                over = True
         if over:
             raise self._quota_exceeded_error() from error
         if error is not None:
