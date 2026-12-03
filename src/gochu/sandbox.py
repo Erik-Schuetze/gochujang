@@ -13,8 +13,13 @@ descendant.  When cgroup v2 user delegation is available the whole bubblewrap
 tree is additionally placed in a transient systemd user scope configured with
 ``MemoryMax``/``MemorySwapMax``/``CPUQuota``/``TasksMax``; the scope is the
 authoritative whole-tree containment (including subprocesses) and can be killed
-as a unit.  If delegation is unavailable the per-process RLIMITs are the
-documented fallback.  If neither can be applied the run is refused.
+as a unit.  If delegation is unavailable only the per-process RLIMITs apply:
+``RLIMIT_AS`` and ``RLIMIT_CPU`` are per process, so N concurrent processes can
+each allocate ``memory_mib`` with no aggregate cap.  That weaker mode is
+reported honestly as ``RunResult.aggregate_containment == "per_process"``;
+``sandbox.require_cgroup = true`` makes an unavailable cgroup a hard
+``SandboxError`` instead.  If the RLIMITs themselves cannot be applied the run
+is refused.
 """
 
 from __future__ import annotations
@@ -26,6 +31,7 @@ import os
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -61,6 +67,11 @@ class RunResult:
     argv: list[str]
     limits: dict[str, Any] = field(default_factory=dict)
     limit_hit: str | None = None
+    # "cgroup" means the whole process tree was confined by a transient systemd
+    # scope (aggregate memory/CPU/task caps).  "per_process" means only the
+    # inherited RLIMITs applied and aggregate memory/CPU is *not* bounded.
+    aggregate_containment: str = "per_process"
+    cgroup_unit: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -72,6 +83,8 @@ class RunResult:
             "truncated": self.truncated,
             "limits": dict(self.limits),
             "limit_hit": self.limit_hit,
+            "aggregate_containment": self.aggregate_containment,
+            "cgroup_unit": self.cgroup_unit,
         }
 
 
@@ -256,6 +269,28 @@ def _systemd_scope_available() -> bool:
     return ok
 
 
+def require_cgroup(cfg: dict[str, Any]) -> bool:
+    """Whether the caller makes aggregate (cgroup) containment mandatory.
+
+    ``cfg`` is normally the ``[sandbox]`` table, but callers that pass the full
+    configuration are accepted too, hence the nested lookup.
+    """
+    nested = cfg.get("sandbox")
+    if isinstance(nested, dict):
+        return bool(nested.get("require_cgroup", False))
+    return bool(cfg.get("require_cgroup", False))
+
+
+def containment_status() -> dict[str, Any]:
+    """Report how runs would currently be contained (for doctor/tests)."""
+    cgroup = _systemd_scope_available()
+    return {
+        "aggregate_containment": "cgroup" if cgroup else "per_process",
+        "cgroup_available": cgroup,
+        "cgroup_reason": "" if cgroup else (_SCOPE_REASON or "cgroup unavailable"),
+    }
+
+
 def _scope_argv(unit: str, limits: dict[str, Any], inner: list[str]) -> list[str]:
     run = shutil.which("systemd-run") or "systemd-run"
     quota = max(1, int(round(float(limits["cpus"]) * 100)))
@@ -274,22 +309,53 @@ def _scope_argv(unit: str, limits: dict[str, Any], inner: list[str]) -> list[str
 
 
 def _scope_result(unit: str) -> str | None:
+    """Return systemd's ``Result`` for *unit*, or None if it no longer exists.
+
+    A transient scope that exited normally is garbage-collected; ``systemctl
+    show`` then reports ``LoadState=not-found`` (and, unhelpfully,
+    ``Result=success``).  An OOM kill leaves the unit ``failed`` with
+    ``Result=oom-kill``, which is the real kernel/systemd signal we classify on.
+    """
     ctl = shutil.which("systemctl")
     if not ctl:
         return None
     try:
         proc = subprocess.run(
-            [ctl, "--user", "show", f"{unit}.scope", "--property=Result", "--value"],
+            [ctl, "--user", "show", f"{unit}.scope",
+             "--property=LoadState,Result"],
             capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    value = proc.stdout.strip()
-    return value or None
+    values: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            values[key.strip()] = value.strip()
+    if values.get("LoadState") in (None, "not-found"):
+        return None
+    return values.get("Result") or None
+
+
+_UNIT_PREFIX = "gochu-sbx-"
+_UNIT_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+
+
+def _owned_unit(unit: str | None) -> bool:
+    """True only for a unit name this module generated.
+
+    Guards every systemctl call so a bug (or an unexpected caller) can never
+    signal a unit belonging to another process or the host.
+    """
+    return bool(unit) and unit.startswith(_UNIT_PREFIX) and set(unit) <= _UNIT_CHARS
 
 
 def _release_scope(unit: str | None) -> None:
-    """Stop a scope (if still present) and garbage-collect a failed unit."""
-    if not unit:
+    """Stop a scope (if still present) and garbage-collect a failed unit.
+
+    Only units created by this module are ever addressed.  The name carries 48
+    random bits, so it cannot collide with an unrelated unit.
+    """
+    if not _owned_unit(unit):
         return
     ctl = shutil.which("systemctl")
     if not ctl:
@@ -333,6 +399,13 @@ def _disk_budget_bytes(cfg: dict[str, Any]) -> int:
     return max(0, value or 0) * MIB
 
 
+def _disk_over_budget(lab: Path, baseline: int, budget: int) -> bool:
+    """Growth since *baseline* exceeds *budget* (0 disables the check)."""
+    if budget <= 0:
+        return False
+    return disk_usage_bytes(lab) - baseline > budget
+
+
 # ------------------------------------------------------------------- classify
 
 _MEMORY_MARKERS = ("MemoryError", "Unable to allocate", "Cannot allocate memory",
@@ -355,17 +428,31 @@ def _signal_no(exit_code: int | None) -> int | None:
 
 
 def _classify(exit_code: int, *, timed_out: bool, disk_exceeded: bool,
-              cgroup_result: str | None, stdout: str, stderr: str) -> str | None:
+              cgroup_result: str | None, stdout: str = "", stderr: str = "",
+              signal_number: int | None = None) -> str | None:
+    """Classify why a run ended, preferring real kernel/systemd signals.
+
+    ``signal_number`` lets tests supply a synthetic process outcome; otherwise
+    it is derived from the negative Popen return code.  stderr/stdout markers
+    are supplementary only (they are model-visible) and are consulted solely
+    for a failed run, because ``RLIMIT_AS`` failures surface as ``MemoryError``
+    or ``ENOMEM`` in the child rather than as a signal.
+    """
+    sig = signal_number if signal_number is not None else _signal_no(exit_code)
     if disk_exceeded:
         return "disk"
     if timed_out:
         return "wall_timeout"
-    if cgroup_result == "oom-kill":
-        return "memory"
-    if _signal_no(exit_code) == signal.SIGXCPU:
+    if sig == signal.SIGXCPU:
         return "cpu"
-    # Marker-based classification applies only to failed runs; a successful run
-    # may mention these strings while deliberately probing a limit (the canary).
+    if cgroup_result == "oom-kill":
+        # The systemd-run client may observe SIGKILL or, when systemd tears the
+        # failed scope down, SIGTERM; the scope Result is the authoritative
+        # kernel signal.  (A single-process OOM gives SIGKILL; a multi-process
+        # aggregate-memory OOM commonly surfaces as SIGTERM here.)
+        return "memory"
+    # Supplementary fallback for failure modes without a distinct signal:
+    # RLIMIT_AS (MemoryError/ENOMEM) and RLIMIT_NPROC (fork EAGAIN).
     if exit_code not in (0, None):
         text = ((stderr or "")[-65536:] + "\n" + (stdout or "")[-65536:]).lower()
         if any(marker.lower() in text for marker in _MEMORY_MARKERS):
@@ -392,16 +479,23 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
     limit = float(timeout_s if timeout_s is not None else cfg.get("wall_s", 300))
     if limit <= 0:
         raise SandboxError(f"invalid sandbox timeout: {limit}")
+    # Fail closed before any command construction/spawn when aggregate
+    # containment is mandatory but unavailable.
+    use_scope = _systemd_scope_available()
+    if not use_scope and require_cgroup(cfg):
+        raise SandboxError(
+            "sandbox.require_cgroup is set but cgroup delegation is unavailable; "
+            "refusing to run with per-process-only bounds"
+            + (f" ({_SCOPE_REASON})" if _SCOPE_REASON else ""))
+    aggregate_containment = "cgroup" if use_scope else "per_process"
     limits = _effective_limits(cfg, limit)
     python = str(cfg.get("python", "/usr/bin/python3"))
     wrapped = _wrap_with_limits(python, limits, command)
     inner = build_argv(lab, wrapped, python=python, extra_ro_binds=extra_ro_binds,
                        setenv=_thread_env(limits["cpus"]))
-
-    use_scope = _systemd_scope_available()
     unit: str | None = None
     if use_scope:
-        unit = "gochu-sbx-" + secrets.token_hex(6)
+        unit = _UNIT_PREFIX + secrets.token_hex(6)
         argv = _scope_argv(unit, limits, inner)
     else:
         argv = inner
@@ -434,6 +528,7 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
         child_env.update({str(k): str(v) for k, v in env.items()})
     timed_out = False
     exit_code = -1
+    cgroup_result: str | None = None
     proc: subprocess.Popen[bytes] | None = None
     deadline = started + limit
     try:
@@ -451,12 +546,23 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
                     exit_code = proc.wait(timeout=min(0.5, remaining))
                     break
                 except subprocess.TimeoutExpired:
-                    if disk_budget and disk_usage_bytes(lab) - disk_baseline > disk_budget:
+                    if _disk_over_budget(lab, disk_baseline, disk_budget):
                         disk_exceeded = True
                         break
+            # Post-exit sample: a fast writer (or a writer that finishes between
+            # 0.5 s polls) would otherwise exit before the sampler ever sees the
+            # growth.  Lab outputs are never deleted; the overshoot is reported.
+            if not disk_exceeded and _disk_over_budget(lab, disk_baseline, disk_budget):
+                disk_exceeded = True
             if timed_out or disk_exceeded:
                 _terminate(proc, unit)
                 exit_code = proc.wait(timeout=10)
+            if use_scope and not timed_out and not disk_exceeded and exit_code != 0:
+                # Real systemd/kernel signal: an OOM kill leaves the failed
+                # scope with Result=oom-kill (the client may see SIGKILL or
+                # SIGTERM).  Must be queried before the finally block
+                # releases/collects the unit.
+                cgroup_result = _scope_result(unit)
     except BaseException:
         if proc is not None and proc.poll() is None:
             _terminate(proc, unit)
@@ -470,16 +576,22 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
                     p.unlink()
                 except OSError:
                     pass
-        _release_scope(unit)
         raise
     finally:
-        if timed_out or disk_exceeded:
-            _release_scope(unit)
-        elif proc is not None and proc.poll() is None:
+        # The same post-exit sample also covers cleanup paths (exceptions,
+        # defensive truncation): a quick writer must be reported, not hidden.
+        if not disk_exceeded and _disk_over_budget(lab, disk_baseline, disk_budget):
+            disk_exceeded = True
+        if proc is not None and proc.poll() is None:
             # Defensive: never leave a live child behind.
             _terminate(proc, unit)
-            proc.wait(timeout=10)
-            _release_scope(unit)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        # Always release/collect the transient unit, including on normal exit,
+        # so no gochu-sbx-* scope can outlive the run.
+        _release_scope(unit)
 
     wall = time.monotonic() - started
     stdout, out_trunc = _read_capped(tmp_out, output_cap)
@@ -499,14 +611,7 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
                            "low): " + stderr.split("GOCHU_EXEC_FAILED", 1)[1].strip()[:500])
     if use_scope and exit_code in (1, 125, 126) and any(
             marker in stderr for marker in _SYSTEMD_FAILURE_MARKERS):
-        _release_scope(unit)
         raise SandboxError("systemd scope containment failed: " + stderr.strip()[-500:])
-
-    cgroup_result = None
-    if use_scope and not timed_out and not disk_exceeded:
-        if _signal_no(exit_code) in (signal.SIGKILL, signal.SIGXCPU):
-            cgroup_result = _scope_result(unit)
-            _release_scope(unit)
 
     hit = _classify(exit_code, timed_out=timed_out, disk_exceeded=disk_exceeded,
                     cgroup_result=cgroup_result, stdout=stdout, stderr=stderr)
@@ -523,12 +628,22 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
         stderr = (stderr + "\n" + message + "\n")[-min(output_cap, 1024 * 1024):]
 
     return RunResult(exit_code, stdout, stderr, wall, timed_out,
-                     out_trunc or err_trunc, argv, limits=limits, limit_hit=hit)
+                     out_trunc or err_trunc, argv, limits=limits, limit_hit=hit,
+                     aggregate_containment=aggregate_containment,
+                     cgroup_unit=unit)
 
 
 def _terminate(proc: subprocess.Popen[bytes], unit: str | None) -> None:
-    """Kill the whole sandbox tree: scope cgroup first, then the process group."""
-    if unit:
+    """Kill the whole sandbox tree: scope cgroup first, then the process group.
+
+    The cgroup kill is authoritative (``KillMode=control-group`` covers every
+    descendant, including ones that left the original process group).
+    ``--new-session`` means the sandboxed tree may not share the Popen child's
+    process group, so the group kill is only a best-effort fallback.  It is
+    issued only while the direct child is still alive, so a reaped/reused PID
+    can never redirect it at an unrelated process.
+    """
+    if _owned_unit(unit):
         ctl = shutil.which("systemctl")
         if ctl:
             try:
@@ -537,8 +652,14 @@ def _terminate(proc: subprocess.Popen[bytes], unit: str | None) -> None:
                      f"{unit}.scope"], capture_output=True, text=True, timeout=5)
             except (OSError, subprocess.TimeoutExpired):
                 pass
+    if proc.poll() is not None:
+        return
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        pgid = os.getpgid(proc.pid)
+        # Guard against ever signalling our own group (should be impossible:
+        # start_new_session=True puts the child in a fresh session).
+        if pgid != os.getpgid(0):
+            os.killpg(pgid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
 
@@ -673,28 +794,45 @@ print(repr(results))
 """
 
 
+def _assert_plain_dir(path: Path) -> None:
+    """Create *path* and refuse to use it if it is a symlink or not a dir.
+
+    ``lstat`` is deliberate: ``Path.is_dir()`` follows symlinks, which would let
+    a planted link redirect harness-side operations outside the lab.
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError as exc:
+        raise SandboxError(f"canary lab path is unusable: {exc}") from exc
+    if not stat.S_ISDIR(mode):
+        raise SandboxError(f"canary lab path is not a real directory: {path}")
+
+
 def canary(lab: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     """Return canary results.  Raises SandboxError if bwrap is unavailable."""
     if not available():
         raise SandboxError("bwrap not available")
-    host_file = Path(tempfile.mkstemp(prefix="gochu-host-canary-")[1])
-    host_file.write_text("HOST SECRET\n")
-    probe = Path(tempfile.mkstemp(prefix="gochu-canary-", suffix=".py")[1])
-    probe.write_text(CANARY_SCRIPT)
+    # The host canary is written through the mkstemp file descriptor (no path
+    # re-open, no TOCTOU) and is never exposed inside the sandbox.
+    fd, name = tempfile.mkstemp(prefix="gochu-host-canary-")
+    with os.fdopen(fd, "w") as fh:
+        fh.write("HOST SECRET\n")
+    host_file = Path(name)
     try:
-        # Copy the probe into the lab so it is visible inside the sandbox.
-        lab.mkdir(parents=True, exist_ok=True)
-        inner = lab / ".gochu_canary.py"
-        inner.write_text(CANARY_SCRIPT)
+        _assert_plain_dir(lab)
+        # The probe is passed with -c rather than written to a fixed path inside
+        # the lab.  Sandboxed code (or a prior run) cannot plant a symlink at
+        # ".gochu_canary.py" and redirect a harness-side write to the host.
+        cfg_python = cfg.get("python", "/usr/bin/python3")
+        result = run([cfg_python, "-I", "-c", CANARY_SCRIPT, str(host_file)],
+                     lab=lab, cfg=cfg, timeout_s=60)
+        # The sandboxed probe is expected to create this file; remove only this
+        # exact attacker-visible entry.  unlink() never follows a symlink.
         try:
-            result = run([cfg.get("python", "/usr/bin/python3"), "-I", "/lab/.gochu_canary.py",
-                          str(host_file)], lab=lab, cfg=cfg, timeout_s=60)
-        finally:
-            for p in (inner, lab / ".canary"):
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
+            (lab / ".canary").unlink()
+        except OSError:
+            pass
         text = result.stdout.strip()
         ok = (result.exit_code == 0 and "host_file': 'blocked" in text
               and "network': 'blocked" in text and "gpu': 'blocked" in text
@@ -709,12 +847,16 @@ def canary(lab: Path, cfg: dict[str, Any]) -> dict[str, Any]:
                 parsed = value
         except (ValueError, SyntaxError):
             pass
+        status = containment_status()
         return {"ok": ok, "exit_code": result.exit_code, "output": text,
                 "stderr": result.stderr[-2000:], "timed_out": result.timed_out,
-                "limits": parsed.get("limits"), "limit_hit": result.limit_hit}
+                "limits": parsed.get("limits"), "limit_hit": result.limit_hit,
+                "aggregate_containment": result.aggregate_containment,
+                "cgroup_unit": result.cgroup_unit,
+                "cgroup_available": status["cgroup_available"],
+                "cgroup_reason": status["cgroup_reason"]}
     finally:
-        for p in (host_file, probe):
-            try:
-                p.unlink()
-            except OSError:
-                pass
+        try:
+            host_file.unlink()
+        except OSError:
+            pass

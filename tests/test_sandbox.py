@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import signal
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import _bootstrap  # noqa: F401
 from helpers import make_paths
@@ -11,6 +14,10 @@ from helpers import make_paths
 from gochu import sandbox
 
 PY = "/usr/bin/python3"
+
+
+def _cgroup_available() -> bool:
+    return sandbox._systemd_scope_available()
 
 
 @unittest.skipUnless(sandbox.available(), "bubblewrap is not installed")
@@ -90,6 +97,70 @@ class SandboxTests(unittest.TestCase):
         self.assertGreater(report["limits"]["cpu_seconds"], 0)
         self.assertGreater(report["limits"]["fsize_bytes"], 0)
         self.assertIn("memory_bytes", result.limits)
+
+    def test_aggregate_containment_is_reported(self):
+        result = sandbox.run([PY, "-I", "-c", "print('ok')"],
+                             lab=self.paths.lab, cfg=self.cfg, timeout_s=10)
+        expected = "cgroup" if _cgroup_available() else "per_process"
+        self.assertEqual(result.aggregate_containment, expected)
+        report = result.as_dict()
+        self.assertEqual(report["aggregate_containment"], expected)
+        self.assertIn("cgroup_unit", report)
+        if expected == "cgroup":
+            self.assertTrue(result.cgroup_unit.startswith("gochu-sbx-"), result)
+            self.assertEqual(report["cgroup_unit"], result.cgroup_unit)
+        else:
+            self.assertIsNone(result.cgroup_unit)
+
+    def test_require_cgroup_fails_closed_when_unavailable(self):
+        for cfg in (dict(self.cfg, require_cgroup=True),
+                    dict(self.cfg, sandbox={"require_cgroup": True})):
+            with mock.patch.object(sandbox, "_systemd_scope_available",
+                                   return_value=False):
+                with self.assertRaises(sandbox.SandboxError) as caught:
+                    sandbox.run([PY, "-I", "-c", "print('must not run')"],
+                                lab=self.paths.lab, cfg=cfg, timeout_s=10)
+            self.assertIn("require_cgroup", str(caught.exception))
+
+    def test_without_require_cgroup_per_process_mode_runs(self):
+        with mock.patch.object(sandbox, "_systemd_scope_available",
+                               return_value=False):
+            result = sandbox.run([PY, "-I", "-c", "print('ok')"],
+                                 lab=self.paths.lab, cfg=self.cfg, timeout_s=10)
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(result.aggregate_containment, "per_process")
+        self.assertIsNone(result.cgroup_unit)
+
+    @unittest.skipUnless(_cgroup_available(), "cgroup delegation is unavailable")
+    def test_aggregate_cgroup_oom_is_classified_memory(self):
+        # Every child stays under the per-process RLIMIT_AS, but the sum exceeds
+        # MemoryMax, so only the cgroup can stop it.  The systemd-run client
+        # commonly observes SIGTERM, not SIGKILL; the scope Result is what tells
+        # the truth.
+        script = (
+            "import os, sys, time\n"
+            "kids = []\n"
+            "for _ in range(4):\n"
+            "    pid = os.fork()\n"
+            "    if pid == 0:\n"
+            "        try:\n"
+            "            x = bytearray(200*1024*1024)\n"
+            "            for i in range(0, len(x), 4096): x[i] = 1\n"
+            "            time.sleep(10)\n"
+            "        except BaseException as exc:\n"
+            "            print('child', repr(exc), file=sys.stderr)\n"
+            "        os._exit(0)\n"
+            "    kids.append(pid)\n"
+            "for pid in kids:\n"
+            "    try: os.waitpid(pid, 0)\n"
+            "    except OSError: pass\n"
+        )
+        cfg = dict(self.cfg, memory_mib=256)
+        result = sandbox.run([PY, "-I", "-c", script], lab=self.paths.lab,
+                             cfg=cfg, timeout_s=20)
+        self.assertEqual(result.limit_hit, "memory", result)
+        self.assertLess(result.wall_time, 15)
+        self.assertTrue(result.cgroup_unit.startswith("gochu-sbx-"))
 
     def test_numpy_import_succeeds_under_limits(self):
         cfg = dict(self.cfg, memory_mib=384)
@@ -178,6 +249,46 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(result.limit_hit, "disk", result)
         self.assertLess(result.wall_time, 5)
 
+    def test_disk_growth_is_checked_after_a_quick_exit(self):
+        # The writer exits between 0.5 s samples; only the post-exit check can
+        # see the overshoot.  Outputs must be left in place (never deleted).
+        cfg = dict(self.cfg, dir_mib=1)
+        script = "open('/lab/quick.bin', 'wb').write(b'x' * (2 * 1024 * 1024))"
+        result = sandbox.run([PY, "-I", "-c", script], lab=self.paths.lab,
+                             cfg=cfg, timeout_s=15)
+        self.assertEqual(result.limit_hit, "disk", result)
+        self.assertTrue((self.paths.lab / "quick.bin").exists(),
+                        "disk cleanup must not delete run outputs")
+        self.assertIn("disk growth budget", result.stderr)
+
+    def test_canary_planted_probe_symlink_does_not_touch_host(self):
+        # Regression: the canary used to write CANARY_SCRIPT to the fixed lab
+        # path ".gochu_canary.py".  A planted symlink there let sandboxed code
+        # (or a prior run) redirect a harness-side write onto a host file.
+        host = Path(self.tmp.name) / "host-secret.txt"
+        host.write_text("HOST-UNCHANGED\n")
+        planted = self.paths.lab / ".gochu_canary.py"
+        try:
+            planted.symlink_to(host)
+        except OSError as exc:  # pragma: no cover - platform without symlinks
+            self.skipTest(f"cannot create symlinks: {exc}")
+        result = sandbox.canary(self.paths.lab, self.cfg)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(host.read_text(), "HOST-UNCHANGED\n")
+        self.assertIn("aggregate_containment", result)
+        self.assertIn("cgroup_unit", result)
+
+    def test_canary_refuses_symlinked_lab(self):
+        target = Path(self.tmp.name) / "real-lab"
+        target.mkdir()
+        link = Path(self.tmp.name) / "linked-lab"
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError as exc:  # pragma: no cover
+            self.skipTest(f"cannot create symlinks: {exc}")
+        with self.assertRaises(sandbox.SandboxError):
+            sandbox._assert_plain_dir(link)
+
     def test_disk_usage_helper(self):
         payload = b"y" * 4096
         (self.paths.lab / "artifact.bin").write_bytes(payload)
@@ -193,6 +304,148 @@ class SandboxTests(unittest.TestCase):
         finally:
             bystander.kill()
             bystander.wait(timeout=5)
+
+
+class ClassificationTests(unittest.TestCase):
+    """Synthetic process outcomes: real signals win, markers are supplementary."""
+
+    def _classify(self, exit_code, **kwargs):
+        params = {"timed_out": False, "disk_exceeded": False,
+                  "cgroup_result": None, "stdout": "", "stderr": ""}
+        params.update(kwargs)
+        return sandbox._classify(exit_code, **params)
+
+    def test_disk_growth_wins(self):
+        self.assertEqual(self._classify(0, disk_exceeded=True), "disk")
+
+    def test_wall_deadline(self):
+        self.assertEqual(self._classify(-signal.SIGKILL, timed_out=True),
+                         "wall_timeout")
+
+    def test_sigxcpu_is_cpu(self):
+        self.assertEqual(self._classify(-signal.SIGXCPU), "cpu")
+
+    def test_sigxcpu_beats_a_misleading_stderr_marker(self):
+        self.assertEqual(
+            self._classify(-signal.SIGXCPU, stderr="MemoryError"), "cpu")
+
+    def test_sigkill_with_cgroup_oom_is_memory(self):
+        self.assertEqual(
+            self._classify(-signal.SIGKILL, cgroup_result="oom-kill"), "memory")
+
+    def test_sigterm_with_cgroup_oom_is_memory(self):
+        # Multi-process aggregate OOM: systemd-run observes SIGTERM.
+        self.assertEqual(
+            self._classify(-signal.SIGTERM, cgroup_result="oom-kill"), "memory")
+
+    def test_sigkill_without_oom_signal_is_not_guessed(self):
+        self.assertIsNone(
+            self._classify(-signal.SIGKILL, cgroup_result="success"))
+
+    def test_nproc_eagain_marker_is_tasks(self):
+        self.assertEqual(
+            self._classify(1, stderr="OSError: [Errno 11] Resource temporarily unavailable"),
+            "tasks")
+
+    def test_rlimit_as_memory_marker_is_memory(self):
+        self.assertEqual(self._classify(1, stderr="MemoryError"), "memory")
+
+    def test_markers_on_success_are_ignored(self):
+        self.assertIsNone(self._classify(0, stdout="MemoryError EAGAIN"))
+
+
+class TerminationSafetyTests(unittest.TestCase):
+    class _Proc:
+        def __init__(self, pid=4242, alive=True):
+            self.pid = pid
+            self._alive = alive
+
+        def poll(self):
+            return None if self._alive else 0
+
+    def test_cgroup_is_killed_before_the_child_group(self):
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(("systemctl", list(argv)))
+            return SimpleNamespace(returncode=0)
+
+        def fake_getpgid(pid):
+            return 5000 if pid == 4242 else 1
+
+        def fake_killpg(pgid, sig):
+            calls.append(("killpg", pgid, sig))
+
+        with mock.patch.object(sandbox.shutil, "which",
+                               return_value="/usr/bin/systemctl"), \
+             mock.patch.object(sandbox.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(sandbox.os, "getpgid", side_effect=fake_getpgid), \
+             mock.patch.object(sandbox.os, "killpg", side_effect=fake_killpg):
+            sandbox._terminate(self._Proc(), "gochu-sbx-abcdef")
+
+        self.assertEqual(calls[0][0], "systemctl")
+        self.assertIn("--kill-whom=all", calls[0][1])
+        self.assertIn("gochu-sbx-abcdef.scope", calls[0][1])
+        self.assertEqual(calls[-1], ("killpg", 5000, signal.SIGKILL))
+
+    def test_reaped_child_is_never_group_killed(self):
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(("systemctl", list(argv)))
+            return SimpleNamespace(returncode=0)
+
+        def fake_killpg(pgid, sig):
+            calls.append(("killpg", pgid, sig))
+
+        with mock.patch.object(sandbox.shutil, "which",
+                               return_value="/usr/bin/systemctl"), \
+             mock.patch.object(sandbox.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(sandbox.os, "killpg", side_effect=fake_killpg):
+            sandbox._terminate(self._Proc(alive=False), "gochu-sbx-abcdef")
+        self.assertTrue(calls, "the cgroup is still killed")
+        self.assertTrue(all(call[0] == "systemctl" for call in calls))
+
+    def test_foreign_unit_names_are_never_signalled(self):
+        calls = []
+        with mock.patch.object(sandbox.shutil, "which",
+                               return_value="/usr/bin/systemctl"), \
+             mock.patch.object(sandbox.subprocess, "run",
+                               side_effect=lambda argv, **k: calls.append(list(argv))):
+            sandbox._release_scope("systemd-logind")
+            sandbox._release_scope(None)
+        self.assertEqual(calls, [])
+
+    def test_release_is_idempotent_for_own_unit(self):
+        calls = []
+        with mock.patch.object(sandbox.shutil, "which",
+                               return_value="/usr/bin/systemctl"), \
+             mock.patch.object(sandbox.subprocess, "run",
+                               side_effect=lambda argv, **k: calls.append(list(argv))):
+            sandbox._release_scope("gochu-sbx-abcdef")
+            sandbox._release_scope("gochu-sbx-abcdef")
+        # kill, stop, reset-failed twice; every target is the exact own unit.
+        self.assertEqual(len(calls), 6)
+        for argv in calls:
+            self.assertIn("gochu-sbx-abcdef.scope", argv)
+
+
+@unittest.skipUnless(sandbox.available(), "bubblewrap is not installed")
+class DoctorContainmentTests(unittest.TestCase):
+    def test_doctor_canary_exposes_containment_mode(self):
+        from gochu import doctor
+        from gochu.config import load as load_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(tmp)
+            report = doctor.run_doctor(paths, load_config(paths),
+                                       include_network=False)
+        check = next(c for c in report["checks"] if c["name"] == "sandbox_canary")
+        detail = check["detail"]
+        self.assertIsInstance(detail, dict, detail)
+        self.assertIn(detail["aggregate_containment"], ("cgroup", "per_process"))
+        self.assertIn("cgroup_unit", detail)
+        self.assertIn("limits", detail)
 
 
 if __name__ == "__main__":
