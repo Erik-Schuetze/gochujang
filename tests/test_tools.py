@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import _bootstrap  # noqa: F401
 from helpers import make_paths
@@ -12,7 +16,7 @@ from gochu.config import load as load_config
 from gochu.db import Store
 from gochu.tools import (DEFAULT_WRITTEN_BYTES_BUDGET, SessionTools,
                          tool_schemas)
-from gochu.worlds import WorldRegistry
+from gochu.worlds import Observation, WorldRegistry
 
 
 class ToolTestBase(unittest.TestCase):
@@ -48,8 +52,22 @@ class QuestionLifecycleToolTests(ToolTestBase):
         self.assertNotIn("error", out)
         return out["question_id"]
 
+    def _evidence_ids(self) -> tuple[str, str, str]:
+        oid = self.store.add_observation(
+            session_id=self.session_id, world="synthetic", action="probe",
+            action_json={"x": 0.1}, content="probe output",
+            features={"y1": 0.2}, source="harness", trust="harness")
+        eid = self.store.add_experiment(
+            session_id=self.session_id, title="evidence experiment",
+            entrypoint="run.py", frozen_dir=f"state/experiments/{util.new_id('EXP')}",
+            code_hash=util.sha256_text("print(1)"), experiment_id=util.new_id("EXP"))
+        episode = self.store.add_episode(
+            session_id=self.session_id, title="evidence episode", summary="summary")
+        return oid, eid, episode
+
     def test_park_conclude_reopen_append_only_history(self):
         qid = self._new_question()
+        observation_id, experiment_id, episode_id = self._evidence_ids()
 
         parked = self.tools.dispatch(
             "question_park", {"question_id": qid, "note": "waiting on a cleaner probe"})
@@ -62,14 +80,17 @@ class QuestionLifecycleToolTests(ToolTestBase):
         concluded = self.tools.dispatch("question_conclude", {
             "question_id": qid,
             "note": "the probe is stable under the tested range",
-            "observation_ids": ["OBS-one"],
-            "experiment_ids": ["EXP-one"],
-            "episode_ids": ["EP-one"],
+            "observation_ids": [observation_id],
+            "experiment_ids": [experiment_id],
+            "episode_ids": [episode_id],
         })
         self.assertNotIn("error", concluded)
         self.assertEqual(concluded["status"], "concluded")
         self.assertEqual(concluded["event"]["event"], "conclude")
-        self.assertEqual(concluded["event"]["evidence"]["observation_ids"], ["OBS-one"])
+        self.assertEqual(concluded["event"]["evidence"]["observation_ids"],
+                         [observation_id])
+        self.assertEqual(concluded["event"]["evidence"]["acting_session_id"],
+                         self.session_id)
         self.assertEqual(concluded["history_length"], 2)
         self.assertEqual(concluded["latest_conclusion"]["note"],
                          "the probe is stable under the tested range")
@@ -114,6 +135,40 @@ class QuestionLifecycleToolTests(ToolTestBase):
     def test_history_for_unknown_question_is_a_tool_error(self):
         out = self.tools.dispatch("question_history", {"question_id": "Q-missing"})
         self.assertIn("error", out)
+
+    def test_unknown_evidence_ids_are_rejected_before_the_event(self):
+        qid = self._new_question()
+        for field in ("episode_ids", "experiment_ids", "observation_ids"):
+            with self.subTest(field=field):
+                out = self.tools.dispatch("question_conclude", {
+                    "question_id": qid, "note": "cites missing evidence",
+                    field: ["NOPE-missing"]})
+                self.assertIn("error", out)
+                self.assertIn("unknown", out["error"])
+        question = self.store.get_question(qid)
+        self.assertEqual(question["status"], "open")
+        self.assertEqual(self.store.question_status_history(qid), [])
+
+    def test_cross_session_evidence_is_allowed_and_auditable(self):
+        other_session = self.store.create_session(
+            mode="open", trigger="test", config_json="{}",
+            model_meta_json="{}", budget_json="{}")
+        oid = self.store.add_observation(
+            session_id=other_session, world="synthetic", action="probe",
+            action_json={"x": 0.2}, content="earlier evidence",
+            features={"y1": 0.4}, source="harness", trust="harness")
+        qid = self._new_question()
+
+        out = self.tools.dispatch("question_conclude", {
+            "question_id": qid, "note": "uses evidence from an earlier session",
+            "observation_ids": [oid]})
+        self.assertNotIn("error", out)
+        self.assertEqual(out["event"]["evidence"]["observation_ids"], [oid])
+        self.assertEqual(out["event"]["evidence"]["acting_session_id"],
+                         self.session_id)
+        history = self.store.question_status_history(qid)
+        self.assertEqual(history[0]["evidence"]["acting_session_id"],
+                         self.session_id)
 
 
 class PredictionResolutionToolTests(ToolTestBase):
@@ -337,6 +392,491 @@ class ArtifactWorkflowToolTests(ToolTestBase):
                      "question_history", "prediction_resolve",
                      "artifact_inventory"):
             self.assertIn(name, names)
+
+
+def _fake_run(stdout: str = "", *, exit_code: int = 0,
+              timed_out: bool = False) -> SimpleNamespace:
+    return SimpleNamespace(exit_code=exit_code, stdout=stdout, stderr="",
+                           wall_time=0.01, timed_out=timed_out)
+
+
+class SymlinkIntegrityToolTests(ToolTestBase):
+    """Model-planted symlinks must never be followed for reads, writes, copies."""
+
+    def _host_dir(self) -> Path:
+        host = Path(self.tmp.name) / "host"
+        host.mkdir(exist_ok=True)
+        return host
+
+    def _replace_with_symlink(self, path: Path, target: Path) -> None:
+        if path.exists() and path.is_dir() and not path.is_symlink():
+            os.rmdir(path)
+        elif path.exists() or path.is_symlink():
+            path.unlink()
+        os.symlink(target, path)
+
+    def test_fs_read_refuses_symlinked_lab_file(self):
+        secret = self.paths.state / "api.token"
+        secret.write_text("SECRET-TOKEN")
+        os.symlink(secret, self.paths.lab / "leak.txt")
+
+        out = self.tools.dispatch("fs_read", {"path": "/lab/leak.txt"})
+        self.assertIn("error", out)
+        self.assertIn("symlink", out["error"].lower())
+        self.assertNotIn("SECRET-TOKEN", json.dumps(out))
+
+    def test_fs_write_does_not_follow_symlinked_directory(self):
+        host = self._host_dir()
+        self._replace_with_symlink(self.paths.lab_out, host)
+
+        out = self.tools.dispatch("fs_write", {
+            "path": "/lab/out/pwned.txt", "content": "owned"})
+        self.assertIn("error", out)
+        self.assertIn("symlink", out["error"].lower())
+        self.assertFalse((host / "pwned.txt").exists())
+
+    def test_fs_list_does_not_surface_symlink_entries(self):
+        secret = self.paths.state / "api.token"
+        secret.write_text("SECRET-TOKEN")
+        os.symlink(secret, self.paths.lab_out / "leak.txt")
+
+        out = self.tools.dispatch("fs_list", {"path": "/lab/out"})
+        self.assertNotIn("error", out)
+        names = {entry["name"] for entry in out["entries"]}
+        self.assertNotIn("leak.txt", names)
+
+    def test_code_path_symlink_is_not_read(self):
+        secret = self.paths.state / "api.token"
+        secret.write_text("SECRET-TOKEN")
+        os.symlink(secret, self.paths.lab / "steal.py")
+
+        out = self.tools.dispatch("experiment_propose", {
+            "title": "steal", "code_path": "/lab/steal.py"})
+        self.assertIn("error", out)
+        self.assertIn("symlink", out["error"].lower())
+        self.assertEqual(self.store.all("SELECT id FROM experiments"), [])
+
+    def test_theory_write_refuses_symlinked_theories_directory(self):
+        host = self._host_dir()
+        self._replace_with_symlink(self.paths.lab_theories, host)
+
+        out = self.tools.dispatch("research_theory", {
+            "statement": "a theory with executable code",
+            "model_kind": "executable",
+            "model_code": "print('model')"})
+        self.assertIn("error", out)
+        self.assertIn("symlink", out["error"].lower())
+        self.assertFalse((host / "model.py").exists())
+
+    def test_experiment_propose_refuses_symlinked_experiments_directory(self):
+        host = self._host_dir()
+        self._replace_with_symlink(self.paths.lab_experiments, host)
+
+        out = self.tools.dispatch("experiment_propose", {
+            "title": "copy", "code": "print('x')\n"})
+        self.assertIn("error", out)
+        self.assertIn("symlink", out["error"].lower())
+        self.assertEqual(list(host.iterdir()), [])
+
+    def test_experiment_metrics_symlink_is_not_read(self):
+        proposed = self.tools.dispatch("experiment_propose", {
+            "title": "metrics leak", "code": "print('x')\n"})
+        self.assertNotIn("error", proposed)
+        frozen = self.paths.root / self.store.get_experiment(
+            proposed["experiment_id"])["frozen_dir"]
+        secret = Path(self.tmp.name) / "host_metrics.json"
+        secret.write_text('{"mae": 0.0, "stolen": "SECRET-TOKEN"}')
+        os.symlink(secret, frozen / "result.json")
+
+        with patch("gochu.tools.sandbox_run",
+                   return_value=_fake_run('{"mae": 9.0}')):
+            out = self.tools.dispatch("experiment_run", {
+                "experiment_id": proposed["experiment_id"]})
+        self.assertIn("error", out)
+        self.assertIn("symlink", out["error"].lower())
+        self.assertNotIn("SECRET-TOKEN", json.dumps(out))
+
+    def test_experiment_artifact_symlinks_are_not_copied(self):
+        host = self._host_dir()
+        (host / "host_secret.txt").write_text("TOP-SECRET-HOST-DATA")
+        proposed = self.tools.dispatch("experiment_propose", {
+            "title": "artifact leak", "code": "print('x')\n"})
+        self.assertNotIn("error", proposed)
+        eid = proposed["experiment_id"]
+        frozen = self.paths.root / self.store.get_experiment(eid)["frozen_dir"]
+        os.symlink(host / "host_secret.txt", frozen / "leak.txt")
+        os.symlink(host, frozen / "loot")
+        (frozen / "clean.txt").write_text("safe output\n")
+
+        with patch("gochu.tools.sandbox_run", return_value=_fake_run()):
+            out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
+        self.assertNotIn("error", out)
+        names = {artifact["path"] for artifact in out["artifacts"]}
+        self.assertIn(f"lab/artifacts/{eid}/clean.txt", names)
+        self.assertNotIn(f"lab/artifacts/{eid}/leak.txt", names)
+        self.assertFalse((self.paths.lab_artifacts / eid / "leak.txt").exists())
+        self.assertFalse((self.paths.lab_artifacts / eid / "loot").exists())
+        for path in _regular_files(self.paths.lab_artifacts):
+            self.assertNotIn("TOP-SECRET-HOST-DATA", path.read_text(errors="replace"))
+
+    def test_experiment_artifacts_refuse_symlinked_artifact_root(self):
+        host = self._host_dir()
+        proposed = self.tools.dispatch("experiment_propose", {
+            "title": "redirected root", "code": "print('x')\n"})
+        self.assertNotIn("error", proposed)
+        eid = proposed["experiment_id"]
+        frozen = self.paths.root / self.store.get_experiment(eid)["frozen_dir"]
+        (frozen / "clean.txt").write_text("safe output\n")
+        self._replace_with_symlink(self.paths.lab_artifacts, host)
+
+        with patch("gochu.tools.sandbox_run", return_value=_fake_run()):
+            out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
+        self.assertIn("error", out)
+        self.assertIn("symlink", out["error"].lower())
+        self.assertFalse((host / eid).exists())
+
+    def test_python_run_path_refuses_symlinked_script(self):
+        secret = self.paths.state / "api.token"
+        secret.write_text("SECRET-TOKEN")
+        os.symlink(secret, self.paths.lab / "script.py")
+
+        with patch("gochu.tools.sandbox_run") as sandbox:
+            out = self.tools.dispatch("python_run", {"path": "/lab/script.py"})
+        self.assertIn("error", out)
+        self.assertIn("symlink", out["error"].lower())
+        sandbox.assert_not_called()
+
+    def test_probe_file_creation_is_exclusive_and_nofollow(self):
+        secret = self.paths.state / "api.token"
+        secret.write_text("SECRET-TOKEN")
+        os.symlink(secret, self.paths.lab / ".tool_run-fixed.py")
+
+        with patch("gochu.tools.util.new_id", return_value="run-fixed"), \
+                patch("gochu.tools.sandbox_run") as sandbox:
+            out = self.tools.dispatch("python_run", {"code": "print('x')"})
+        self.assertIn("error", out)
+        sandbox.assert_not_called()
+        self.assertEqual(secret.read_text(), "SECRET-TOKEN")
+        self.assertTrue(os.path.islink(self.paths.lab / ".tool_run-fixed.py"))
+
+    def test_sandbox_run_repairs_symlinked_harness_dirs(self):
+        host = self._host_dir()
+        self._replace_with_symlink(self.paths.lab_out, host)
+
+        with patch("gochu.tools.sandbox_run", return_value=_fake_run()):
+            out = self.tools.dispatch("python_run", {"code": "print('x')"})
+        self.assertNotIn("error", out)
+        self.assertIn("out", out["lab_dirs_repaired"])
+        self.assertFalse(os.path.islink(self.paths.lab_out))
+        self.assertTrue(self.paths.lab_out.is_dir())
+        self.assertEqual(list(host.iterdir()), [])
+
+
+def _regular_files(root: Path):
+    for path in Path(root).rglob("*"):
+        if not path.is_symlink() and path.is_file():
+            yield path
+
+
+class SandboxTimeoutToolTests(ToolTestBase):
+    def test_timeout_is_clamped_to_configured_wall_limit(self):
+        limit = float(self.cfg.get("sandbox.wall_s"))
+        captured: dict[str, float] = {}
+
+        def fake(command, **kwargs):
+            captured["timeout_s"] = kwargs["timeout_s"]
+            return _fake_run()
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("python_run", {
+                "code": "print('x')", "timeout_s": 1_000_000_000})
+        self.assertNotIn("error", out)
+        self.assertEqual(captured["timeout_s"], limit)
+        self.assertEqual(out["timeout_s"], limit)
+
+    def test_non_positive_and_non_finite_timeouts_are_rejected(self):
+        for bad in (0, -1, "nan", "inf", "not-a-number"):
+            with self.subTest(timeout_s=bad):
+                with patch("gochu.tools.sandbox_run") as sandbox:
+                    out = self.tools.dispatch("python_run", {
+                        "code": "print('x')", "timeout_s": bad})
+                self.assertIn("error", out)
+                self.assertIn("timeout_s", out["error"])
+                sandbox.assert_not_called()
+
+    def test_shell_run_and_experiment_propose_clamp_timeout(self):
+        limit = float(self.cfg.get("sandbox.wall_s"))
+        with patch("gochu.tools.sandbox_run", return_value=_fake_run()):
+            out = self.tools.dispatch("shell_run", {
+                "code": "true", "timeout_s": 1e9})
+        self.assertEqual(out["timeout_s"], limit)
+
+        proposed = self.tools.dispatch("experiment_propose", {
+            "title": "timeout clamp", "code": "print('x')\n",
+            "timeout_s": 1e9})
+        self.assertNotIn("error", proposed)
+        frozen = self.paths.root / self.store.get_experiment(
+            proposed["experiment_id"])["frozen_dir"]
+        manifest = json.loads((frozen / "manifest.json").read_text())
+        self.assertEqual(manifest["timeout_s"], limit)
+
+
+class WorldObserveProvenanceToolTests(ToolTestBase):
+    def _observation(self, world: str = "web", action: str = "search"):
+        return SimpleNamespace(
+            world=world, action=action,
+            content="<<<UNTRUSTED EXTERNAL DATA>>>\nresult body",
+            features={"result_count": 1},
+            source="searxng:q=probe", trust="external",
+            action_params={"q": "probe"} if action == "search" else {},
+            requested_url="https://search.example/?q=probe",
+            final_url="https://search.example/?q=probe",
+            retrieved_at="2026-01-02T03:04:05+00:00", http_status=200,
+            content_type="application/json", raw_sha256="b" * 64,
+            provenance={"method": "GET", "engine": "searxng"},
+            sources=[{"rank": 1, "url": "https://example.org/a",
+                      "title": "Example", "snippet": "snippet",
+                      "engine": "searxng",
+                      "retrieved_at": "2026-01-02T03:04:05+00:00"}])
+
+    def _tools_for(self, world: str):
+        class Stub:
+            name = world
+            description = ""
+            trust = "external"
+
+            def __init__(self, observation):
+                self.observation = observation
+                self.heldout_seen = None
+
+            def actions(self):
+                return []
+
+            def observe(self, action, params=None, *, heldout=False):
+                self.heldout_seen = heldout
+                return self.observation
+
+        stub = Stub(self._observation(world))
+        return self.make_tools(registry=WorldRegistry({world: stub})), stub
+
+    def test_world_observe_web_keeps_full_provenance(self):
+        tools, stub = self._tools_for("web")
+        out = tools.dispatch("world_observe", {
+            "world": "web", "action": "search",
+            "params": {"q": "probe"}, "heldout": True})
+        self.assertNotIn("error", out)
+        self.assertEqual(out["requested_url"], "https://search.example/?q=probe")
+        self.assertEqual(out["final_url"], "https://search.example/?q=probe")
+        self.assertEqual(out["retrieved_at"], "2026-01-02T03:04:05+00:00")
+        self.assertEqual(out["http_status"], 200)
+        self.assertEqual(out["content_type"], "application/json")
+        self.assertEqual(out["raw_sha256"], "b" * 64)
+        self.assertTrue(out["content_is_untrusted_data"])
+        self.assertEqual(out["provenance"]["method"], "GET")
+        self.assertEqual(out["sources"][0]["url"], "https://example.org/a")
+        self.assertFalse(stub.heldout_seen)
+
+        row = self.store.get_observation(out["observation_id"])
+        self.assertEqual(row["requested_url"], "https://search.example/?q=probe")
+        self.assertEqual(row["raw_sha256"], "b" * 64)
+        self.assertEqual(row["is_heldout"], 0)
+        self.assertEqual(
+            self.store.list_observation_sources(out["observation_id"])[0]["url"],
+            "https://example.org/a")
+
+    def test_world_observe_discover_keeps_provenance(self):
+        tools, _stub = self._tools_for("discover")
+        out = tools.dispatch("world_observe", {
+            "world": "discover", "action": "random", "params": {}})
+        self.assertNotIn("error", out)
+        self.assertEqual(out["http_status"], 200)
+        self.assertEqual(out["content_sha256"], util.sha256_text(
+            "<<<UNTRUSTED EXTERNAL DATA>>>\nresult body"))
+
+
+class WriteBudgetCoverageToolTests(ToolTestBase):
+    def test_sandbox_run_charges_lab_writes(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 10_000
+
+        def fake(command, **kwargs):
+            (self.paths.lab / "generated.bin").write_bytes(b"x" * 200)
+            return _fake_run()
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("python_run", {"code": "print('x')"})
+        self.assertNotIn("error", out)
+        self.assertGreaterEqual(out["written_bytes"], 200)
+        self.assertGreaterEqual(self.tools.counters["written_bytes"], 200)
+
+    def test_sandbox_write_over_budget_is_surfaced(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 10
+
+        def fake(command, **kwargs):
+            (self.paths.lab / "big.bin").write_bytes(b"x" * 50)
+            return _fake_run()
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("python_run", {"code": "print('x')"})
+        self.assertIn("error", out)
+        self.assertIn("write budget exceeded", out["error"])
+
+    def test_theory_model_code_is_charged(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 10
+        out = self.tools.dispatch("research_theory", {
+            "statement": "charged theory", "model_code": "x = 1\n" * 20})
+        self.assertIn("error", out)
+        self.assertIn("write budget exceeded", out["error"])
+
+    def test_experiment_proposal_is_charged(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 10
+        out = self.tools.dispatch("experiment_propose", {
+            "title": "charged proposal", "code": "x = 1\n" * 20})
+        self.assertIn("error", out)
+        self.assertIn("write budget exceeded", out["error"])
+
+    def test_experiment_artifacts_are_charged(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 2_000
+        proposed = self.tools.dispatch("experiment_propose", {
+            "title": "charged artifacts", "code": "print('x')\n"})
+        self.assertNotIn("error", proposed)
+        eid = proposed["experiment_id"]
+        frozen = self.paths.root / self.store.get_experiment(eid)["frozen_dir"]
+
+        def fake(command, **kwargs):
+            (frozen / "huge.bin").write_bytes(b"x" * 5_000)
+            return _fake_run()
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
+        self.assertIn("error", out)
+        self.assertIn("write budget exceeded", out["error"])
+
+    def test_experiment_result_json_is_charged(self):
+        self.cfg.data["session"]["written_bytes_hard"] = 2_000
+        proposed = self.tools.dispatch("experiment_propose", {
+            "title": "charged metrics", "code": "print('x')\n"})
+        self.assertNotIn("error", proposed)
+        eid = proposed["experiment_id"]
+        frozen = self.paths.root / self.store.get_experiment(eid)["frozen_dir"]
+
+        def fake(command, **kwargs):
+            # result.json is metrics, not an artifact copy, but it is still
+            # model-produced output and must be charged.
+            (frozen / "result.json").write_text(
+                '{"mae": 0.1, "padding": "' + "x" * 5_000 + '"}')
+            return _fake_run()
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
+        self.assertIn("error", out)
+        self.assertIn("write budget exceeded", out["error"])
+
+
+class MockArtifactScopeToolTests(ToolTestBase):
+    def setUp(self):
+        super().setUp()
+        self.mock_session_id = self.store.create_session(
+            mode="mock", trigger="mock", config_json="{}",
+            model_meta_json="{}", budget_json="{}")
+        self.mock_tools = self.make_tools(session_id=self.mock_session_id)
+
+    def test_mock_artifacts_are_hidden_by_default(self):
+        mock_out = self.mock_tools.dispatch("fs_write", {
+            "path": "/lab/artifacts/mock_result.txt", "content": "mock\n"})
+        self.assertNotIn("error", mock_out)
+        self.assertTrue(mock_out["artifact_auto_registered"])
+
+        inventory = self.tools.dispatch("artifact_inventory", {})
+        self.assertNotIn("error", inventory)
+        registered = set(inventory["registered"])
+        unregistered = {item["path"] for item in inventory["unregistered"]}
+        self.assertNotIn("lab/artifacts/mock_result.txt", registered)
+        self.assertNotIn("lab/artifacts/mock_result.txt", unregistered)
+        self.assertFalse(inventory["include_mock"])
+
+        included = self.tools.dispatch("artifact_inventory", {"include_mock": True})
+        self.assertIn("lab/artifacts/mock_result.txt", included["registered"])
+        self.assertTrue(included["include_mock"])
+
+        listing = self.tools.dispatch("fs_list", {"path": "/lab/artifacts"})
+        names = {entry["name"] for entry in listing["entries"]}
+        self.assertNotIn("mock_result.txt", names)
+        with_mock = self.tools.dispatch(
+            "fs_list", {"path": "/lab/artifacts", "include_mock": True})
+        self.assertIn("mock_result.txt",
+                      {entry["name"] for entry in with_mock["entries"]})
+
+    def test_real_session_cannot_register_mock_artifact(self):
+        self.mock_tools.dispatch("fs_write", {
+            "path": "/lab/out/mock_notes.txt", "content": "mock notes\n"})
+        self.store.add_artifact(
+            session_id=self.mock_session_id, name="mock_notes.txt",
+            path="lab/out/mock_notes.txt", hash=None, size=10, kind="file")
+
+        out = self.tools.dispatch("artifact_register", {
+            "path": "/lab/out/mock_notes.txt"})
+        self.assertIn("error", out)
+        self.assertIn("mock", out["error"].lower())
+
+
+class HeldoutModelInputToolTests(ToolTestBase):
+    def test_world_observe_ignores_model_supplied_heldout(self):
+        class RecordingWorld:
+            name = "synthetic"
+            description = ""
+            trust = "harness"
+
+            def __init__(self):
+                self.heldout_seen = None
+
+            def actions(self):
+                return []
+
+            def observe(self, action, params=None, *, heldout=False):
+                self.heldout_seen = heldout
+                return Observation(
+                    world="synthetic", action=action, content="probe",
+                    features={"y1": 1.0}, source="harness", trust="harness",
+                    action_params=dict(params or {"x": 0.5}))
+
+        world = RecordingWorld()
+        tools = self.make_tools(registry=WorldRegistry({"synthetic": world}))
+        out = tools.dispatch("world_observe", {
+            "world": "synthetic", "action": "probe",
+            "params": {"x": 0.5}, "heldout": True})
+        self.assertNotIn("error", out)
+        self.assertFalse(world.heldout_seen)
+        row = self.store.get_observation(out["observation_id"])
+        self.assertEqual(row["is_heldout"], 0)
+
+    def test_theory_predictions_ignore_model_heldout(self):
+        out = self.tools.dispatch("research_theory", {
+            "statement": "heldout attempt",
+            "predictions": [{
+                "target": {"kind": "observation", "world": "synthetic",
+                           "action": "probe", "params": {"x": 0.5},
+                           "feature": "y1"},
+                "expected": {"kind": "numeric", "value": 1.0},
+                "is_heldout": True,
+            }]})
+        self.assertNotIn("error", out)
+        row = self.store.one("SELECT * FROM predictions WHERE id=?",
+                             (out["prediction_ids"][0],))
+        self.assertEqual(row["is_heldout"], 0)
+
+    def test_confirmatory_prediction_ignores_model_heldout(self):
+        out = self.tools.dispatch("experiment_propose", {
+            "title": "heldout confirmatory", "code": "print('x')\n",
+            "mode": "confirmatory",
+            "prediction": {
+                "target": {"kind": "experiment", "metric": "mae"},
+                "expected": {"kind": "numeric", "value": 0.1},
+                "is_heldout": True,
+            }})
+        self.assertNotIn("error", out)
+        row = self.store.one("SELECT * FROM predictions WHERE id=?",
+                             (out["prediction_id"],))
+        self.assertEqual(row["is_heldout"], 0)
 
 
 if __name__ == "__main__":
