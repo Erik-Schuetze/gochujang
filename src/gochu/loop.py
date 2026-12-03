@@ -20,6 +20,7 @@ from . import status as status_mod
 from . import util
 from .api.serialize import sanitize_public
 from .backend import BackendError, ChatResult
+from .db import SYNTHETIC_WORLDS, research_session_sql
 from .tools import SessionTools, tool_schemas
 
 
@@ -493,6 +494,18 @@ class SessionRunner:
         # discovery samples injected into a wander prompt.
         self.web_used = {"calls": 0, "downloads": 0, "bytes": 0}
 
+    def _research_session_scope(self, column: str = "session_id") -> str:
+        """Session predicate for brief/export continuity rows.
+
+        Mock and legacy-mock (``model_meta.kind='mock'``) sessions are always
+        hidden.  Synthetic-mode sessions are visible only to a synthetic-mode
+        session itself: an ordinary open brief must not inherit a calibration
+        transcript just because synthetic worlds are configured as visible.
+        """
+        return research_session_sql(
+            column, include_mock=False,
+            include_synthetic_sessions=self.mode == "synthetic")
+
     def _context_descriptor(self) -> dict[str, Any]:
         """Describe the effective context policy for later comparison."""
         if self.mode == "wander":
@@ -645,15 +658,14 @@ class SessionRunner:
 
     def _brief_observation_rows(self,
                                 limit: int = BRIEF_OBSERVATIONS_SCAN) -> list[dict[str, Any]]:
-        """Recent non-held-out, non-mock observations for the ordinary brief.
+        """Recent non-held-out research-scope observations for the brief.
 
-        Includes `source` so compaction can cap per world/source; mirrors the
-        exclusions used by Store.recent_observations without depending on any
-        new db.py signature.
+        Uses the shared research session predicate so trigger=mock and legacy
+        ``model_meta.kind='mock'`` rows never enter an ordinary brief, and
+        synthetic-mode sessions stay in their own context.  Includes `source`
+        so compaction can cap per world/source.
         """
-        clauses = ["is_heldout=0",
-                   "(session_id IS NULL OR session_id NOT IN "
-                   "(SELECT id FROM sessions WHERE trigger='mock'))"]
+        clauses = ["is_heldout=0", self._research_session_scope()]
         params: list[Any] = []
         if self.session_id:
             clauses.append("(session_id IS NULL OR session_id != ?)")
@@ -668,29 +680,32 @@ class SessionRunner:
             + " ORDER BY created_at DESC, rowid DESC LIMIT ?", tuple(params))
 
     def _brief(self) -> str:
-        # Scripted plumbing runs must not enter the research continuity surface.
-        not_mock = ("(session_id IS NULL OR session_id NOT IN "
-                    "(SELECT id FROM sessions WHERE trigger='mock'))")
-        episodes = self.store.recent_episodes(5, exclude_mock=True)
+        # Scripted plumbing runs and synthetic-mode transcripts must not enter
+        # an ordinary research continuity surface.  Each record type uses the
+        # shared research session predicate rather than a trigger-only check.
+        scope = self._research_session_scope()
+        episodes = self.store.all(
+            "SELECT e.* FROM episodes e WHERE "
+            + self._research_session_scope("e.session_id") +
+            " ORDER BY e.created_at DESC, e.rowid DESC LIMIT 5")
         open_q = self.store.all(
             "SELECT id,text,kind,status FROM questions WHERE status IN ('open','parked') "
-            f"AND {not_mock} ORDER BY created_at DESC, rowid DESC LIMIT 10")
+            f"AND {scope} ORDER BY created_at DESC, rowid DESC LIMIT 10")
         theories = self.store.all(
             "SELECT id,statement,version,confidence FROM theories WHERE "
-            f"{not_mock} ORDER BY created_at DESC, rowid DESC LIMIT 4")
+            f"{scope} ORDER BY created_at DESC, rowid DESC LIMIT 4")
         unresolved = self.store.all(
             "SELECT id,theory_id,expected_json FROM predictions WHERE resolved=0 "
-            f"AND {not_mock} ORDER BY created_at DESC, rowid DESC LIMIT 5")
+            f"AND {scope} ORDER BY created_at DESC, rowid DESC LIMIT 5")
         notes = self.store.all(
             "SELECT id,text FROM notes WHERE "
-            f"{not_mock} ORDER BY created_at DESC, rowid DESC LIMIT 4")
-        if self._include_synthetic:
-            has_observations = self.store.one(
-                "SELECT 1 AS present FROM observations LIMIT 1") is not None
-        else:
-            has_observations = self.store.one(
-                "SELECT 1 AS present FROM observations WHERE world != 'synthetic' "
-                "LIMIT 1") is not None
+            f"{scope} ORDER BY created_at DESC, rowid DESC LIMIT 4")
+        observation_scope = self._research_session_scope()
+        if not self._include_synthetic:
+            observation_scope += " AND world != 'synthetic'"
+        has_observations = self.store.one(
+            "SELECT 1 AS present FROM observations WHERE " + observation_scope +
+            " LIMIT 1") is not None
         parts: list[str] = ["# Restored state"]
         if (not episodes and not open_q and not theories and not notes
                 and not has_observations):
@@ -741,7 +756,8 @@ class SessionRunner:
                 parts.append(f"- `{a['id']}` {a['kind']}: {a['path']} ({a['name']})")
         activity = [
             row for row in self.store.recent_activity(
-                3, exclude_session=self.session_id)
+                3, exclude_session=self.session_id,
+                include_synthetic_sessions=self.mode == "synthetic")
             if self._include_synthetic or row.get("world") != "synthetic"]
         if activity:
             parts.append("\n## Recent observation counts (diagnostic, not a target)")
@@ -863,10 +879,10 @@ class SessionRunner:
         that is where long, malformed tool arguments come from.  Held-out probes
         and mock plumbing runs are excluded.
         """
-        rows = [
-            row for row in self.store.recent_observations(
-                200, exclude_heldout=True, exclude_session=None, exclude_mock=True)
-            if self._include_synthetic or row.get("world") != "synthetic"]
+        rows = self.store.recent_observations(
+            200, exclude_heldout=True, exclude_session=None, exclude_mock=True,
+            exclude_worlds=() if self._include_synthetic else SYNTHETIC_WORLDS,
+            include_synthetic_sessions=self.mode == "synthetic")
         if not rows:
             return None
         records = []

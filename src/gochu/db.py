@@ -458,20 +458,6 @@ def research_session_sql(column: str = "session_id", *,
             "(SELECT id FROM sessions WHERE " + " OR ".join(excluded) + "))")
 
 
-def real_session_sql(column: str = "session_id", *,
-                     include_mock: bool = False) -> str:
-    """Backwards-compatible alias for the research session predicate.
-
-    ``include_mock=True`` preserves the historical "raw" meaning and returns
-    ``1=1`` (it restores legacy mock and synthetic-mode sessions too).  New
-    code should call :func:`research_session_sql` with explicit flags so the
-    synthetic-session choice is visible at the call site.
-    """
-    return research_session_sql(
-        column, include_mock=include_mock,
-        include_synthetic_sessions=include_mock)
-
-
 def _domain_of(value: str | None) -> str:
     """Return a normalised host for URL-like strings, else an empty string."""
     if not value:
@@ -1853,10 +1839,6 @@ class Store:
             )
 
     # ------------------------------------------------------------------ stats
-    def _real_session_condition(self, column: str, include_mock: bool) -> str:
-        """SQL predicate for research-scope rows (kept for compatibility)."""
-        return research_session_sql(column, include_mock=include_mock)
-
     def stats(self, *, include_mock: bool = False, include_synthetic: bool = False,
               raw: bool = False) -> dict[str, Any]:
         """Counts for the research surface.

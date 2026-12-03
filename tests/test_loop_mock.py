@@ -29,6 +29,20 @@ from gochu.tools import SessionTools
 from gochu.worlds import DiscoveryWorld, Observation, build_registry
 
 
+class ResearchScriptedBackend(MockBackend):
+    """Scripted backend whose recorded provenance is research, not mock.
+
+    The continuity tests exercise ordinary research sessions; the scripted
+    transport must not make them look like mock plumbing sessions, which the
+    shared research predicate legitimately excludes from briefs.
+    """
+
+    def describe(self):
+        meta = super().describe()
+        meta["kind"] = "test"
+        return meta
+
+
 class MockLoopTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -43,7 +57,7 @@ class MockLoopTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _run(self):
-        backend = MockBackend(demo_responses())
+        backend = ResearchScriptedBackend(demo_responses())
         runner = SessionRunner(paths=self.paths, cfg=self.cfg, store=self.store,
                                backend=backend, registry=self.registry,
                                mode="open", trigger="test")
@@ -880,6 +894,72 @@ class SyntheticDemotionTests(unittest.TestCase):
         synth_status = json.loads(self.paths.status_json.read_text())
         self.assertTrue(synth_status["research_scope"]["include_synthetic"])
         self.assertEqual(synth_status["counts"]["observations"], 2)
+
+    def test_legacy_mock_session_does_not_leak_into_open_brief_or_export(self):
+        legacy = self.store.create_session(
+            mode="open", trigger="test", config_json="{}",
+            model_meta_json=json.dumps({"kind": "mock", "model": "scripted"}),
+            budget_json="{}")
+        self.store.add_observation(
+            session_id=legacy, world="local", action="observe",
+            action_json={}, content="legacy mock field note", features={},
+            source="test", trust="harness")
+        self.store.add_question(session_id=legacy,
+                                text="legacy mock question about probes")
+        self.store.add_note(session_id=legacy, text="legacy mock note text")
+        self.store.add_episode(session_id=legacy, title="Legacy mock episode",
+                               summary="scripted provenance, not research")
+
+        runner, backend = self._runner(mode="open")
+        runner.run()
+        brief = backend.calls[0]["messages"][1]["content"]
+        self.assertNotIn("legacy mock field note", brief)
+        self.assertNotIn("legacy mock question", brief)
+        self.assertNotIn("legacy mock note", brief)
+        self.assertNotIn("Legacy mock episode", brief)
+        export_path = self.paths.lab_in / "observations.json"
+        if export_path.exists():
+            export = json.loads(export_path.read_text())
+            self.assertNotIn("legacy mock field note",
+                             [row["content"] for row in export["observations"]])
+
+    def test_synthetic_mode_session_does_not_leak_into_open_brief_or_export(self):
+        synth_session = self.store.create_session(
+            mode="synthetic", trigger="test", config_json="{}",
+            model_meta_json="{}", budget_json="{}")
+        self.store.add_observation(
+            session_id=synth_session, world="local", action="observe",
+            action_json={}, content="synthetic-session local evidence",
+            features={}, source="test", trust="harness")
+        self.store.add_question(session_id=synth_session,
+                                text="synthetic-session question")
+        self.store.add_note(session_id=synth_session,
+                            text="synthetic-session note")
+        self.store.add_episode(session_id=synth_session,
+                               title="Synthetic session episode",
+                               summary="calibration transcript")
+
+        runner, backend = self._runner(mode="open")
+        runner.run()
+        brief = backend.calls[0]["messages"][1]["content"]
+        self.assertNotIn("synthetic-session local evidence", brief)
+        self.assertNotIn("synthetic-session question", brief)
+        self.assertNotIn("synthetic-session note", brief)
+        self.assertNotIn("Synthetic session episode", brief)
+        export_path = self.paths.lab_in / "observations.json"
+        if export_path.exists():
+            export = json.loads(export_path.read_text())
+            self.assertNotIn("synthetic-session local evidence",
+                             [row["content"] for row in export["observations"]])
+
+        # The synthetic-mode session's own context may include its peers.
+        runner2, backend2 = self._runner(mode="synthetic")
+        runner2.run()
+        brief2 = backend2.calls[0]["messages"][1]["content"]
+        self.assertIn("synthetic-session local evidence", brief2)
+        self.assertIn("synthetic-session question", brief2)
+        self.assertIn("synthetic-session note", brief2)
+        self.assertIn("Synthetic session episode", brief2)
 
     def test_fallback_episode_omits_synthetic_in_open_mode(self):
         sid = self.store.create_session(

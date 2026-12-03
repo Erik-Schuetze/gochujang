@@ -16,7 +16,8 @@ from typing import Any, Iterable
 from urllib.parse import quote
 
 from .. import util
-from ..db import SCHEMA_VERSION, SYNTHETIC_WORLDS, _domain_of
+from ..db import (SCHEMA_VERSION, SYNTHETIC_WORLDS, _domain_of,
+                  _legacy_mock_sql, research_session_sql)
 from .serialize import SINGULAR, normalize_ts, serialize_row, truncate_label
 
 KEY_TABLES = (
@@ -49,45 +50,12 @@ _SESSION_PROVENANCE = (
 )
 PROVENANCE_VALUES = ("real", "mock", "calibration", "unknown")
 
-# A session is mock when its trigger is mock or (for older rows) its recorded
-# model metadata says kind=mock.  A synthetic/calibration session is recorded
-# with mode='synthetic'.  These two dimensions are deliberately separate so
-# include_mock and include_synthetic can restore one without the other.
-_MOCK_SESSION_SQL = (
-    "COALESCE(trigger,'') = 'mock' "
-    "OR COALESCE(model_meta_json,'') LIKE '%\"kind\":\"mock\"%' "
-    "OR COALESCE(model_meta_json,'') LIKE '%\"kind\": \"mock\"%'"
-)
+# Diagnostic-only predicates for the ``excluded`` counts block.  All
+# research-scoping decisions go through ``db.research_session_sql`` so the API
+# cannot drift from db/status.  ``_MOCK_SESSION_SQL`` stays a single source for
+# what the diagnostic labels "mock".
+_MOCK_SESSION_SQL = "COALESCE(trigger,'') = 'mock' OR " + _legacy_mock_sql()
 _SYNTHETIC_SESSION_SQL = "COALESCE(mode,'') = 'synthetic'"
-
-
-def _research_session_sql(column: str = "session_id", *,
-                          include_mock: bool = False,
-                          include_synthetic: bool = False) -> str:
-    """SQL predicate for the default research scope of API reads.
-
-    Rows tied to a mock session (``trigger='mock'`` or legacy
-    ``model_meta.kind='mock'``) and to a synthetic/calibration session
-    (``mode='synthetic'``) are excluded unless the matching include flag is
-    set.  ``column IS NULL`` stays in scope because harness-level rows are
-    real records.
-
-    This intentionally duplicates the intent of ``db.real_session_sql`` but
-    adds the legacy model-metadata mock marker and synthetic sessions.  It is
-    local to the API layer so it does not depend on unlanded db helpers; the
-    two predicates should be unified when the db stream lands
-    ``research_session_sql``.
-    """
-    excluded: list[str] = []
-    if not include_mock:
-        excluded.append(f"({_MOCK_SESSION_SQL})")
-    if not include_synthetic:
-        excluded.append(f"({_SYNTHETIC_SESSION_SQL})")
-    if not excluded:
-        return "1=1"
-    condition = " OR ".join(excluded)
-    return (f"({column} IS NULL OR {column} NOT IN "
-            f"(SELECT id FROM sessions WHERE {condition}))")
 
 
 def _synthetic_world_sql(column: str = "world") -> str:
@@ -392,8 +360,8 @@ class ReadStore:
             include_synthetic = (bool(_bool(params["include_synthetic"],
                                             "include_synthetic"))
                                  if "include_synthetic" in params else False)
-            clause = _research_session_sql(include_mock=include_mock,
-                                           include_synthetic=include_synthetic)
+            clause = research_session_sql(include_mock=include_mock,
+                                          include_synthetic_sessions=include_synthetic)
             if clause != "1=1":
                 clauses.append(clause)
 
@@ -403,8 +371,8 @@ class ReadStore:
             include_synthetic = (bool(_bool(params["include_synthetic"],
                                             "include_synthetic"))
                                  if "include_synthetic" in params else False)
-            clause = _research_session_sql(include_mock=include_mock,
-                                           include_synthetic=include_synthetic)
+            clause = research_session_sql(include_mock=include_mock,
+                                          include_synthetic_sessions=include_synthetic)
             if clause != "1=1":
                 clauses.append(
                     "experiment_id IN (SELECT id FROM experiments WHERE "
@@ -685,9 +653,9 @@ class ReadStore:
             include_synthetic = True
         tables = self.table_names()
         out: dict[str, Any] = {}
-        session_clause = _research_session_sql(
+        session_clause = research_session_sql(
             "id", include_mock=include_mock,
-            include_synthetic=include_synthetic)
+            include_synthetic_sessions=include_synthetic)
         session_where = "" if session_clause == "1=1" else f" WHERE {session_clause}"
         out["sessions"] = (int(self.scalar(
             f"SELECT COUNT(*) FROM sessions{session_where}") or 0)
@@ -695,8 +663,8 @@ class ReadStore:
         counted = ("steps", "observations", "questions", "theories", "predictions",
                    "revisions", "actions", "surprises", "experiments",
                    "experiment_runs", "episodes", "artifacts", "notes")
-        session_scope = _research_session_sql(
-            include_mock=include_mock, include_synthetic=include_synthetic)
+        session_scope = research_session_sql(
+            include_mock=include_mock, include_synthetic_sessions=include_synthetic)
         for table in counted:
             if table not in tables:
                 out[table] = None
@@ -722,9 +690,9 @@ class ReadStore:
         else:
             out["unresolved_predictions"] = None
         if "observation_sources" in tables and "observations" in tables:
-            condition = _research_session_sql(
+            condition = research_session_sql(
                 "o.session_id", include_mock=include_mock,
-                include_synthetic=include_synthetic)
+                include_synthetic_sessions=include_synthetic)
             params = []
             if not include_synthetic:
                 marks = ",".join("?" for _ in SYNTHETIC_WORLDS)
@@ -740,9 +708,9 @@ class ReadStore:
             out["question_events"] = int(self.scalar(
                 "SELECT COUNT(*) FROM question_events e JOIN questions q "
                 "ON q.id=e.question_id WHERE " +
-                _research_session_sql("q.session_id",
+                research_session_sql("q.session_id",
                                       include_mock=include_mock,
-                                      include_synthetic=include_synthetic)) or 0)
+                                      include_synthetic_sessions=include_synthetic)) or 0)
         elif "question_events" in tables:
             out["question_events"] = int(self.scalar(
                 "SELECT COUNT(*) FROM question_events") or 0)
@@ -780,8 +748,8 @@ class ReadStore:
         """
         clauses: list[str] = []
         params: list[Any] = []
-        scope = _research_session_sql(include_mock=include_mock,
-                                      include_synthetic=include_synthetic)
+        scope = research_session_sql(include_mock=include_mock,
+                                     include_synthetic_sessions=include_synthetic)
         if scope != "1=1":
             clauses.append(scope)
         if not include_synthetic:
@@ -842,40 +810,40 @@ class ReadStore:
     # ------------------------------------------------------------ aggregates
     def latest_session(self, *, include_mock: bool = False,
                        include_synthetic: bool = False) -> dict[str, Any] | None:
-        clause = _research_session_sql("id", include_mock=include_mock,
-                                       include_synthetic=include_synthetic)
+        clause = research_session_sql("id", include_mock=include_mock,
+                                      include_synthetic_sessions=include_synthetic)
         row = self.one(f"SELECT *, ({_SESSION_PROVENANCE}) AS provenance FROM sessions "
                        f"WHERE {clause} ORDER BY started_at DESC, id DESC LIMIT 1")
         return serialize_row("sessions", row) if row else None
 
     def latest_episode(self, *, include_mock: bool = False,
                        include_synthetic: bool = False) -> dict[str, Any] | None:
-        clause = _research_session_sql(include_mock=include_mock,
-                                       include_synthetic=include_synthetic)
+        clause = research_session_sql(include_mock=include_mock,
+                                      include_synthetic_sessions=include_synthetic)
         row = self.one("SELECT * FROM episodes WHERE " + clause +
                        " ORDER BY created_at DESC, id DESC LIMIT 1")
         return serialize_row("episodes", row) if row else None
 
     def latest_artifact(self, *, include_mock: bool = False,
                         include_synthetic: bool = False) -> dict[str, Any] | None:
-        clause = _research_session_sql(include_mock=include_mock,
-                                       include_synthetic=include_synthetic)
+        clause = research_session_sql(include_mock=include_mock,
+                                      include_synthetic_sessions=include_synthetic)
         row = self.one("SELECT * FROM artifacts WHERE " + clause +
                        " ORDER BY created_at DESC, id DESC LIMIT 1")
         return serialize_row("artifacts", row) if row else None
 
     def latest_surprise(self, *, include_mock: bool = False,
                         include_synthetic: bool = False) -> dict[str, Any] | None:
-        clause = _research_session_sql(include_mock=include_mock,
-                                       include_synthetic=include_synthetic)
+        clause = research_session_sql(include_mock=include_mock,
+                                      include_synthetic_sessions=include_synthetic)
         row = self.one("SELECT * FROM surprises WHERE " + clause +
                        " ORDER BY created_at DESC, id DESC LIMIT 1")
         return serialize_row("surprises", row) if row else None
 
     def latest_step(self, *, include_mock: bool = False,
                     include_synthetic: bool = False) -> dict[str, Any] | None:
-        clause = _research_session_sql(include_mock=include_mock,
-                                       include_synthetic=include_synthetic)
+        clause = research_session_sql(include_mock=include_mock,
+                                      include_synthetic_sessions=include_synthetic)
         row = self.one("SELECT * FROM steps WHERE " + clause +
                        " ORDER BY created_at DESC, id DESC LIMIT 1")
         return serialize_row("steps", row) if row else None
@@ -883,8 +851,8 @@ class ReadStore:
     def open_questions(self, limit: int = 20, *, include_mock: bool = False,
                        include_synthetic: bool = False
                        ) -> list[dict[str, Any]]:
-        clause = _research_session_sql(include_mock=include_mock,
-                                       include_synthetic=include_synthetic)
+        clause = research_session_sql(include_mock=include_mock,
+                                      include_synthetic_sessions=include_synthetic)
         rows = self.all("SELECT * FROM questions WHERE status IN ('open','parked') "
                         "AND " + clause +
                         " ORDER BY created_at DESC, id DESC LIMIT ?", (limit,))
@@ -894,8 +862,8 @@ class ReadStore:
                                include_mock: bool = False,
                                include_synthetic: bool = False
                                ) -> list[dict[str, Any]]:
-        clause = _research_session_sql(include_mock=include_mock,
-                                       include_synthetic=include_synthetic)
+        clause = research_session_sql(include_mock=include_mock,
+                                      include_synthetic_sessions=include_synthetic)
         rows = self.all("SELECT * FROM predictions WHERE resolved=0 AND " + clause +
                         " ORDER BY created_at DESC, id DESC LIMIT ?", (limit,))
         return [serialize_row("predictions", row) for row in rows]
@@ -903,8 +871,8 @@ class ReadStore:
     def active_question(self, *, include_mock: bool = False,
                         include_synthetic: bool = False
                         ) -> dict[str, Any] | None:
-        clause = _research_session_sql(include_mock=include_mock,
-                                       include_synthetic=include_synthetic)
+        clause = research_session_sql(include_mock=include_mock,
+                                      include_synthetic_sessions=include_synthetic)
         row = self.one("SELECT * FROM questions WHERE status='open' AND kind='formal' "
                        f"AND {clause} ORDER BY created_at DESC, id DESC LIMIT 1")
         if row is None:
@@ -914,16 +882,16 @@ class ReadStore:
 
     def latest_theory(self, *, include_mock: bool = False,
                       include_synthetic: bool = False) -> dict[str, Any] | None:
-        clause = _research_session_sql(include_mock=include_mock,
-                                       include_synthetic=include_synthetic)
+        clause = research_session_sql(include_mock=include_mock,
+                                      include_synthetic_sessions=include_synthetic)
         row = self.one("SELECT * FROM theories WHERE " + clause +
                        " ORDER BY created_at DESC, id DESC LIMIT 1")
         return serialize_row("theories", row) if row else None
 
     def latest_experiment(self, *, include_mock: bool = False,
                           include_synthetic: bool = False) -> dict[str, Any] | None:
-        clause = _research_session_sql(include_mock=include_mock,
-                                       include_synthetic=include_synthetic)
+        clause = research_session_sql(include_mock=include_mock,
+                                      include_synthetic_sessions=include_synthetic)
         row = self.one("SELECT * FROM experiments WHERE " + clause +
                        " ORDER BY created_at DESC, id DESC LIMIT 1")
         return serialize_row("experiments", row) if row else None
@@ -931,8 +899,8 @@ class ReadStore:
     def recent_activity(self, limit: int = 15, *, include_mock: bool = False,
                         include_synthetic: bool = False
                         ) -> list[dict[str, Any]]:
-        clause = _research_session_sql(include_mock=include_mock,
-                                       include_synthetic=include_synthetic)
+        clause = research_session_sql(include_mock=include_mock,
+                                      include_synthetic_sessions=include_synthetic)
         rows = self.all("SELECT id,session_id,n,phase,kind,status,created_at FROM steps "
                         "WHERE " + clause +
                         " ORDER BY created_at DESC, id DESC LIMIT ?", (limit,))
@@ -981,8 +949,8 @@ class ReadStore:
 
     def evidence_balance(self, *, include_mock: bool = False,
                          include_synthetic: bool = False) -> dict[str, int]:
-        clauses = [_research_session_sql(include_mock=include_mock,
-                                         include_synthetic=include_synthetic)]
+        clauses = [research_session_sql(include_mock=include_mock,
+                                        include_synthetic_sessions=include_synthetic)]
         params: list[Any] = []
         if not include_synthetic:
             marks = ",".join("?" for _ in SYNTHETIC_WORLDS)
@@ -1003,8 +971,8 @@ class ReadStore:
         Explicitly cited origin observations stay archival because they are
         the evidence named by the question itself.
         """
-        scope = _research_session_sql(include_mock=include_mock,
-                                      include_synthetic=include_synthetic)
+        scope = research_session_sql(include_mock=include_mock,
+                                     include_synthetic_sessions=include_synthetic)
         row = self.one("SELECT * FROM questions WHERE id=?", (question_id,))
         if row is None:
             return None
@@ -1132,9 +1100,9 @@ class ReadStore:
         include_synthetic = raw or (
             bool(_bool(params["include_synthetic"], "include_synthetic"))
             if "include_synthetic" in params else False)
-        scope = _research_session_sql("q.session_id",
+        scope = research_session_sql("q.session_id",
                                       include_mock=include_mock,
-                                      include_synthetic=include_synthetic)
+                                      include_synthetic_sessions=include_synthetic)
         if scope != "1=1":
             clauses.append(scope)
         values: list[Any] = []
@@ -1165,8 +1133,8 @@ class ReadStore:
         direction = page.order.upper()
 
         def scope_for(column: str) -> str:
-            clause = _research_session_sql(column, include_mock=include_mock,
-                                           include_synthetic=include_synthetic)
+            clause = research_session_sql(column, include_mock=include_mock,
+                                          include_synthetic_sessions=include_synthetic)
             return "" if clause == "1=1" else " AND " + clause
 
         rows = self.all(
@@ -1264,8 +1232,8 @@ class ReadStore:
             edge_keys.add(key)
             edges.append({"source": s, "target": t, "type": kind})
 
-        scope = _research_session_sql(include_mock=include_mock,
-                                      include_synthetic=include_synthetic)
+        scope = research_session_sql(include_mock=include_mock,
+                                     include_synthetic_sessions=include_synthetic)
         if session_id:
             # An explicit session_id is a deliberate (archival) selection, so
             # it bypasses the session-scope predicate but still honors the
@@ -1280,9 +1248,9 @@ class ReadStore:
                 sessions = fetch("sessions", SPECS["sessions"])
             else:
                 where, values = " WHERE " + scope, ()
-                session_scope = _research_session_sql(
+                session_scope = research_session_sql(
                     "id", include_mock=include_mock,
-                    include_synthetic=include_synthetic)
+                    include_synthetic_sessions=include_synthetic)
                 sessions = fetch("sessions", SPECS["sessions"],
                                  where=" WHERE " + session_scope)
             observation_where, observation_values = where, values
@@ -1435,8 +1403,8 @@ class ReadStore:
         if not match:
             return {"query": query, "terms": [], "items": []}
         per = max(2, min(limit, 100))
-        scope = _research_session_sql(include_mock=include_mock,
-                                      include_synthetic=include_synthetic)
+        scope = research_session_sql(include_mock=include_mock,
+                                     include_synthetic_sessions=include_synthetic)
         items: list[dict[str, Any]] = []
         for kind in selected:
             fts, id_column, base = self.FTS_TABLES[kind]
@@ -1499,8 +1467,8 @@ class ReadStore:
     def tool_counts(self, session_id: str | None = None, *,
                     include_mock: bool = False,
                     include_synthetic: bool = False) -> dict[str, int]:
-        scope = _research_session_sql(include_mock=include_mock,
-                                      include_synthetic=include_synthetic)
+        scope = research_session_sql(include_mock=include_mock,
+                                     include_synthetic_sessions=include_synthetic)
         scope_sql = "" if scope == "1=1" else " AND " + scope
         if session_id:
             rows = self.all("SELECT kind, COUNT(*) AS n FROM steps "
@@ -1513,8 +1481,8 @@ class ReadStore:
 
     def experiment_metrics(self, *, include_mock: bool = False,
                            include_synthetic: bool = False) -> dict[str, Any]:
-        scope = _research_session_sql(include_mock=include_mock,
-                                      include_synthetic=include_synthetic)
+        scope = research_session_sql(include_mock=include_mock,
+                                     include_synthetic_sessions=include_synthetic)
         where = ("" if scope == "1=1" else
                  " WHERE experiment_id IN (SELECT id FROM experiments WHERE "
                  + scope + ")")
@@ -1526,8 +1494,8 @@ class ReadStore:
 
     def memory_overview(self, *, include_mock: bool = False,
                         include_synthetic: bool = False) -> dict[str, Any]:
-        scope = _research_session_sql(include_mock=include_mock,
-                                      include_synthetic=include_synthetic)
+        scope = research_session_sql(include_mock=include_mock,
+                                     include_synthetic_sessions=include_synthetic)
         note_count = int(self.scalar(
             f"SELECT COUNT(*) FROM notes WHERE {scope}") or 0)
         retrieval_count = int(self.scalar(
