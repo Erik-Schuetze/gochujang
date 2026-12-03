@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -1192,6 +1193,210 @@ class WriteBudgetAuditToolTests(ToolTestBase):
         self.assertTrue(any(path.endswith("nested/dir/file.txt")
                             for path in snapshot))
         self.assertEqual(sum(sig[1] for sig in snapshot.values()), 5)
+
+
+class FileCountBudgetToolTests(ToolTestBase):
+    """Zero-byte files still consume inodes and must be budgeted/charged."""
+
+    @staticmethod
+    def _result() -> RunResult:
+        return RunResult(exit_code=0, stdout="", stderr="", wall_time=0.01,
+                         timed_out=False, truncated=False, argv=["python"])
+
+    def test_many_empty_files_trip_file_budget_and_block_writes(self):
+        self.cfg.data["session"]["max_files_hard"] = 50
+
+        def fake(command, **kwargs):
+            for i in range(200):
+                (self.paths.lab / f"empty_{i:03d}.txt").write_bytes(b"")
+            return self._result()
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("python_run", {"code": "print(1)"})
+
+        self.assertIn("error", out)
+        self.assertIn("files created against the 50-file limit", out["error"])
+        self.assertIn("150 files over", out["error"])
+        self.assertEqual(self.tools.counters["written_bytes"], 0,
+                         "zero-byte files must not be charged as bytes")
+        self.assertEqual(self.tools.counters["written_files"], 200)
+        self.assertEqual(self.tools.quota_excess_files, 150)
+        self.assertTrue(self.tools.quota_exceeded)
+        self.assertTrue((self.paths.lab / "empty_000.txt").exists(),
+                        "over-budget output is recorded, never deleted")
+
+        blocked = self.tools.dispatch("fs_write", {
+            "path": "/lab/after_files.txt", "content": "x"})
+        self.assertIn("write budget exceeded", blocked["error"])
+        self.assertFalse((self.paths.lab / "after_files.txt").exists())
+
+    def test_nested_empty_files_are_counted_and_normal_workloads_pass(self):
+        self.cfg.data["session"]["max_files_hard"] = 100
+
+        def fake(command, **kwargs):
+            for d in range(5):
+                p = self.paths.lab / f"nested{d}" / "deeper"
+                p.mkdir(parents=True, exist_ok=True)
+                for i in range(10):
+                    (p / f"empty{i}").write_bytes(b"")
+            return self._result()
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("python_run", {"code": "print(1)"})
+
+        self.assertNotIn("error", out)
+        self.assertEqual(self.tools.counters["written_files"], 50)
+        self.assertFalse(self.tools.quota_exceeded)
+        self.assertIsNone(self.tools.audit_failure)
+
+        wrote = self.tools.dispatch("fs_write", {
+            "path": "/lab/one_more.txt", "content": "x"})
+        self.assertNotIn("error", wrote)
+        self.assertEqual(wrote["session_written_files"], 51)
+
+    def test_fs_write_exact_file_budget_is_accepted_then_exhausts(self):
+        self.cfg.data["session"]["max_files_hard"] = 2
+        first = self.tools.dispatch("fs_write", {
+            "path": "/lab/first.txt", "content": "a"})
+        second = self.tools.dispatch("fs_write", {
+            "path": "/lab/second.txt", "content": "b"})
+        self.assertNotIn("error", first)
+        self.assertNotIn("error", second)
+        self.assertEqual(self.tools.counters["written_files"], 2)
+        self.assertTrue(self.tools.quota_exceeded,
+                        "reaching the file cap exactly must exhaust the session")
+        self.assertEqual(self.tools.quota_excess_files, 0)
+
+        blocked = self.tools.dispatch("fs_write", {
+            "path": "/lab/third.txt", "content": "c"})
+        self.assertIn("write budget exceeded", blocked["error"])
+        self.assertFalse((self.paths.lab / "third.txt").exists())
+
+    def test_experiment_with_too_many_new_files_is_refused_before_any_write(self):
+        self.cfg.data["session"]["max_files_hard"] = 1
+        out = self.tools.dispatch("experiment_propose", {
+            "title": "file heavy", "code": "print(1)\n"})
+        self.assertIn("file-count budget exceeded", out["error"])
+        self.assertEqual(self.store.all("SELECT id FROM experiments"), [])
+        lab_experiments = self.paths.lab / "experiments"
+        self.assertFalse(
+            lab_experiments.exists() and any(lab_experiments.iterdir()),
+            "pre-flight refusal must not leave orphan lab or frozen files")
+        frozen = self.paths.root / "state" / "experiments"
+        self.assertFalse(frozen.exists() and any(frozen.iterdir()))
+
+    def test_experiment_exact_file_fill_records_a_coherent_row(self):
+        self.cfg.data["session"]["max_files_hard"] = 2
+        out = self.tools.dispatch("experiment_propose", {
+            "title": "exact files", "code": "print(1)\n"})
+        self.assertNotIn("error", out)
+        exp = self.store.get_experiment(out["experiment_id"])
+        self.assertIsNotNone(exp, "exact-fill proposal must record its row")
+        self.assertEqual(self.tools.counters["written_files"], 2)
+        self.assertTrue(self.tools.quota_exceeded)
+        self.assertEqual(self.tools.quota_excess_files, 0)
+        self.assertTrue((self.paths.root / out["lab_copy"] / "run.py").exists())
+
+    def test_theory_exact_byte_fill_records_model_path(self):
+        code = "x = 1\n"
+        self.cfg.data["session"]["written_bytes_hard"] = len(code.encode())
+        out = self.tools.dispatch("research_theory", {
+            "statement": "exact fill", "model_code": code})
+        self.assertNotIn("error", out)
+        self.assertEqual(out["model_path"], f"lab/theories/{out['theory_id']}/model.py")
+        theory = self.store.get_theory(out["theory_id"])
+        self.assertEqual(theory["model_path"], out["model_path"],
+                         "exact-fill theory must not leave model_path=null")
+        self.assertTrue((self.paths.root / out["model_path"]).exists())
+        self.assertTrue(self.tools.quota_exceeded)
+        self.assertEqual(self.tools.quota_excess_bytes, 0)
+
+    def test_theory_over_budget_is_refused_before_model_file_write(self):
+        code = "y" * 50
+        self.cfg.data["session"]["written_bytes_hard"] = len(code) - 1
+        out = self.tools.dispatch("research_theory", {
+            "statement": "too big", "model_code": code})
+        self.assertIn("write budget exceeded", out["error"])
+        self.assertFalse(list((self.paths.lab / "theories").rglob("model.py")))
+
+    def test_budget_state_is_private_and_restores_file_count(self):
+        self.cfg.data["session"]["max_files_hard"] = 100
+
+        def fake(command, **kwargs):
+            (self.paths.lab / "state_a").write_bytes(b"")
+            (self.paths.lab / "state_b").write_bytes(b"")
+            return self._result()
+
+        with patch("gochu.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("python_run", {"code": "print(1)"})
+        self.assertNotIn("error", out)
+
+        path = self.tools._budget_state_path()
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600,
+                         "durable budget state must not be world-readable")
+        fresh = self.make_tools()
+        self.assertEqual(fresh.counters["written_files"], 2,
+                         "a fresh process must restore the file count")
+        self.assertFalse(fresh.quota_exceeded)
+
+    def test_unwritable_state_dir_fails_closed_at_construction(self):
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses directory permissions")
+        state_dir = self.tools._budget_state_path().parent
+        state_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(state_dir, 0o500)
+
+        def _restore_state_mode() -> None:
+            try:
+                os.chmod(state_dir, 0o700)
+            except OSError:
+                pass
+
+        self.addCleanup(_restore_state_mode)
+
+        fresh = self.make_tools()
+        self.assertIsNotNone(fresh.persistence_failure)
+        self.assertTrue(fresh.quota_exceeded)
+        blocked = fresh.dispatch("fs_write", {
+            "path": "/lab/unwritable_state.txt", "content": "x"})
+        self.assertIn("failed closed", blocked["error"])
+        self.assertFalse((self.paths.lab / "unwritable_state.txt").exists())
+
+    def test_corrupt_budget_state_fails_closed_instead_of_zero_usage(self):
+        path = self.tools._budget_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{not valid json", encoding="utf-8")
+
+        fresh = self.make_tools()
+        self.assertIsNotNone(fresh.persistence_failure)
+        self.assertIn("corrupt", fresh.persistence_failure)
+        self.assertTrue(fresh.quota_exceeded)
+        blocked = fresh.dispatch("fs_write", {
+            "path": "/lab/corrupt_state.txt", "content": "x"})
+        self.assertIn("failed closed", blocked["error"])
+        self.assertFalse((self.paths.lab / "corrupt_state.txt").exists())
+
+    def test_persist_failure_blocks_write_before_data_is_written(self):
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses directory permissions")
+        state_dir = self.tools._budget_state_path().parent
+        state_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(state_dir, 0o500)
+
+        def _restore_state_mode() -> None:
+            try:
+                os.chmod(state_dir, 0o700)
+            except OSError:
+                pass
+
+        self.addCleanup(_restore_state_mode)
+
+        out = self.tools.dispatch("fs_write", {
+            "path": "/lab/persist_blocked.txt", "content": "x"})
+        self.assertIn("failed closed", out["error"])
+        self.assertIsNotNone(self.tools.persistence_failure)
+        self.assertFalse((self.paths.lab / "persist_blocked.txt").exists(),
+                         "the write must be refused before any data lands")
 
 
 class MockArtifactScopeToolTests(ToolTestBase):

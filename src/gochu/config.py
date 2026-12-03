@@ -79,6 +79,10 @@ DEFAULTS: dict[str, Any] = {
         "tasks": 64,
         "fsize_mib": 50,
         "dir_mib": 200,
+        # New regular files (including zero-byte) per sandbox run.  0 disables
+        # the static limit; the tool layer still passes the session's remaining
+        # file budget dynamically.
+        "max_files": 0,
         "output_bytes": 10 * 1024 * 1024,
         "python": "/usr/bin/python3",
     },
@@ -141,6 +145,9 @@ DEFAULTS: dict[str, Any] = {
         "context_budget_tokens": 20000,
         "tool_output_bytes": 8192,
         "max_model_turns": 10,
+        # Per-session ceiling on new lab files (including zero-byte files).
+        # Backward-compatible: older configs inherit this portable default.
+        "max_files_hard": 5000,
         "initial_prompt": (
             "You have a lab, a local model, memory, and tools. There is no assigned "
             "topic. Observe what is there, follow an interest, build something small, "

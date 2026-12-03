@@ -36,6 +36,13 @@ DURABLE_ARTIFACT_DIRS: tuple[str, ...] = ("artifacts",)
 # overrides it without requiring a schema change.
 DEFAULT_WRITTEN_BYTES_BUDGET = 32 * 1024 * 1024
 
+# Backward-compatible per-session cap on the number of regular files created
+# under the lab (including zero-byte files).  A byte budget alone does not
+# bound inode use or the cost of repeated accounting scans: 20,000 empty files
+# cost nothing in bytes but still exhaust a filesystem.  Older configs get
+# this portable default; ``session.max_files_hard`` overrides it.
+DEFAULT_MAX_FILES_BUDGET = 5000
+
 
 class ToolError(ValueError):
     pass
@@ -640,7 +647,8 @@ class SessionTools:
         self.registry = registry
         self.session_id = session_id
         self.budgets = budgets
-        self.counters = {"tool_calls": 0, "experiments": 0, "written_bytes": 0}
+        self.counters = {"tool_calls": 0, "experiments": 0,
+                         "written_bytes": 0, "written_files": 0}
         self.finished = False
         self.finish_reason = ""
         self.checkpointed = False
@@ -652,15 +660,21 @@ class SessionTools:
         # outputs already produced are kept (never silently deleted).
         self.quota_exceeded = False
         self.quota_excess_bytes = 0
+        self.quota_excess_files = 0
         # Set when a lab scan could not account for everything (unreadable
         # directory / special file).  This is a fail-closed state: it also sets
         # ``quota_exceeded`` so every write path is rejected and the condition
         # is reported instead of silently treating unreadable bytes as zero.
         self.audit_failure: str | None = None
+        # Set when durable budget state cannot be read or written.  Accounting
+        # that cannot be recorded is not allowed to fail open: the session is
+        # treated as exhausted and further writes are refused.
+        self.persistence_failure: str | None = None
         # Durable session-scoped copy of the above.  A failure path still
         # leaves the exhausted/audit state behind (and a later SessionTools
         # instance for the same session cannot spend the budget again).
         self._restore_budget_state()
+        self._verify_budget_state_writable()
 
     # ------------------------------------------------------- budget state io
     def _budget_state_path(self) -> Path:
@@ -670,11 +684,26 @@ class SessionTools:
         return self.paths.state / "session_budget" / f"{safe}.json"
 
     def _restore_budget_state(self) -> None:
+        path = self._budget_state_path()
         try:
-            state = util.loads(self._budget_state_path().read_text("utf-8"), {})
-        except (OSError, ValueError):
+            text = path.read_text("utf-8")
+        except FileNotFoundError:
             return
+        except OSError as exc:
+            # A state file we cannot read may record usage we would otherwise
+            # treat as zero.  Restoring nothing must not mean "fresh budget".
+            self.persistence_failure = (
+                f"cannot read session budget state at {os.fspath(path)!r}: "
+                f"{exc}")
+            self.quota_exceeded = True
+            return
+        state = util.loads(text, None)
         if not isinstance(state, dict):
+            # Corruption is never interpreted as zero usage.
+            self.persistence_failure = (
+                f"session budget state at {os.fspath(path)!r} is corrupt; "
+                "refusing to treat it as zero usage")
+            self.quota_exceeded = True
             return
         try:
             written = max(0, int(state.get("written_bytes", 0)))
@@ -682,6 +711,12 @@ class SessionTools:
             written = 0
         self.counters["written_bytes"] = max(
             int(self.counters.get("written_bytes", 0)), written)
+        try:
+            files = max(0, int(state.get("written_files", 0)))
+        except (TypeError, ValueError):
+            files = 0
+        self.counters["written_files"] = max(
+            int(self.counters.get("written_files", 0)), files)
         if bool(state.get("quota_exceeded")):
             self.quota_exceeded = True
         try:
@@ -690,36 +725,135 @@ class SessionTools:
                 int(state.get("quota_excess_bytes", 0)))
         except (TypeError, ValueError):
             pass
+        try:
+            self.quota_excess_files = max(
+                self.quota_excess_files,
+                int(state.get("quota_excess_files", 0)))
+        except (TypeError, ValueError):
+            pass
         failure = state.get("audit_failure")
         if isinstance(failure, str) and failure:
             self.audit_failure = failure
             self.quota_exceeded = True
+        persistence = state.get("persistence_failure")
+        if isinstance(persistence, str) and persistence:
+            self.persistence_failure = persistence
+            self.quota_exceeded = True
 
-    def _persist_budget_state(self) -> None:
-        """Atomically persist quota/audit state under harness-owned state/."""
+    def _persistence_error(self) -> ToolError:
+        return ToolError(
+            "session budget accounting failed closed: "
+            f"{self.persistence_failure or 'durable state is unavailable'}. "
+            "Further file writes, artifacts and sandbox runs are disabled for "
+            "this session because its usage cannot be recorded durably.")
+
+    def _persist_budget_state(self, *, strict: bool = False) -> None:
+        """Atomically persist quota/audit state under harness-owned state/.
+
+        Uses ``O_EXCL|O_NOFOLLOW`` (0600) for a unique temp file, fsyncs the
+        file and directory, then renames it into place.  An unwritable state
+        path fails closed: ``persistence_failure`` and ``quota_exceeded`` are
+        set so the session cannot spend budget it could not record.  With
+        ``strict`` the failure is raised immediately (used *before* a write so
+        nothing is persisted); post-hoc accounting uses ``strict=False`` so it
+        never masks the original run error.
+        """
+        if self.persistence_failure:
+            if strict:
+                raise self._persistence_error()
+            return
         path = self._budget_state_path()
         payload = util.dumps({
             "written_bytes": int(self.counters.get("written_bytes", 0)),
+            "written_files": int(self.counters.get("written_files", 0)),
             "budget": self.written_bytes_budget(),
+            "file_budget": self.written_files_budget(),
             "quota_exceeded": bool(self.quota_exceeded),
             "quota_excess_bytes": int(self.quota_excess_bytes),
+            "quota_excess_files": int(self.quota_excess_files),
             "audit_failure": self.audit_failure,
+            "persistence_failure": self.persistence_failure,
         })
         tmp: Path | None = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-            with open(tmp, "w", encoding="utf-8") as handle:
+            tmp = path.with_name(
+                f".{path.name}.tmp.{os.getpid()}.{util.new_id('B')}")
+            fd = os.open(
+                os.fspath(tmp),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
+                0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, path)
-        except OSError:  # accounting state is advisory persistence only
+            tmp = None
+            # Persist the rename itself, not just the file contents.  The
+            # directory fsync is best-effort: it is unavailable on some
+            # platforms, and the file contents are already durable.
+            try:
+                dir_fd = os.open(os.fspath(path.parent),
+                                 os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            except OSError:
+                dir_fd = -1
+            if dir_fd >= 0:
+                try:
+                    os.fsync(dir_fd)
+                except OSError:
+                    pass
+                finally:
+                    os.close(dir_fd)
+        except OSError as exc:
+            self.persistence_failure = (
+                f"cannot persist session budget state at {os.fspath(path)!r}: "
+                f"{exc}")
+            self.quota_exceeded = True
             if tmp is not None:
                 try:
                     os.unlink(tmp)
                 except OSError:
                     pass
+            if strict:
+                raise self._persistence_error() from exc
+
+    def _verify_budget_state_writable(self) -> None:
+        """Probe the durable state directory so a fresh process cannot fail open.
+
+        An unreadable/unwritable state directory is indistinguishable at
+        restore time from a genuinely fresh session: both restore zero usage.
+        A construction-time atomic probe makes the difference explicit and puts
+        the session into its fail-closed state before any write is allowed.
+        """
+        if self.persistence_failure:
+            return
+        path = self._budget_state_path()
+        probe: Path | None = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            probe = path.with_name(
+                f".{path.name}.probe.{os.getpid()}.{util.new_id('P')}")
+            fd = os.open(
+                os.fspath(probe),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
+                0o600)
+            try:
+                os.write(fd, b"probe")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.unlink(probe)
+            probe = None
+        except OSError as exc:
+            if probe is not None:
+                try:
+                    os.unlink(probe)
+                except OSError:
+                    pass
+            self.persistence_failure = (
+                "session budget state directory is not writable at "
+                f"{os.fspath(path.parent)!r}: {exc}")
+            self.quota_exceeded = True
 
     # ----------------------------------------------------------- bookkeeping
     def _current_step_id(self) -> int | None:
@@ -752,6 +886,17 @@ class SessionTools:
             return DEFAULT_WRITTEN_BYTES_BUDGET
         return max(0, value)
 
+    def written_files_budget(self) -> int:
+        """Per-session cap on new lab files, with a backward-compatible lookup."""
+        raw = self.cfg.get("session.max_files_hard", None)
+        if raw is None:
+            return DEFAULT_MAX_FILES_BUDGET
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return DEFAULT_MAX_FILES_BUDGET
+        return max(0, value)
+
     def remaining_write_budget(self) -> int:
         """Bytes this session may still write before its hard cap is reached.
 
@@ -763,21 +908,42 @@ class SessionTools:
         return max(0, self.written_bytes_budget()
                    - int(self.counters.get("written_bytes", 0)))
 
+    def remaining_file_budget(self) -> int:
+        """New files this session may still create before its cap is reached."""
+        if self.quota_exceeded:
+            return 0
+        return max(0, self.written_files_budget()
+                   - int(self.counters.get("written_files", 0)))
+
     def _quota_exceeded_error(self) -> ToolError:
-        budget = self.written_bytes_budget()
+        byte_budget = self.written_bytes_budget()
         used = int(self.counters.get("written_bytes", 0))
-        excess = max(0, used - budget)
+        byte_excess = max(0, used - byte_budget)
+        file_budget = self.written_files_budget()
+        files_used = int(self.counters.get("written_files", 0))
+        file_excess = max(0, files_used - file_budget)
+        parts = [f"{used} bytes written against the {byte_budget}-byte limit"]
+        if byte_excess:
+            parts.append(f"{byte_excess} bytes over")
+        parts.append(
+            f"{files_used} files created against the {file_budget}-file limit")
+        if file_excess:
+            parts.append(f"{file_excess} files over")
         detail = ""
         if self.audit_failure:
-            detail = (" Disk accounting also failed closed: "
-                      f"{self.audit_failure} Unreadable directories and "
-                      "special files are never treated as zero usage.")
+            detail += (" Disk accounting also failed closed: "
+                       f"{self.audit_failure} Unreadable directories and "
+                       "special files are never treated as zero usage.")
+        if self.persistence_failure:
+            detail += (" Durable budget state also failed closed: "
+                       f"{self.persistence_failure} Usage that cannot be "
+                       "recorded is never treated as zero.")
         return ToolError(
-            f"session write budget exceeded: {used} bytes written against the "
-            f"{budget}-byte limit ({excess} bytes over). The excess was recorded, "
-            "not deleted, but further file writes, artifacts and sandbox runs "
-            "are disabled for this session. Record a pointer to the existing "
-            "outputs instead of writing more data." + detail)
+            "session write budget exceeded: " + ", ".join(parts)
+            + ". The excess was recorded, not deleted, but further file "
+            "writes, artifacts and sandbox runs are disabled for this session. "
+            "Record a pointer to the existing outputs instead of writing more "
+            "data." + detail)
 
     def _mark_audit_failure(self, exc: BaseException | str) -> None:
         """Fail closed because lab accounting is not trustworthy.
@@ -795,24 +961,32 @@ class SessionTools:
     def _reject_if_quota_exceeded(self) -> None:
         # Equality is exhaustion: a session that has written exactly the hard
         # cap has no headroom left, so every write path must already be closed.
+        if self.persistence_failure:
+            raise self._persistence_error()
+        bytes_used = int(self.counters.get("written_bytes", 0))
+        files_used = int(self.counters.get("written_files", 0))
         if (self.quota_exceeded
-                or int(self.counters.get("written_bytes", 0))
-                >= self.written_bytes_budget()):
+                or bytes_used >= self.written_bytes_budget()
+                or files_used >= self.written_files_budget()):
             if not self.quota_exceeded:
                 self.quota_exceeded = True
                 self.quota_excess_bytes = max(
                     self.quota_excess_bytes,
-                    int(self.counters.get("written_bytes", 0))
-                    - self.written_bytes_budget())
+                    bytes_used - self.written_bytes_budget())
+                self.quota_excess_files = max(
+                    self.quota_excess_files,
+                    files_used - self.written_files_budget())
                 self._persist_budget_state()
             raise self._quota_exceeded_error()
 
-    def _check_write_headroom(self, n: int) -> int:
+    def _check_write_headroom(self, n: int, *, new_files: int = 0) -> int:
         """Reject a planned *new* write before any bytes are persisted.
 
         Used where the size of a lab write is known up front (model code,
         protocol text).  It is advisory: the post-hoc delta scan still records
         the real bytes, including a small encoding/overwrite difference.
+        ``new_files`` counts regular files the write will create so the file
+        budget is pre-flighted too; reaching either cap exactly is accepted.
         """
         self._reject_if_quota_exceeded()
         budget = self.written_bytes_budget()
@@ -824,6 +998,22 @@ class SessionTools:
                 f"an estimated {amount} more would exceed the {budget}-byte "
                 "limit. Write a smaller artifact, append less, or record a "
                 "pointer instead of embedding the data.")
+        if new_files:
+            self._check_file_headroom(new_files)
+        return amount
+
+    def _check_file_headroom(self, n: int) -> int:
+        """Reject a planned new-file write before any file is created."""
+        self._reject_if_quota_exceeded()
+        budget = self.written_files_budget()
+        used = int(self.counters.get("written_files", 0))
+        amount = max(0, int(n))
+        if used + amount > budget:
+            raise ToolError(
+                f"session file-count budget exceeded: {used} files already "
+                f"created, {amount} more would exceed the {budget}-file "
+                "limit. Reuse or overwrite existing files, write fewer files, "
+                "or record a pointer instead of creating more.")
         return amount
 
     def _charge_written_bytes(self, n: int) -> None:
@@ -852,15 +1042,17 @@ class SessionTools:
             self.quota_exceeded = True
             self.quota_excess_bytes = max(self.quota_excess_bytes,
                                           total - budget)
-        self._persist_budget_state()
+        self._persist_budget_state(strict=True)
 
     def _account_written_bytes(self, n: int) -> bool:
         """Post-hoc accounting for bytes already written, never refusing.
 
-        Returns ``True`` when the session is at or over budget (or already
-        was).  The counter records the real growth, including any excess, so
-        the limit cannot be bypassed by growing a file first and failing later.
-        Reaching the hard cap exactly also exhausts the session.
+        Returns ``True`` only when the session is *over* its byte budget (not
+        merely at it).  Reaching the hard cap exactly exhausts the session for
+        future writes but does not fail the operation that hit it, which keeps
+        pre-flight and post-charge semantics consistent.  The counter records
+        the real growth, including any excess, so the limit cannot be bypassed
+        by growing a file first and failing later.
         """
         amount = max(0, int(n))
         total = int(self.counters.get("written_bytes", 0)) + amount
@@ -871,7 +1063,26 @@ class SessionTools:
             self.quota_excess_bytes = max(self.quota_excess_bytes,
                                           total - budget)
         self._persist_budget_state()
-        return self.quota_exceeded
+        return total > budget
+
+    def _account_written_files(self, n: int) -> bool:
+        """Post-hoc accounting for files already created, never refusing.
+
+        Zero-byte files count: the budget bounds inode use and scan cost, not
+        bytes.  Returns ``True`` only when strictly over the file budget.
+        """
+        amount = max(0, int(n))
+        if amount == 0:
+            return False
+        total = int(self.counters.get("written_files", 0)) + amount
+        self.counters["written_files"] = total
+        budget = self.written_files_budget()
+        if total >= budget:
+            self.quota_exceeded = True
+            self.quota_excess_files = max(self.quota_excess_files,
+                                          total - budget)
+        self._persist_budget_state()
+        return total > budget
 
     # ------------------------------------------------------- artifact scope
     def _real_artifact_paths(self) -> set[str]:
@@ -951,14 +1162,17 @@ class SessionTools:
                           label: str = "lab",
                           skip_dirs: frozenset[str] = frozenset()
                           ) -> tuple[int, bool]:
-        """Account for bytes created or grown under ``root`` since ``before``.
+        """Account for bytes and files created under ``root`` since ``before``.
 
         Uses a post-operation, symlink-safe walk.  Charge decisions are based
-        on inode/size/mtime so overwrites and appends are accounted for.  The
-        caller is expected to invoke this exactly once, from a ``finally``
-        block, so growth from failed runs is still charged.  Returns
-        ``(written_bytes, over_budget)`` and never raises for a quota overrun;
-        the caller decides how to surface it.
+        on inode/size/mtime so overwrites and appends are accounted for.  Every
+        regular file absent from ``before`` counts toward the file budget,
+        including zero-byte files.  The caller is expected to invoke this
+        exactly once, from a ``finally`` block, so growth from failed runs is
+        still charged.  Returns ``(written_bytes, over_budget)`` where
+        ``over_budget`` means *strictly* over a capability (reaching a cap
+        exactly only exhausts further writes) and never raises for a quota
+        overrun; the caller decides how to surface it.
         """
         try:
             after = self._lab_snapshot(root, skip_dirs=skip_dirs)
@@ -969,9 +1183,12 @@ class SessionTools:
             # ``over`` and let the caller surface the quota error.
             return 0, True
         written = 0
+        new_files = 0
         changed: list[str] = []
         for path, signature in after.items():
             previous = before.get(path)
+            if previous is None:
+                new_files += 1
             if previous == signature:
                 continue
             if previous is not None and previous[0] == signature[0]:
@@ -980,7 +1197,10 @@ class SessionTools:
                 amount = int(signature[1])
             written += amount
             changed.append(path)
-        over = self._account_written_bytes(written)
+        bytes_over = self._account_written_bytes(written)
+        files_over = self._account_written_files(new_files)
+        over = bool(bytes_over or files_over or self.audit_failure
+                    or self.persistence_failure)
         self._session_written_paths.update(changed)
         return written, over
 
@@ -1118,7 +1338,8 @@ class SessionTools:
             if is_compute:
                 # Cap this run's lab growth at the bytes the session may still
                 # write.  The sandbox poller terminates the run near that cap.
-                with sandbox_growth_cap(self.remaining_write_budget()):
+                with sandbox_growth_cap(self.remaining_write_budget(),
+                                        self.remaining_file_budget()):
                     obs = self.registry.observe(world, action, params,
                                                 heldout=False)
             else:
@@ -1350,9 +1571,11 @@ class SessionTools:
         code = args.get("model_code")
         if code:
             # Pre-flight the estimated lab write before touching the lab, so a
-            # session near its cap is refused instead of writing first and
-            # only then discovering the overrun.
-            self._check_write_headroom(len(str(code).encode("utf-8", "replace")))
+            # session near either cap is refused instead of writing first and
+            # only then discovering the overrun.  A new theory id means
+            # model.py is always a new file.
+            self._check_write_headroom(
+                len(str(code).encode("utf-8", "replace")), new_files=1)
             before = self._lab_snapshot()
             # Verify (and repair only harness-created) directory components;
             # fail closed if the model redirected lab/theories at a host path.
@@ -1523,9 +1746,13 @@ class SessionTools:
         # any state/ or lab/ artifacts: an exhausted session must be refused
         # without writing more.  The frozen copy is not charged, but refusing
         # before it exists avoids leaving a half-proposed experiment row.
+        # The lab copy creates two regular files, or one when the entrypoint
+        # itself is protocol.md (the second write overwrites the first).
+        lab_files = 1 if entrypoint == "protocol.md" else 2
         self._check_write_headroom(
             len(code.encode("utf-8", "replace"))
-            + len(protocol.encode("utf-8", "replace")))
+            + len(protocol.encode("utf-8", "replace")),
+            new_files=lab_files)
         eid = util.new_id("EXP")
         # The frozen copy lives outside the mutable lab; it is still created
         # through the no-symlink helper so a stale/planted link cannot redirect
@@ -1649,7 +1876,8 @@ class SessionTools:
             # The model could otherwise unlink and symlink them at host files
             # or FIFOs after the harness created the directory.  The per-run
             # growth cap is the session's remaining write budget.
-            with sandbox_growth_cap(self.remaining_write_budget()):
+            with sandbox_growth_cap(self.remaining_write_budget(),
+                                    self.remaining_file_budget()):
                 result = sandbox_run(
                     command, lab=frozen, cfg=self.cfg.get("sandbox", {}),
                     timeout_s=timeout,
@@ -2064,11 +2292,18 @@ class SessionTools:
         existing = info.st_size if info is not None else 0
         if existing + len(payload) > 5 * 1024 * 1024:
             raise ToolError("append would exceed 5 MiB")
+        # A new path (including an append that creates the file) consumes one
+        # file-budget slot; refuse before either budget is charged or written.
+        new_files = 0 if info is not None else 1
+        if new_files:
+            self._check_file_headroom(new_files)
         self._charge_written_bytes(len(payload))
         if args.get("append"):
             _append_nofollow(path, payload)
         else:
             _write_text_checked(path, content, mode=0o644)
+        if new_files:
+            self._account_written_files(new_files)
         total = os.lstat(path).st_size
         self._session_written_paths.add(str(path))
         logical = f"lab/{Path(rel).as_posix()}"
@@ -2080,7 +2315,9 @@ class SessionTools:
                 "artifact_id": artifact_id,
                 "artifact_auto_registered": artifact_id is not None,
                 "session_written_bytes": self.counters["written_bytes"],
-                "session_written_bytes_budget": self.written_bytes_budget()}
+                "session_written_bytes_budget": self.written_bytes_budget(),
+                "session_written_files": self.counters["written_files"],
+                "session_written_files_budget": self.written_files_budget()}
 
     def _t_fs_list(self, args: dict) -> dict:
         rel = _lab_rel(args.get("path", "."))
@@ -2136,7 +2373,8 @@ class SessionTools:
         written = 0
         over = False
         try:
-            with sandbox_growth_cap(self.remaining_write_budget()):
+            with sandbox_growth_cap(self.remaining_write_budget(),
+                                    self.remaining_file_budget()):
                 result = sandbox_run(command, lab=self.paths.lab,
                                      cfg=self.cfg.get("sandbox", {}),
                                      timeout_s=timeout)
@@ -2195,7 +2433,8 @@ class SessionTools:
         written = 0
         over = False
         try:
-            with sandbox_growth_cap(self.remaining_write_budget()):
+            with sandbox_growth_cap(self.remaining_write_budget(),
+                                    self.remaining_file_budget()):
                 result = sandbox_run(command, lab=self.paths.lab,
                                      cfg=self.cfg.get("sandbox", {}),
                                      timeout_s=timeout)

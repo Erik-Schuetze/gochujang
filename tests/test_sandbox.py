@@ -127,6 +127,31 @@ class DiskBudgetTests(unittest.TestCase):
             (root / "c.bin").write_bytes(b"y" * 2048)
             self.assertEqual(sandbox.disk_usage_bytes(root), 6144)
 
+    def test_disk_usage_counts_zero_byte_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "nested").mkdir()
+            (root / "nested" / "empty1").write_bytes(b"")
+            (root / "nested" / "empty2").write_bytes(b"")
+            (root / "sized.bin").write_bytes(b"x" * 100)
+            self.assertEqual(sandbox.disk_usage(root), (100, 3))
+
+    def test_file_budget_resolution_and_dynamic_narrowing(self):
+        self.assertIsNone(sandbox._file_budget_count({}))
+        self.assertIsNone(sandbox._file_budget_count({"max_files": 0}))
+        self.assertEqual(sandbox._file_budget_count({"max_files": 10}), 10)
+        with sandbox.growth_cap(None, 5):
+            # A dynamic session cap narrows but never widens the static bound.
+            self.assertEqual(sandbox._file_budget_count({"max_files": 10}), 5)
+            self.assertEqual(sandbox._file_budget_count({"max_files": 0}), 5)
+        with sandbox.growth_cap(None, 20):
+            self.assertEqual(sandbox._file_budget_count({"max_files": 10}), 10)
+        with sandbox.growth_cap(None, 0):
+            # Zero means "no new files", not "check disabled".
+            self.assertEqual(sandbox._file_budget_count({}), 0)
+        self.assertIsNone(sandbox._file_budget_count({}),
+                          "the dynamic cap must not leak past its context")
+
     def test_disk_usage_fails_closed_on_unreadable_directory(self):
         if os.geteuid() == 0:
             self.skipTest("root can read chmod-000 directories")
@@ -442,6 +467,54 @@ class SandboxTests(unittest.TestCase):
         self.assertTrue((self.paths.lab / "quick.bin").exists(),
                         "disk cleanup must not delete run outputs")
         self.assertIn("disk growth budget", result.stderr)
+
+    def test_file_count_budget_kills_zero_byte_writer(self):
+        # Zero-size files add no bytes, so only the file-count poller can stop
+        # this shape before it creates an unbounded number of inodes.
+        cfg = dict(self.cfg, max_files=10)
+        script = (
+            "import time\n"
+            "for i in range(500):\n"
+            "    open(f'/lab/empty{i}', 'w').close()\n"
+            "    time.sleep(0.01)\n"
+        )
+        result = sandbox.run([PY, "-I", "-c", script], lab=self.paths.lab,
+                             cfg=cfg, timeout_s=15)
+        self.assertEqual(result.limit_hit, "disk", result)
+        self.assertIn("file-count growth budget 10 files exceeded",
+                      result.stderr)
+        files = sandbox.disk_usage(self.paths.lab)[1]
+        self.assertGreaterEqual(files, 11, "the budget was actually exceeded")
+        self.assertLess(files, 500, "the writer was stopped early")
+
+    def test_quick_zero_byte_writer_is_checked_after_exit(self):
+        # A writer that finishes between polls is still detected post-exit.
+        cfg = dict(self.cfg, max_files=5)
+        script = "for i in range(20): open(f'/lab/q{i}', 'w').close()"
+        result = sandbox.run([PY, "-I", "-c", script], lab=self.paths.lab,
+                             cfg=cfg, timeout_s=15)
+        self.assertEqual(result.limit_hit, "disk", result)
+        self.assertIn("file-count", result.stderr)
+        self.assertEqual(sandbox.disk_usage(self.paths.lab)[1], 20,
+                         "quick-writer files are kept and counted")
+
+    def test_dynamic_file_cap_bounds_run_without_static_limit(self):
+        cfg = dict(self.cfg, max_files=0)
+        script = (
+            "import time\n"
+            "for i in range(200):\n"
+            "    open(f'/lab/dyn{i}', 'w').close()\n"
+            "    time.sleep(0.02)\n"
+        )
+        with sandbox.growth_cap(None, 4):
+            result = sandbox.run([PY, "-I", "-c", script],
+                                 lab=self.paths.lab, cfg=cfg, timeout_s=15)
+        self.assertEqual(result.limit_hit, "disk", result)
+        self.assertIn("file-count growth budget 4 files exceeded",
+                      result.stderr)
+        files = sandbox.disk_usage(self.paths.lab)[1]
+        self.assertGreaterEqual(files, 5)
+        self.assertLess(files, 200)
 
     def test_dynamic_growth_cap_bounds_run_below_static_budget(self):
         # A session's remaining write budget narrows the static dir_mib for

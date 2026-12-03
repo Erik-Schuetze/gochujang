@@ -61,7 +61,12 @@ wall_hard_s = 600
 cpus = 2
 tasks = 64
 fsize_mib = 50
+# Byte-growth detection.  Zero-byte files add no bytes but still consume
+# inodes and make accounting scans expensive, so max_files bounds per-run
+# new regular files too (including empty files; 0 disables the static bound,
+# while the session's remaining file budget is always applied dynamically).
 dir_mib = 200
+max_files = 5000
 output_bytes = 10485760
 python = "/usr/bin/python3"
 
@@ -106,6 +111,10 @@ available_in_open = false
 context_budget_tokens = 20000
 tool_output_bytes = 8192
 max_model_turns = 10
+# Per-session ceiling on new lab files (including zero-byte files).  A byte
+# budget alone does not bound inode use: 20,000 empty files cost zero bytes
+# but can exhaust a filesystem and slow every accounting scan.
+max_files_hard = 5000
 
 [api]
 # Read-only Observatory API.  Loopback-only by default.
