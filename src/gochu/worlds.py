@@ -29,7 +29,9 @@ from pathlib import Path
 from typing import Any
 
 from . import net, util
-from .sandbox import RunResult, run as sandbox_run
+from .sandbox import (DEFAULT_WALL_S, RunResult,
+                      resolve_timeout as sandbox_resolve_timeout,
+                      run as sandbox_run)
 
 
 class WorldError(ValueError):
@@ -630,7 +632,12 @@ class ComputeWorld(World):
         code = str(params.get("code", ""))
         if not code.strip():
             raise WorldError("empty code")
-        timeout = min(float(params.get("timeout_s", 120)), self.cfg.get("wall_s", 300))
+        try:
+            timeout = sandbox_resolve_timeout(
+                params.get("timeout_s"), default=120.0,
+                maximum=self.cfg.get("wall_s", DEFAULT_WALL_S))
+        except ValueError as exc:
+            raise WorldError(str(exc)) from None
         if language == "python":
             suffix = ".py"
             command_prefix = ["/usr/bin/python3", "-I"]
@@ -1212,6 +1219,17 @@ class DiscoveryWorld(World):
             provenance["work_id"] = page["work_id"]
         if page.get("doi"):
             provenance["doi"] = page["doi"]
+        # One structured citation row for the sampled article/work.  Its URL is
+        # the human-readable item the harness sampled, never ``final_url``
+        # (which describes the API response actually fetched).
+        sources = [{
+            "rank": 1,
+            "url": article_url,
+            "title": page["title"],
+            "snippet": util.truncate(page["extract"], 500),
+            "engine": spec.get("label") or source_key,
+            "retrieved_at": retrieved_at,
+        }]
         return Observation(
             world=self.name, action="random", content=content, features=features,
             source=article_url, trust=self.trust, is_heldout=heldout,
@@ -1220,6 +1238,7 @@ class DiscoveryWorld(World):
             retrieved_at=retrieved_at, http_status=page.get("http_status"),
             content_type=page.get("content_type"),
             raw_sha256=page.get("raw_sha256"), provenance=provenance,
+            sources=sources,
             raw={"pageid": pageid, "title": page["title"]},
         )
 

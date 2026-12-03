@@ -49,6 +49,50 @@ except ImportError:  # pragma: no cover - non-Linux
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_WALL_S = 300.0
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+def configured_wall_max(cfg: dict[str, Any] | None) -> float:
+    """Configured sandbox wall limit, falling back to a safe default."""
+    raw = (cfg or {}).get("wall_s", DEFAULT_WALL_S)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_WALL_S
+    if not math.isfinite(value) or value <= 0:
+        return DEFAULT_WALL_S
+    return value
+
+
+def resolve_timeout(value: Any, *, default: float = 120.0,
+                    maximum: float | None = None) -> float:
+    """Validate and clamp a model-supplied timeout.
+
+    One implementation is shared by the tool layer, ``ComputeWorld`` and
+    ``sandbox.run`` so the policy cannot drift.  Non-numeric, non-finite,
+    zero and negative values are rejected; values above the configured
+    maximum are clamped (never extended).  A ``ValueError`` with a stable
+    message is raised so each caller can translate it to its own error type.
+    """
+    limit = DEFAULT_WALL_S if maximum is None else maximum
+    try:
+        limit = float(limit)
+    except (TypeError, ValueError):
+        limit = DEFAULT_WALL_S
+    if not math.isfinite(limit) or limit <= 0:
+        limit = DEFAULT_WALL_S
+    candidate = default if value is None else value
+    try:
+        candidate = float(candidate)
+    except (TypeError, ValueError):
+        raise ValueError("timeout_s must be a positive finite number") from None
+    if not math.isfinite(candidate) or candidate <= 0:
+        raise ValueError("timeout_s must be a positive finite number")
+    return min(candidate, limit)
+
+
 MIB = 1024 * 1024
 
 
@@ -476,9 +520,11 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
     command = list(command)
     if not command:
         raise SandboxError("empty command; refusing to run")
-    limit = float(timeout_s if timeout_s is not None else cfg.get("wall_s", 300))
-    if limit <= 0:
-        raise SandboxError(f"invalid sandbox timeout: {limit}")
+    wall_max = configured_wall_max(cfg)
+    try:
+        limit = resolve_timeout(timeout_s, default=wall_max, maximum=wall_max)
+    except ValueError as exc:
+        raise SandboxError(f"invalid sandbox timeout: {exc}") from None
     # Fail closed before any command construction/spawn when aggregate
     # containment is mandatory but unavailable.
     use_scope = _systemd_scope_available()
@@ -503,15 +549,28 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
     output_cap = int(cfg.get("output_bytes", 10 * 1024 * 1024))
     started = time.monotonic()
 
-    tmp_out = stdout_path
-    cleanup_out = False
-    if tmp_out is None:
-        fd, name = tempfile.mkstemp(prefix="gochu-run-", suffix=".out")
-        os.close(fd)
-        tmp_out = Path(name)
-        cleanup_out = True
-    tmp_out.parent.mkdir(parents=True, exist_ok=True)
-    err_path = tmp_out.with_suffix(tmp_out.suffix + ".err")
+    # Capture into a harness-private directory that the sandboxed child cannot
+    # reach or write.  A caller-supplied ``stdout_path`` is only a mirror
+    # destination written after the run; it is never opened for capture, so a
+    # child that unlinks it and plants a symlink/FIFO to a host file cannot
+    # redirect or block the harness read.
+    capture_dir = Path(tempfile.mkdtemp(prefix="gochu-io-"))
+    try:
+        os.chmod(capture_dir, 0o700)
+    except OSError:
+        pass
+    try:
+        out_fd, out_name = tempfile.mkstemp(prefix="out-", dir=capture_dir)
+        try:
+            err_fd, err_name = tempfile.mkstemp(prefix="err-", dir=capture_dir)
+        except BaseException:
+            os.close(out_fd)
+            raise
+    except BaseException:
+        shutil.rmtree(capture_dir, ignore_errors=True)
+        raise
+    tmp_out = Path(out_name)
+    err_path = Path(err_name)
 
     disk_budget = _disk_budget_bytes(cfg)
     disk_baseline = disk_usage_bytes(lab) if disk_budget else 0
@@ -532,37 +591,36 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
     proc: subprocess.Popen[bytes] | None = None
     deadline = started + limit
     try:
-        with open(tmp_out, "wb") as out_fh, open(err_path, "wb") as err_fh:
-            proc = subprocess.Popen(
-                argv, stdout=out_fh, stderr=err_fh, stdin=subprocess.DEVNULL,
-                start_new_session=True, env=child_env,
-            )
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
+        proc = subprocess.Popen(
+            argv, stdout=out_fd, stderr=err_fd, stdin=subprocess.DEVNULL,
+            start_new_session=True, env=child_env,
+        )
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            try:
+                exit_code = proc.wait(timeout=min(0.5, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                if _disk_over_budget(lab, disk_baseline, disk_budget):
+                    disk_exceeded = True
                     break
-                try:
-                    exit_code = proc.wait(timeout=min(0.5, remaining))
-                    break
-                except subprocess.TimeoutExpired:
-                    if _disk_over_budget(lab, disk_baseline, disk_budget):
-                        disk_exceeded = True
-                        break
-            # Post-exit sample: a fast writer (or a writer that finishes between
-            # 0.5 s polls) would otherwise exit before the sampler ever sees the
-            # growth.  Lab outputs are never deleted; the overshoot is reported.
-            if not disk_exceeded and _disk_over_budget(lab, disk_baseline, disk_budget):
-                disk_exceeded = True
-            if timed_out or disk_exceeded:
-                _terminate(proc, unit)
-                exit_code = proc.wait(timeout=10)
-            if use_scope and not timed_out and not disk_exceeded and exit_code != 0:
-                # Real systemd/kernel signal: an OOM kill leaves the failed
-                # scope with Result=oom-kill (the client may see SIGKILL or
-                # SIGTERM).  Must be queried before the finally block
-                # releases/collects the unit.
-                cgroup_result = _scope_result(unit)
+        # Post-exit sample: a fast writer (or a writer that finishes between
+        # 0.5 s polls) would otherwise exit before the sampler ever sees the
+        # growth.  Lab outputs are never deleted; the overshoot is reported.
+        if not disk_exceeded and _disk_over_budget(lab, disk_baseline, disk_budget):
+            disk_exceeded = True
+        if timed_out or disk_exceeded:
+            _terminate(proc, unit)
+            exit_code = proc.wait(timeout=10)
+        if use_scope and not timed_out and not disk_exceeded and exit_code != 0:
+            # Real systemd/kernel signal: an OOM kill leaves the failed
+            # scope with Result=oom-kill (the client may see SIGKILL or
+            # SIGTERM).  Must be queried before the finally block
+            # releases/collects the unit.
+            cgroup_result = _scope_result(unit)
     except BaseException:
         if proc is not None and proc.poll() is None:
             _terminate(proc, unit)
@@ -570,12 +628,6 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 pass
-        if cleanup_out:
-            for p in (tmp_out, err_path):
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
         raise
     finally:
         # The same post-exit sample also covers cleanup paths (exceptions,
@@ -592,16 +644,30 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
         # Always release/collect the transient unit, including on normal exit,
         # so no gochu-sbx-* scope can outlive the run.
         _release_scope(unit)
-
-    wall = time.monotonic() - started
-    stdout, out_trunc = _read_capped(tmp_out, output_cap)
-    stderr, err_trunc = _read_capped(err_path, min(output_cap, 1024 * 1024))
-    if cleanup_out:
-        for p in (tmp_out, err_path):
+        for capture_fd in (out_fd, err_fd):
             try:
-                p.unlink()
+                os.close(capture_fd)
             except OSError:
                 pass
+
+    wall = time.monotonic() - started
+    try:
+        stdout, out_trunc = _read_capped(tmp_out, output_cap)
+        stderr, err_trunc = _read_capped(err_path, min(output_cap, 1024 * 1024))
+        # Optional, best-effort mirror for callers that record a destination.
+        # It is written only after capture and can never redirect the read.
+        if stdout_path is not None:
+            _mirror_capture(stdout_path, stdout.encode("utf-8", "replace"))
+            _mirror_capture(
+                stdout_path.with_suffix(stdout_path.suffix + ".err"),
+                stderr.encode("utf-8", "replace"))
+    finally:
+        for capture_path in (tmp_out, err_path):
+            try:
+                capture_path.unlink()
+            except OSError:
+                pass
+        shutil.rmtree(capture_dir, ignore_errors=True)
 
     if "GOCHU_LIMITS_FAILED" in stderr:
         raise SandboxError("could not apply sandbox resource limits: "
@@ -665,14 +731,78 @@ def _terminate(proc: subprocess.Popen[bytes], unit: str | None) -> None:
 
 
 def _read_capped(path: Path, cap: int) -> tuple[str, bool]:
+    """Read at most ``cap`` bytes from an existing regular file.
+
+    Fails closed on any symlink, FIFO, socket, or device: the descriptor is
+    opened with ``O_NOFOLLOW|O_NONBLOCK`` and accepted only when ``fstat``
+    says it is a regular file.  Because non-regular inputs are rejected before
+    any read and regular-file reads never block, a planted FIFO cannot hang
+    the harness.
+    """
     try:
-        size = path.stat().st_size
-        with open(path, "rb") as fh:
-            data = fh.read(cap)
+        cap = max(0, int(cap))
+    except (TypeError, ValueError):
+        cap = 0
+    try:
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | _NONBLOCK)
     except OSError:
         return "", False
-    text = data.decode("utf-8", "replace")
-    return text, size > cap
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return "", False
+        chunks: list[bytes] = []
+        remaining = cap
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        return data.decode("utf-8", "replace"), info.st_size > cap
+    except OSError:
+        return "", False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _mirror_capture(path: Path, data: bytes) -> None:
+    """Best-effort mirror of captured output to a caller-named destination.
+
+    Never follows a symlink and never writes through a FIFO/device.  A path
+    whose parent chain contains a symlink is skipped: the capture result is
+    already returned in ``RunResult``, so the mirror is only an inspection
+    convenience.
+    """
+    try:
+        parent = path.parent
+        if os.path.islink(parent) or os.path.realpath(parent) != os.path.abspath(parent):
+            return
+        parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                     | _NOFOLLOW | _NONBLOCK, 0o600)
+    except OSError:
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:  # pragma: no cover - defensive
+                break
+            view = view[written:]
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 # -------------------------------------------------------------------- canary
