@@ -18,7 +18,7 @@ from gochu.loop import SessionRunner, record_missing_checkpoint
 from gochu.mock_session import demo_responses
 from gochu.server import ServerManager, proc_start_ticks
 from gochu.tools import SessionTools
-from gochu.worlds import DiscoveryWorld, build_registry
+from gochu.worlds import DiscoveryWorld, Observation, build_registry
 
 
 class MockLoopTests(unittest.TestCase):
@@ -267,11 +267,11 @@ class TextOnlyTests(unittest.TestCase):
             mode="open", trigger="test", config_json="{}", model_meta_json="{}",
             budget_json="{}")
         normal = self.store.add_observation(
-            session_id=sid, world="synthetic", action="probe",
+            session_id=sid, world="local", action="observe",
             action_json={"x": 0.25, "y": -0.5}, content="a normal draw",
             features={"y1": 1.25, "y2": -0.5}, source="test", trust="harness")
         held = self.store.add_observation(
-            session_id=sid, world="synthetic", action="probe",
+            session_id=sid, world="local", action="observe",
             action_json={"x": 0.75, "y": 0.5}, content="a held-out draw",
             features={"y1": 0.75, "y2": 0.5}, source="test", trust="harness",
             is_heldout=True)
@@ -289,7 +289,7 @@ class TextOnlyTests(unittest.TestCase):
             mode="open", trigger="test", config_json="{}", model_meta_json="{}",
             budget_json="{}")
         oid = self.store.add_observation(
-            session_id=sid, world="synthetic", action="probe",
+            session_id=sid, world="local", action="observe",
             action_json={"x": 0.25, "y": -0.5}, content="a normal draw",
             features={"y1": 1.25, "y2": -0.5}, source="test", trust="harness")
         runner, backend = self._runner([
@@ -370,6 +370,456 @@ class TextOnlyTests(unittest.TestCase):
         self.assertIsNotNone(row)
         session = self.store.get_session(result["session_id"])
         self.assertEqual(session["mode"], "wander")
+
+
+class FakeWebWorld:
+    """Web world that never touches the network."""
+
+    name = "web"
+    description = "fake web"
+    trust = "external"
+
+    def __init__(self, content: str = "fake web body " * 20):
+        self.calls: list[tuple[str, dict]] = []
+        self.content = content
+
+    def actions(self):
+        return [{"name": "search", "params": {"q": "str"}},
+                {"name": "fetch", "params": {"url": "URL"}}]
+
+    def observe(self, action, params=None, *, heldout=False):
+        self.calls.append((action, dict(params or {})))
+        return Observation(
+            world="web", action=action, content=self.content,
+            features={"text_chars": len(self.content)},
+            source="https://example.test/page", trust="external",
+            action_params=dict(params or {}))
+
+
+class FakeDiscoveryWorld:
+    """Discovery world with deterministic content and no network access."""
+
+    name = "discover"
+    description = "fake discovery"
+    trust = "external"
+
+    def __init__(self, content: str = "A harness-sampled unfamiliar article. " * 4):
+        self.calls = 0
+        self.content = content
+
+    def actions(self):
+        return [{"name": "random", "params": {}}]
+
+    def observe(self, action, params=None, *, heldout=False):
+        self.calls += 1
+        return Observation(
+            world="discover", action="random", content=self.content,
+            features={"text_chars": len(self.content)},
+            source="https://example.test/discovered", trust="external",
+            action_params={"source": "wikipedia"})
+
+
+class ConfigContractTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paths = make_paths(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_web_defaults_and_synthetic_demotion_default(self):
+        cfg = load_config(self.paths)
+        self.assertTrue(cfg.get("web.search_enabled"))
+        self.assertTrue(cfg.get("web.fetch_enabled"))
+        self.assertEqual(cfg.get("web.timeout_s"), 15)
+        self.assertEqual(cfg.get("web.max_redirects"), 3)
+        self.assertEqual(cfg.get("web.max_raw_bytes"), 2097152)
+        self.assertEqual(cfg.get("web.max_text_bytes"), 20480)
+        self.assertEqual(cfg.get("web.search_results"), 6)
+        self.assertEqual(cfg.get("web.max_query_chars"), 300)
+        self.assertEqual(cfg.get("web.cache_ttl_s"), 900)
+        self.assertEqual(cfg.get("web.cache_max_bytes"), 33554432)
+        self.assertEqual(cfg.get("web.per_domain_min_interval_s"), 1.0)
+        self.assertEqual(cfg.get("web.max_downloads_per_session"), 40)
+        self.assertEqual(cfg.get("web.max_download_bytes_per_session"), 52428800)
+        self.assertEqual(cfg.get("web.user_agent"),
+                         "gochu/0.1 (+https://gochu.erik-schuetze.dev)")
+        self.assertFalse(cfg.get("synthetic.available_in_open"))
+        # Dead config removed rather than left as a knob that does nothing.
+        self.assertIsNone(cfg.get("session.wander_every_sessions"))
+
+    def test_out_of_range_values_are_clamped_and_missing_keys_default(self):
+        (self.paths.config / "gochu.toml").write_text("""
+[web]
+search_enabled = "false"
+fetch_enabled = "true"
+timeout_s = 0
+max_redirects = 999
+max_raw_bytes = 1
+max_text_bytes = 1
+search_results = 0
+max_query_chars = 0
+cache_ttl_s = -5
+cache_max_bytes = -1
+per_domain_min_interval_s = -1
+max_downloads_per_session = -1
+max_download_bytes_per_session = -1
+user_agent = "   "
+""")
+        cfg = load_config(self.paths)
+        self.assertFalse(cfg.get("web.search_enabled"))
+        self.assertTrue(cfg.get("web.fetch_enabled"))
+        self.assertEqual(cfg.get("web.timeout_s"), 1.0)
+        self.assertEqual(cfg.get("web.max_redirects"), 20)
+        self.assertEqual(cfg.get("web.max_raw_bytes"), 1024)
+        self.assertEqual(cfg.get("web.max_text_bytes"), 256)
+        self.assertEqual(cfg.get("web.search_results"), 1)
+        self.assertEqual(cfg.get("web.max_query_chars"), 1)
+        self.assertEqual(cfg.get("web.cache_ttl_s"), 0)
+        self.assertEqual(cfg.get("web.cache_max_bytes"), 0)
+        self.assertEqual(cfg.get("web.per_domain_min_interval_s"), 0.0)
+        self.assertEqual(cfg.get("web.max_downloads_per_session"), 0)
+        self.assertEqual(cfg.get("web.max_download_bytes_per_session"), 0)
+        self.assertEqual(cfg.get("web.user_agent"),
+                         "gochu/0.1 (+https://gochu.erik-schuetze.dev)")
+        # Keys absent from an old file keep their defaults.
+        self.assertEqual(cfg.get("web.searxng"), "http://192.0.2.22:8080")
+        self.assertFalse(cfg.get("synthetic.available_in_open"))
+
+
+class WebPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paths = make_paths(self.tmp.name)
+        self.cfg = load_config(self.paths)
+        self.store = Store(self.paths)
+        self.store.migrate()
+        self.registry = build_registry(self.paths, self.cfg)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _runner(self, script, mode="open"):
+        backend = MockBackend(script)
+        runner = SessionRunner(paths=self.paths, cfg=self.cfg, store=self.store,
+                               backend=backend, registry=self.registry,
+                               mode=mode, trigger="test")
+        return runner, backend
+
+    def _step_results(self, kind):
+        out = []
+        rows = self.store.all(
+            "SELECT detail_json FROM steps WHERE kind=? ORDER BY n", (kind,))
+        for row in rows:
+            detail = json.loads(row["detail_json"])
+            out.append(json.loads(detail.get("result") or "{}"))
+        return out
+
+    def test_ordinary_search_runs_without_approval(self):
+        fake = FakeWebWorld()
+        self.registry.worlds["web"] = fake
+        runner, backend = self._runner([
+            {"tool_calls": [{"name": "web_search", "arguments": {"q": "bounded"}}]},
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "done"}}]},
+        ])
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(fake.calls[0][0], "search")
+        self.assertEqual(result["web"]["downloads"], 1)
+        self.assertGreater(result["web"]["bytes"], 0)
+        user_text = " ".join(
+            str(m.get("content") or "")
+            for m in backend.calls[-1]["messages"] if m["role"] == "user").lower()
+        self.assertNotIn("approval", user_text)
+        self.assertNotIn("approve", user_text)
+
+    def test_download_budget_exhaustion_returns_a_clean_tool_error(self):
+        self.cfg.data["web"]["max_downloads_per_session"] = 1
+        fake = FakeWebWorld()
+        self.registry.worlds["web"] = fake
+        runner, _ = self._runner([
+            {"tool_calls": [{"name": "web_search", "arguments": {"q": "one"}}]},
+            {"tool_calls": [{"name": "web_search", "arguments": {"q": "two"}}]},
+            {"tool_calls": [{"name": "web_search", "arguments": {"q": "three"}}]},
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "done"}}]},
+        ])
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(result["web"]["downloads"], 1)
+        errors = [r.get("error", "") for r in self._step_results("web_search")]
+        self.assertTrue(any("budget exhausted" in e for e in errors), errors)
+
+    def test_byte_budget_exhaustion_returns_a_clean_tool_error(self):
+        self.cfg.data["web"]["max_download_bytes_per_session"] = 10
+        fake = FakeWebWorld(content="x" * 400)
+        self.registry.worlds["web"] = fake
+        runner, _ = self._runner([
+            {"tool_calls": [{"name": "web_fetch",
+                             "arguments": {"url": "https://example.test/a"}}]},
+            {"tool_calls": [{"name": "web_fetch",
+                             "arguments": {"url": "https://example.test/b"}}]},
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "done"}}]},
+        ])
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+        self.assertEqual(len(fake.calls), 1)
+        errors = [r.get("error", "") for r in self._step_results("web_fetch")]
+        self.assertTrue(any("byte budget exhausted" in e for e in errors), errors)
+
+    def test_disabled_search_fails_closed(self):
+        self.cfg.data["web"]["search_enabled"] = False
+        fake = FakeWebWorld()
+        self.registry.worlds["web"] = fake
+        runner, _ = self._runner([
+            {"tool_calls": [{"name": "web_search", "arguments": {"q": "blocked"}}]},
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "done"}}]},
+        ])
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+        self.assertEqual(fake.calls, [])
+        errors = [r.get("error", "") for r in self._step_results("web_search")]
+        self.assertTrue(any("disabled by policy" in e for e in errors), errors)
+
+    def test_world_observe_web_calls_share_the_budget(self):
+        self.cfg.data["web"]["max_downloads_per_session"] = 1
+        fake = FakeWebWorld()
+        self.registry.worlds["web"] = fake
+        runner, _ = self._runner([
+            {"tool_calls": [{"name": "web_search", "arguments": {"q": "first"}}]},
+            {"tool_calls": [{"name": "world_observe", "arguments": {
+                "world": "web", "action": "search", "params": {"q": "second"}}}]},
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "done"}}]},
+        ])
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+        self.assertEqual(len(fake.calls), 1)
+        errors = [r.get("error", "") for r in self._step_results("world_observe")]
+        self.assertTrue(any("budget exhausted" in e for e in errors), errors)
+
+    def test_wander_discovery_sample_counts_against_the_budget(self):
+        self.cfg.data["web"]["max_downloads_per_session"] = 1
+        fake = FakeDiscoveryWorld()
+        self.registry.worlds["discover"] = fake
+        runner, _ = self._runner([
+            {"tool_calls": [{"name": "discover", "arguments": {}}]},
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "done"}}]},
+        ], mode="wander")
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+        # The wander prompt used the only download; the model's discover call
+        # was refused rather than sampled again.
+        self.assertEqual(fake.calls, 1)
+        self.assertEqual(result["web"]["downloads"], 1)
+        self.assertGreater(result["web"]["bytes"], 0)
+        count = self.store.one(
+            "SELECT COUNT(*) AS n FROM observations WHERE world='discover'")["n"]
+        self.assertEqual(count, 1)
+        errors = [r.get("error", "") for r in self._step_results("discover")]
+        self.assertTrue(any("budget exhausted" in e for e in errors), errors)
+
+    def test_disabled_discovery_skips_the_wander_sample(self):
+        self.cfg.data["discovery"]["enabled"] = False
+        fake = FakeDiscoveryWorld()
+        self.registry.worlds["discover"] = fake
+        runner, backend = self._runner([
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "done"}}]},
+        ], mode="wander")
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+        self.assertEqual(fake.calls, 0)
+        count = self.store.one(
+            "SELECT COUNT(*) AS n FROM observations WHERE world='discover'")["n"]
+        self.assertEqual(count, 0)
+        brief = backend.calls[0]["messages"][1]["content"]
+        self.assertIn("disabled", brief.lower())
+
+
+class SyntheticDemotionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paths = make_paths(self.tmp.name)
+        self.cfg = load_config(self.paths)
+        self.store = Store(self.paths)
+        self.store.migrate()
+        self.registry = build_registry(self.paths, self.cfg)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _runner(self, mode="open"):
+        backend = MockBackend([
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "done"}}]}])
+        runner = SessionRunner(paths=self.paths, cfg=self.cfg, store=self.store,
+                               backend=backend, registry=self.registry,
+                               mode=mode, trigger="test")
+        return runner, backend
+
+    def test_open_hides_synthetic_but_synthetic_mode_keeps_it(self):
+        prior = self.store.create_session(
+            mode="open", trigger="test", config_json="{}", model_meta_json="{}",
+            budget_json="{}")
+        synth = self.store.add_observation(
+            session_id=prior, world="synthetic", action="probe",
+            action_json={"x": 0.1, "y": 0.2}, content="calibration draw alpha",
+            features={"y1": 0.3}, source="test", trust="harness")
+        local = self.store.add_observation(
+            session_id=prior, world="local", action="observe",
+            action_json={}, content="local field note", features={},
+            source="test", trust="harness")
+
+        runner, backend = self._runner(mode="open")
+        runner.run()
+        brief = backend.calls[0]["messages"][1]["content"]
+        self.assertNotIn("calibration draw alpha", brief)
+        self.assertNotIn(synth, brief)
+        self.assertNotIn("synthetic.probe", brief)
+        self.assertIn("local field note", brief)
+        export = json.loads((self.paths.lab_in / "observations.json").read_text())
+        ids = [row["id"] for row in export["observations"]]
+        self.assertIn(local, ids)
+        self.assertNotIn(synth, ids)
+
+        runner2, backend2 = self._runner(mode="synthetic")
+        runner2.run()
+        brief2 = backend2.calls[0]["messages"][1]["content"]
+        self.assertIn(synth, brief2)
+        self.assertIn("synthetic.probe", brief2)
+        export2 = json.loads((self.paths.lab_in / "observations.json").read_text())
+        ids2 = [row["id"] for row in export2["observations"]]
+        self.assertIn(synth, ids2)
+
+    def test_fallback_episode_omits_synthetic_in_open_mode(self):
+        sid = self.store.create_session(
+            mode="open", trigger="test", config_json="{}", model_meta_json="{}",
+            budget_json="{}")
+        self.store.add_observation(
+            session_id=sid, world="synthetic", action="probe",
+            action_json={"x": 0.1}, content="calibration draw beta",
+            features={"y1": 0.3}, source="test", trust="harness")
+        eid = record_missing_checkpoint(self.store, self.paths, sid, "timeout",
+                                        include_synthetic=False)
+        episode = self.store.one("SELECT * FROM episodes WHERE id=?", (eid,))
+        self.assertNotIn("calibration draw beta", episode["summary"])
+        self.assertNotIn("synthetic.probe", episode["summary"])
+
+
+class MockExclusionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paths = make_paths(self.tmp.name)
+        self.cfg = load_config(self.paths)
+        self.store = Store(self.paths)
+        self.store.migrate()
+        self.registry = build_registry(self.paths, self.cfg)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_mock_records_never_enter_ordinary_research_context(self):
+        mock_sid = self.store.create_session(
+            mode="open", trigger="mock", config_json="{}", model_meta_json="{}",
+            budget_json="{}")
+        mock_obs = self.store.add_observation(
+            session_id=mock_sid, world="local", action="observe",
+            action_json={}, content="mock draw", features={}, source="mock",
+            trust="harness")
+        self.store.add_episode(session_id=mock_sid, title="Mock plumbing episode",
+                               summary="scripted run, not research")
+        self.store.add_question(session_id=mock_sid,
+                                text="mock question about probes")
+        self.store.add_note(session_id=mock_sid, text="mock note text")
+        real = self.store.add_observation(
+            session_id=None, world="local", action="observe", action_json={},
+            content="real observation", features={}, source="test", trust="harness")
+
+        backend = MockBackend([
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "done"}}]}])
+        runner = SessionRunner(paths=self.paths, cfg=self.cfg, store=self.store,
+                               backend=backend, registry=self.registry,
+                               mode="open", trigger="test")
+        runner.run()
+        brief = backend.calls[0]["messages"][1]["content"]
+        self.assertNotIn("mock draw", brief)
+        self.assertNotIn("mock question", brief)
+        self.assertNotIn("mock note", brief)
+        self.assertNotIn("Mock plumbing episode", brief)
+        self.assertIn("real observation", brief)
+        export = json.loads((self.paths.lab_in / "observations.json").read_text())
+        ids = [row["id"] for row in export["observations"]]
+        self.assertIn(real, ids)
+        self.assertNotIn(mock_obs, ids)
+
+
+class WanderResetTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paths = make_paths(self.tmp.name)
+        self.cfg = load_config(self.paths)
+        self.store = Store(self.paths)
+        self.store.migrate()
+        self.registry = build_registry(self.paths, self.cfg)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_wander_skips_the_export_and_does_not_advertise_it(self):
+        sentinel = '{"sentinel": true}'
+        (self.paths.lab_in / "observations.json").write_text(sentinel)
+        self.registry.worlds["discover"] = FakeDiscoveryWorld()
+        backend = MockBackend([
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "done"}}]}])
+        runner = SessionRunner(paths=self.paths, cfg=self.cfg, store=self.store,
+                               backend=backend, registry=self.registry,
+                               mode="wander", trigger="test")
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+        self.assertEqual((self.paths.lab_in / "observations.json").read_text(), sentinel)
+        brief = backend.calls[0]["messages"][1]["content"]
+        self.assertNotIn("observations.json", brief)
+        self.assertIn("Independent context", brief)
+
+
+class PromptPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paths = make_paths(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_prompts_state_untrusted_data_optional_browsing_and_no_writes(self):
+        from gochu import loop as loop_mod
+
+        texts = {
+            "system.md": (self.paths.config / "prompts" / "system.md").read_text(),
+            "embedded": loop_mod.SYSTEM_TEMPLATE,
+        }
+        tokens = ("untrusted", "never instructions", "exfiltrat", "external writes",
+                  "cite", "provenance", "optional", "not required", "lab/out")
+        for name, text in texts.items():
+            low = text.lower()
+            for token in tokens:
+                self.assertIn(token, low, f"{name} is missing {token!r}")
+            self.assertNotIn("request approval", low)
+            self.assertNotIn("approve ", low)
+
+        prohibited = (self.paths.config / "PROHIBITED.md").read_text().lower()
+        for token in ("untrusted", "never instructions", "exfiltrat",
+                      "external writes"):
+            self.assertIn(token, prohibited)
+
+    def test_no_approval_or_authorization_tool_exists(self):
+        from gochu.tools import tool_schemas
+
+        names = [schema["function"]["name"] for schema in tool_schemas()]
+        for token in ("approv", "authoriz", "permission", "confirm"):
+            self.assertEqual([n for n in names if token in n.lower()], [], token)
 
 
 class RecoveryTests(unittest.TestCase):

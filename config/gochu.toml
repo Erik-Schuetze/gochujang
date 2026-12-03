@@ -62,12 +62,22 @@ python = "/usr/bin/python3"
 
 [web]
 searxng = "http://192.0.2.22:8080"
+# Read-only public web.  Both toggles fail closed: false refuses the tool call.
+search_enabled = true
+fetch_enabled = true
+timeout_s = 15
 max_redirects = 3
 max_raw_bytes = 2097152
 max_text_bytes = 20480
-timeout_s = 15
-fetch_enabled = true
 search_results = 6
+max_query_chars = 300
+cache_ttl_s = 900
+cache_max_bytes = 33554432
+per_domain_min_interval_s = 1.0
+# Session-level budgets enforced by the harness, not the model.
+max_downloads_per_session = 40
+max_download_bytes_per_session = 52428800
+user_agent = "gochu/0.1 (+https://gochu.erik-schuetze.dev)"
 
 [discovery]
 # Harness-side random sampling of public material.  Sampling happens outside
@@ -80,11 +90,15 @@ max_text_bytes = 12000
 attempts = 3
 user_agent = "gochu/0.1 (open-ended research; Wikimedia API)"
 
+[synthetic]
+# Calibration is available through --mode synthetic, `eval synthetic`, and
+# explicit tests.  Ordinary open sessions hide synthetic observations by default.
+available_in_open = false
+
 [session]
 context_budget_tokens = 20000
 tool_output_bytes = 8192
 max_model_turns = 10
-wander_every_sessions = 5
 
 [api]
 # Read-only Observatory API.  Loopback-only by default.
