@@ -7,7 +7,7 @@ from typing import Any
 from . import (FORMAT, FORMAT_VERSION, PROTOCOL_VERSION, SANITIZATION_RULES,
                SANITIZATION_VERSION)
 from .canonical import rfc3339_now, seal
-from .snapshot import SnapshotResult
+from .snapshot import FOREIGN_KEY_TABLES, SnapshotResult
 
 
 def build_manifest(result: SnapshotResult, *, source_id: str, sequence: int,
@@ -40,7 +40,28 @@ def build_manifest(result: SnapshotResult, *, source_id: str, sequence: int,
                 status_doc.get("stale_after_seconds") or 900),
         },
         "artifacts": [entry.manifest_entry() for entry in result.artifacts],
+        # ``counts`` is the raw total the receiver verifies against COUNT(*)
+        # in the snapshot database.  ``counts_scope`` records the research
+        # view (mock/synthetic plumbing excluded) and what was hidden, so a
+        # consumer never has to present raw totals as research activity.
         "counts": {key: int(value) for key, value in result.counts.items()},
+        "counts_scope": {
+            "research": {key: int(value)
+                         for key, value in result.research_counts.items()},
+            "excluded": {key: int(value)
+                         for key, value in result.excluded_counts.items()},
+            "excludes": [
+                "sessions.trigger=mock",
+                "sessions.model_meta.kind=mock",
+                "sessions.mode=synthetic",
+                "observations.world=synthetic",
+            ],
+        },
+        "validation": {
+            "integrity": "ok",
+            "foreign_keys": "ok" if result.foreign_keys_ok else "failed",
+            "foreign_key_tables": list(FOREIGN_KEY_TABLES),
+        },
         "sanitization": {
             "version": SANITIZATION_VERSION,
             "rules": list(SANITIZATION_RULES),

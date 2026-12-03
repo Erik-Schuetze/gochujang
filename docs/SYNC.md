@@ -80,7 +80,7 @@ whitespace, no trailing newline. All timestamps are RFC 3339 UTC
   "sequence": 42,
   "source_id": "src-<32 hex>",
   "source_version": "0.1.0",
-  "schema_version": 1,
+  "schema_version": 2,
   "created_at": "2026-12-03T18:30:00Z",
   "snapshot": {
     "path": "snapshot/gochu.db",
@@ -108,13 +108,49 @@ whitespace, no trailing newline. All timestamps are RFC 3339 UTC
     }
   ],
   "counts": {
-    "sessions": 3, "steps": 66, "observations": 39, "questions": 1,
+    "sessions": 3, "steps": 66, "observations": 39, "observation_sources": 12,
+    "questions": 1, "question_events": 3,
     "theories": 0, "predictions": 0, "experiments": 0, "experiment_runs": 0,
     "episodes": 2, "artifacts": 0, "notes": 2, "retrieval_log": 1
   },
+  "counts_scope": {
+    "research": {
+      "sessions": 1, "steps": 60, "observations": 12, "observation_sources": 5,
+      "questions": 1, "question_events": 3, "theories": 0, "predictions": 0,
+      "experiments": 0, "experiment_runs": 0, "episodes": 2, "artifacts": 0,
+      "notes": 2, "retrieval_log": 1
+    },
+    "excluded": {
+      "sessions": 2, "steps": 6, "observations": 27,
+      "observation_sources": 7, "questions": 0, "question_events": 0,
+      "theories": 0, "predictions": 0, "experiments": 0,
+      "experiment_runs": 0, "episodes": 0, "artifacts": 0, "notes": 0,
+      "retrieval_log": 0
+    },
+    "excludes": [
+      "sessions.trigger=mock",
+      "sessions.model_meta.kind=mock",
+      "sessions.mode=synthetic",
+      "observations.world=synthetic"
+    ]
+  },
+  "validation": {
+    "integrity": "ok",
+    "foreign_keys": "ok",
+    "foreign_key_tables": ["observation_sources", "question_events"]
+  },
   "sanitization": {
-    "version": 1,
-    "rules": ["drop-session-pid", "strip-model-host-port", "redact-absolute-paths"]
+    "version": 2,
+    "rules": [
+      "drop-session-pid",
+      "strip-model-host-port",
+      "redact-absolute-paths",
+      "sanitize-traversal-paths",
+      "scan-all-database-text",
+      "scan-manifest",
+      "decode-percent-and-base64-secrets",
+      "research-scoped-status"
+    ]
   }
 }
 ```
@@ -123,10 +159,43 @@ whitespace, no trailing newline. All timestamps are RFC 3339 UTC
 removed. The receiver recomputes `manifest_sha256` and `generation_id` and
 rejects a mismatch with `422 manifest_checksum_mismatch`.
 
+`counts` is the raw total of every row in the snapshot database. It exists for
+the receiver's integrity check (`COUNT(*)` per table must match) and for
+archival completeness. It is not a research-activity total. `counts_scope`
+records the research view: `research` omits scripted (`sessions.trigger=mock`),
+mock-provenance (`sessions.model_meta.kind=mock`), synthetic-mode
+(`sessions.mode=synthetic`) sessions and synthetic-world observations, and
+`excluded` is the per-table difference. Consumers that render research activity
+must use `counts_scope.research`; `counts_scope.excludes` lists the exact
+predicates so the subtraction is auditable. Both blocks are additive v1
+fields; a v1 receiver that only verifies `counts` remains compatible.
+
 `artifacts` lists only registered `artifacts` rows whose recorded path resolves
 to a regular file inside Gochu's allowed roots, with no symlink component. A
 registered artifact whose file is missing is listed with `"missing": true` and
-is not uploaded; the API then reports it as not retrievable.
+is not uploaded; the API then reports it as not retrievable. A path containing
+`..` or `~`, a Windows drive path, or control characters is forbidden: the
+snapshot rewrites that row's `path` to its basename (never the traversal string)
+and omits the row from `artifacts`, so a rejected path cannot leak back into the
+published database.
+
+Schema v2 adds provenance and lifecycle data to the snapshot: observation
+columns `requested_url`, `final_url`, `retrieved_at`, `http_status`,
+`content_type`, `raw_sha256` and `provenance_json`; the `observation_sources`
+table; the `question_events` table; prediction resolution columns
+(`target_key`, `context_json`, `resolved_by_kind`, `resolved_by_id`,
+`resolved_session_id`, `resolved_at`, `resolution_note`); artifact
+`content_type`/`step_id`/`source`; and session `prompt_sha256`,
+`config_sha256`, `server_json`, `git_commit` and `overrides_json`. Historical
+rows are copied unchanged; columns that did not exist when a row was created
+remain `NULL` and are serialized as `null`, never backfilled with invented
+values.
+
+`validation.foreign_keys` is `ok` only when `PRAGMA foreign_key_check` returns
+no rows for the sanitized snapshot. A dangling `observation_sources` or
+`question_events` edge aborts the snapshot before publication; the publisher
+does not upload a generation whose counts are internally inconsistent. The
+receiver repeats both the count and foreign-key checks at commit.
 
 ## 4. Authentication and transport
 
@@ -248,8 +317,11 @@ The receiver, in order:
    and hash.
 3. Opens the staged database read-only and runs `PRAGMA integrity_check`
    (must be `ok`), checks required tables exist, reads `schema_migrations`
-   (`max(version)` must equal `schema_version`), and confirms row counts match
-   the manifest. Unknown/higher schema versions are rejected.
+   (`max(version)` must equal `schema_version`), confirms raw `COUNT(*)` per
+   table matches `manifest.counts` (the research view is `counts_scope` and is
+   not the receiver's consistency check), and runs `PRAGMA
+   foreign_key_check` (no dangling `observation_sources` or `question_events`
+   edges). Unknown/higher schema versions are rejected.
 4. Rejects any staged path that is not a regular file, is a symlink, or escapes
    the generation's staging directory.
 5. Atomically activates: `rename` the fully validated staging directory to
@@ -323,7 +395,7 @@ adds:
   "source_id": "src-...",
   "generation_id": "g-0000000042-...",
   "sequence": 42,
-  "schema_version": 1,
+  "schema_version": 2,
   "snapshot_created_at": "2026-12-03T18:30:00Z",
   "received_at": "2026-12-03T18:31:02Z",
   "age_seconds": 63.4,
@@ -348,6 +420,60 @@ Honesty rules:
   rather than “running now”.
 - Live mode keeps current behavior and omits `sync` (or reports
   `"mode": "live"`); consumers must tolerate both.
+
+`/v1/status` and `/v1/current` also expose two separate clocks so replication
+freshness is never confused with research activity:
+
+```json
+"freshness": {
+  "kind": "replica_snapshot",
+  "generated_at": "2026-12-03T18:30:00Z",
+  "received_at": "2026-12-03T18:31:02Z",
+  "age_seconds": 63.4,
+  "stale": false,
+  "stale_after_seconds": 1800,
+  "generation_id": "g-0000000042-3f9a1c0b77de54aa"
+},
+"agent_activity": {
+  "determinable": false,
+  "session_current": false,
+  "reason": "replica serves an immutable generation; it cannot observe live agent activity"
+}
+```
+
+`freshness` describes the data being served. `agent_activity` describes whether
+the API can actually observe the agent; in replica mode it is always
+`determinable: false`. A fresh generation is not evidence that the agent is
+running, and an old generation is not evidence that it stopped.
+
+### 7.1 Schema v2 data through the replicated API
+
+Replication copies the new tables and columns verbatim after sanitization, so
+the replica API serves the same provenance and lifecycle fields as live mode:
+
+- Observations include `requested_url`, `final_url`, `retrieved_at`,
+  `http_status`, `content_type`, `raw_sha256`, parsed `provenance`, and
+  structured `sources` from `observation_sources`.
+- Questions include `latest_conclusion`, `conclusions`, `status_history` and
+  `lifecycle_events`; `/v1/questions/{id}/thread` includes the events and
+  conclusions alongside the question tree.
+- Predictions include resolution provenance (`resolved_by_kind`,
+  `resolved_by_id`, `resolved_session_id`, `resolved_at`, `resolution_note`)
+  and experiment/preregistration linkage (`experiments`, `experiment_ids`,
+  `preregistered`).
+- Artifacts include `content_type`, `step_id`, `source`; content addressing is
+  unchanged (see section 8).
+- Sessions include sanitized `server`/`overrides`, `prompt_sha256`,
+  `config_sha256` and `git_commit`.
+
+`GET /v1/sources` aggregates recorded retrieval activity into domains, source
+labels, search engines, cache hits and PDF counts. Both live and replica modes
+apply the same research defaults: scripted (mock) sessions and synthetic
+calibration observations are excluded unless `include_mock`,
+`include_synthetic` or `raw=true` is passed. Detail endpoints by id remain
+archival, so a record excluded from ordinary lists is still reachable when its
+id is known. These counts describe fetching, not editorial importance; the
+observatory must not rank or promote material because it was fetched often.
 
 A request reads `current.json` once and pins that generation for its whole
 lifetime (database and artifacts from the same directory). A concurrent
@@ -386,20 +512,121 @@ run in `live` mode with no change to its configuration.
 The publisher exports only research data:
 
 - `sessions.pid` is removed; `sessions.model_meta_json` keeps `kind`, `model`
-  and `stream` but drops `host` and `port`.
+  and `stream` but drops `host` and `port`. `sessions.server_json` and
+  `sessions.overrides_json` are sanitized before export: secret-like keys
+  (`token`, `api_key`/`apikey`, `access_token`, `refresh_token`, `id_token`,
+  `private_key`, `authorization`, `password`, `secret`, credentials,
+  environment/argv fields and variants containing those tokens) are dropped,
+  and absolute host paths are reduced to repository-relative or basename form.
+- The same JSON scrubbing applies to `observations.provenance_json`,
+  `question_events.evidence_json` and `predictions.context_json`. URLs,
+  titles, snippets, engine names, hashes, timestamps and status transitions
+  are preserved because they are the research provenance being replicated.
 - Absolute filesystem paths in host-metadata fields (`model`, `config`,
   `provenance`, experiment paths, artifact `path`) are redacted or made
-  repository-relative. Model reasoning and research text are preserved.
+  repository-relative. The host prefixes recognised by the scrubber and by the
+  denylist include `/home/`, `/Users/`, `/root/`, `/etc/`, `/usr/`, `/proc/`,
+  `/run/`, `/var/`, `/opt/`, `/srv/`, `/mnt/`, `/data/`, `/tmp/`, `/sbin/`,
+  `/bin/` and Windows drive paths. Relative paths containing `..` or `~` are
+  reduced to their basename. Model reasoning and ordinary research text are
+  preserved.
 - `status.json` drops process ids, host paths, model binary/model/template
   paths, `owned`, and argv details; it keeps the honest research state,
-  timestamps, counts and evidence balance.
+  timestamps, counts and evidence balance. If no readable status export exists,
+  the publisher derives the status from the snapshot and applies the same
+  research default as the API: the newest non-mock, non-synthetic session is
+  reported and `counts`/`evidence_balance` exclude mock sessions and
+  synthetic-world observations. The derived document records the exclusion
+  predicates and per-table excluded totals under `counts_scope`. The
+  `include_mock`/`include_synthetic` query flags on `/v1/status` (and the
+  equivalent live flags) select the research scope used by the derived
+  fallback only; when a readable status export exists it is served as written,
+  so those flags do not rewrite already-recorded export counts.
 - Only registered artifacts inside the allowed roots are included, as regular
   files with no symlink component. Logs, `state/server/`, tokens, journal files,
-  config, input drop-boxes and unpublished files are never exported.
-- Before upload, the publisher scans the sanitized database, status and artifact
-  bytes for a denylist (`/home/`, `/Users/`, `api.token`, private-key markers,
-  common credential prefixes). A hit aborts publication and reports the field;
-  it does not silently publish.
+  config, input drop-boxes and unpublished files are never exported. A
+  forbidden artifact path is replaced by its basename in the snapshot rather
+  than written back verbatim.
+- Before upload, the publisher scans every text value in the sanitized
+  database (including observation content, step `detail_json`, URLs,
+  provenance and redirect fields), the canonical manifest, the status document,
+  and each artifact body. A value is scanned raw, percent-decoded (up to two
+  levels), after bounded base64 decoding, and after expanding JSON backslash
+  escapes (`\n`, `\r`, `\t`, `\b`, `\f`, `\"`, `\\`, `\/` and bounded
+  `\uXXXX`, including surrogate pairs). Escape expansion runs to a bounded
+  fixpoint of 16 passes: canonical JSON serialization adds one escape level, so
+  a value nested up to 12 levels is fully decoded, and the bound is high enough
+  to keep every intermediate form cheap to scan. If escapes remain after the
+  bound (deeply nested input, or non-JSON `\xNN` sequences), a normalized scan
+  copy replaces each residual escape with whitespace so its trailing letter
+  cannot act as a word byte and hide a following host path. Raw and every
+  decoded/normalized form are scanned. High-signal denylist patterns cover
+  private-key markers, common credential prefixes (`sk-`, `sk-proj-`,
+  `sk-ant-`, `gsk_`, `hf_`, AWS `AKIA`, GitHub, Slack, Google, GitLab, npm,
+  PyPI), `Authorization: Basic`/`Bearer` headers, bearer tokens, URL userinfo,
+  query-string tokens, and
+  `api_key`/`token`/`password`/`secret`/`private_key` assignments.
+  The always-on high-confidence patterns are also applied to a POSIX-normalized
+  scan copy of every decoded form. Each absolute-path token has repeated
+  slashes collapsed, `.` segments removed, `..` segments resolved lexically
+  (never above the root), a trailing slash dropped and a trailing `-` backup
+  suffix stripped, and an NFC copy is scanned so canonically equivalent Unicode
+  usernames match. Thus `/etc//passwd`, `/etc/./passwd` and
+  `/etc/foo/../passwd` are equivalent to `/etc/passwd`, `/home//álice` is
+  equivalent to `/home/álice`, and `/etc/passwd-` is equivalent to
+  `/etc/passwd`. Broad URL-scoped prefix patterns are deliberately not applied
+  to the normalized copy, because normalizing a URL's host and path could turn
+  ordinary search-result text into a false positive.
+  Broad absolute host-path patterns are not applied inside the contents of an
+  `http(s)` URL (path or query): a search-result URL such as `?file=/tmp/x` is
+  normal URL text, not a host-path leak. A high-confidence set aborts
+  even inside URL path/query text, because a real publication has no reason to
+  carry these locations and the policy prefers flagging over publishing:
+  `/etc/passwd` and `passwd-`, `/etc/shadow` and `shadow-`, `/etc/group` and
+  `group-`, `/etc/gshadow` and `gshadow-`, `/etc/sudoers`, `/etc/ssh/` and
+  `/etc/hosts`; `/home/<user>` and `/Users/<user>` (any non-slash,
+  non-whitespace user segment, including Unicode usernames; a user segment is
+  required, so `?next=/home` and `https://example.com/home/` still publish);
+  `/root/`; `/proc/<anything>` (including `cpuinfo`, `self` and numeric pids);
+  `/run/`; `/var/lib/`; and `/var/log/`. The user segment must contain at least
+  one non-delimiter character, so bare directory references and URL
+  punctuation do not match. This deliberately flags an ambiguous URL such as
+  `https://example.com/home/alice`; ordinary search results (Wikipedia
+  `Foo_(bar)` paths, `?file=/tmp/x`, `/data/paper.pdf`, `/opt/lookalike`,
+  `?next=/home`, `/etc/passwords`, `/etc/hostname`, `/procurement/`,
+  `/runway/`, `/variable/lib`) still publish.
+  A URL span ends at every Unicode separator, format and control code point:
+  categories `Zs`/`Zl`/`Zp` (including U+1680, U+2028/U+2029, U+202F, U+205F,
+  U+3000), `Cf` (including U+00AD, U+061C, U+180E, U+200E/U+200F,
+  U+202A-U+202E, U+2060-U+2064, U+2066-U+2069, U+200B/U+200C/U+200D, U+FEFF)
+  and `Cc` (C0/C1 controls and 0x7F), plus the default-ignorable and
+  invisible-modifier ranges U+00AD, U+034F, U+061C, U+115F-U+1160,
+  U+17B4-U+17B5, U+180B-U+180F, U+200B-U+200F, U+202A-U+202E,
+  U+2060-U+206F, U+3164, U+FE00-U+FE0F, U+FEFF, U+FFA0, U+FFF0-U+FFF8,
+  U+1BCA0-U+1BCA3, U+1D173-U+1D17A and U+E0000-U+E0FFF. The explicit ranges
+  cover invisible code points that fall in categories the category test would
+  otherwise treat as URL text (combining marks, Hangul fillers, variation
+  selectors, tag characters and unassigned specials). The check decodes UTF-8
+  code points and classifies them by Unicode category instead of enumerating
+  bytes, so a newly added invisible code point cannot bypass it, while visible
+  letters, numbers, punctuation, symbols, ordinary combining marks (for example
+  a decomposed `café`) and emoji inside a non-ASCII URL path are never mistaken
+  for terminators.
+  `,`, `;` and `|` are valid URL bytes: they end a span only when a
+  host-path-looking value follows before the next token boundary and no query
+  or fragment marker precedes it. Thus `...x,/home/alice` still aborts while an
+  ordinary search-result URL such as `?q=alpha,beta&file=/tmp/x` publishes.
+  A balanced `)`, `]` or `}` stays in the URL (for example Wikipedia's
+  `Foo_(bar)`), but the span ends immediately after the closer so a path that
+  merely follows the bracket is still scanned
+  (`Foo_(bar)/etc/passwd` aborts). A direct `?`/`#` continuation, or a bracket
+  already inside a query/fragment (`?q=Foo_(bar)&x=1`), remains URL-scoped.
+  An unmatched closing or opening bracket ends the span so the following text
+  is scanned (conservatively preferring an aborted publication over a leaked
+  host path). Credential patterns still apply everywhere, including URL query
+  strings. A hit aborts publication and reports the pattern and field; nothing
+  is uploaded. Row-level scanning always runs even when a whole-file scan is
+  clean.
 
 The replica API applies its existing status sanitizer again at serve time as
 defense in depth.
@@ -433,15 +660,39 @@ format.
 - Snapshot creation uses `sqlite3.Connection.backup()` on a read-only source
   connection. The copy is sanitized, vacuumed with `secure_delete=ON`, forced to
   `journal_mode=delete`, and checked with `PRAGMA integrity_check`.
-- The status export is sanitized before it enters the generation. The replica
-  API applies the existing status sanitizer again at serve time.
-- Artifacts are re-hashed at snapshot time; the snapshot database's
-  `artifacts.hash`/`size` are updated to the actual content so replica
-  resolution by hash works. Missing allowed-root files are listed with
-  `"missing": true`; forbidden/outside/symlink paths are omitted.
-- The denylist is applied to the sanitized database bytes, status bytes, each
-  artifact body and the canonical manifest. A hit aborts the whole publication
-  with a precise location; nothing is uploaded.
+- The status export is sanitized before it enters the generation. When no
+  readable export exists, the derived fallback reports only a research-scoped
+  session and research-scoped counts/evidence, with `counts_scope.excluded`
+  recording what was hidden. The replica API applies the existing status
+  sanitizer again at serve time.
+- Artifacts are re-hashed and scanned at snapshot time from a single
+  descriptor opened with `O_NOFOLLOW|O_NONBLOCK` and `fstat`-checked as a
+  regular file, so a symlink, FIFO or content swap between path validation and
+  the read is rejected rather than followed. Hashing and denylist scanning are
+  streamed in bounded chunks (with an overlap so a pattern crossing a chunk
+  boundary is still seen); the 100 MiB per-artifact and 1 GiB aggregate budgets
+  are enforced while streaming, so the payload is never held in memory at once.
+  The snapshot database's `artifacts.hash`/`size` are updated to the actual
+  content so replica resolution by hash works. Missing allowed-root files are
+  listed with `"missing": true`; forbidden/outside/symlink paths are omitted and
+  their recorded path is replaced by a safe basename. Both budgets match the
+  receiver's declared upload limits.
+- Harness-owned exports are written with symlink-safe helpers: every path
+  component is lstat-ed and opened with `O_NOFOLLOW`, new files use
+  `O_CREAT|O_EXCL`, and atomic renames never follow a planted link. Reads also
+  open non-blocking and re-check the descriptor, so a stat-to-open swap to a
+  FIFO cannot hang the harness. `lab/out/feed.md` history is read with an 8 MiB
+  cap; an oversized model-written feed is discarded on the next append instead
+  of being read into memory. A model that replaces `lab/out`, `lab/in`,
+  `lab/out/status.json`, `lab/out/feed.md` or `lab/in/observations.json` with a
+  symlink makes the harness write fail closed instead of reading or overwriting
+  a host file.
+- The denylist is applied row by row to every published database text value,
+  then to the status document, each artifact body and the canonical manifest
+  (the raw database bytes are a final backstop). Matching considers the raw
+  value, percent-decoded values and bounded base64 decodings. A hit aborts the
+  whole publication with a precise location; nothing is uploaded. Row-level
+  scanning is not skipped just because a whole-file scan is clean.
 - Triggers: manual, the `gochu-publish.timer` systemd unit (~5 minutes), and a
   best-effort detached process after a completed or interrupted `gochu run`.
   The research loop never waits for the publisher and makes no network call on

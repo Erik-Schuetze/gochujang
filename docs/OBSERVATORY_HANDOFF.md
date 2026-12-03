@@ -16,6 +16,14 @@ The harness now ships a separate, versioned HTTP JSON API:
 
 - Contract and examples: `docs/API.md`; OpenAPI: `docs/openapi.json` and
   `/v1/openapi.json`.
+- Schema v2 provenance is exposed through the read API: observations carry
+  `requested_url`, `final_url`, `retrieved_at`, `http_status`, `content_type`,
+  `raw_sha256`, parsed `provenance`, and structured `sources`; questions carry
+  `latest_conclusion` and lifecycle events (also in `/v1/questions/{id}/thread`);
+  predictions carry resolution provenance and experiment/preregistration
+  linkage; artifacts carry `content_type`/`step_id`/`source`; sessions carry
+  sanitized provenance. `GET /v1/sources` aggregates domains, sources, engines,
+  cache hits and PDF counts.
 - Read-only: `state/gochu.db` is opened `mode=ro` / `query_only=ON`; the API
   never writes, migrates, starts/stops Gochu, or calls the model.
 - Independent lifecycle: it stays available while Gochu is idle or stopped.
@@ -87,18 +95,20 @@ Because WAL is enabled, a reader also needs read access to `gochu.db-wal` and
 
 | Table | Use |
 |---|---|
-| `sessions` | timeline, states, mode, summary, started/ended |
+| `sessions` | timeline, states, mode, summary, started/ended, prompt/config hashes, git commit, sanitized server/overrides |
 | `steps` | per-step trail (`phase`, `kind`, `status`, `detail_json`) |
-| `observations` | world, action, features, trust, noise, held-out flag, hash |
-| `questions` | text, kind (exploratory/formal), status, origin_json |
+| `observations` | world, action, features, trust, noise, held-out flag, hash, `requested_url`, `final_url`, `retrieved_at`, `http_status`, `content_type`, `raw_sha256`, `provenance_json` |
+| `observation_sources` | ranked web sources per observation: url, title, snippet, engine, retrieved_at |
+| `questions` | text, kind (exploratory/formal), status, origin_json, latest conclusion via `question_events` |
+| `question_events` | question lifecycle transitions and conclusion evidence |
 | `theories` | versions, statement, mechanism, confidence, supersedes |
-| `predictions` | target/expected, resolved, error_kind/value, Brier |
+| `predictions` | target/expected, resolved, error_kind/value, Brier, resolution provenance, preregistration context |
 | `revisions` | theory update history |
-| `experiments` | frozen dir, code hash, mode, criteria, result, conclusion |
+| `experiments` | frozen dir, code hash, mode, criteria, result, conclusion, prediction link |
 | `experiment_runs` | stdout paths, exit code, metrics, artifacts |
 | `surprises` | prediction violations and classification |
 | `episodes` | durable session summaries and next steps |
-| `artifacts` | path, hash, size, manifest |
+| `artifacts` | path, hash, size, manifest, content_type, step_id, source |
 | `notes` | free-form research notes |
 | `retrieval_log` | query/result history |
 
@@ -115,6 +125,25 @@ Useful invariants for the UI:
   Evidence balance is a diagnostic, not a score.
 - `steps.status` is harness-recorded. Do not derive activity counts from model
   text in `detail_json`.
+- `observation_sources` is retrieval provenance, not endorsement. A high-ranked
+  or frequently fetched domain is not therefore editorially important.
+- Last-write question state is derived from `question_events`; render
+  `latest_conclusion` as the current conclusion and keep earlier events as
+  history. Never delete or overwrite prior conclusions.
+- A resolved prediction names what resolved it (`resolved_by_kind`,
+  `resolved_by_id`, `resolved_session_id`) and why (`resolution_note`); show
+  that provenance instead of presenting resolution as self-evident.
+- Mock (`sessions.trigger='mock'`) and synthetic-world observations are
+  archival. The API excludes them from ordinary lists and aggregates by
+  default; explicit `include_mock`, `include_synthetic` or `raw=true` exposes
+  them. Detail reads by id remain available. Do not silently promote archival
+  data into the main research narrative.
+- Replication freshness (`sync`/`freshness`) and research activity
+  (`agent_activity`) are different questions. A fresh snapshot does not mean
+  the agent is running; a stale snapshot does not mean it stopped.
+- Fetch volume, source counts and retrieval frequency are operational
+  measurements. The observatory must not infer editorial importance, quality or
+  scientific priority from them.
 
 ## Status files
 

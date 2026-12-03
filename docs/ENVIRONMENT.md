@@ -61,6 +61,15 @@ LAN SearXNG at `http://192.0.2.22:8080` returns JSON. DuckDuckGo HTML is
 bot-challenged and is not used. Page fetches go through a harness-side policy
 (public IPs only, HTTP/HTTPS, redirect cap, byte cap, content-type allowlist).
 
+## Discovery
+
+Verified 2026-12-03: `https://en.wikipedia.org/w/api.php` with
+`generator=random` returns one article with `extract`, `fullurl`, `categories`
+and `pageid`. `DiscoveryWorld` samples it harness-side, checks the public host,
+caps bytes and text, retries unusable pages, and records provenance. The sample
+used in verification was `Eugnosta ussuriana` (pageid 41951261). Discovery needs
+no credential and adds no new dependency.
+
 ## Ports / servers
 
 8080/8081/8082/8083 were free at verification time. Gochu only stops a process

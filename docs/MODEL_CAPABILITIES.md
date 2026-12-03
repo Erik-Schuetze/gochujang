@@ -19,6 +19,11 @@ card claims. Re-run `gochu probe` after any binary/model/template change.
   - calls: [{'name': 'submit_test', 'arguments': '{"value":42}', 'parsed': {'value': 42}}]
 - Forced tool choice: PASS
   - calls: [{'name': 'submit_test', 'arguments': '{"value":7}', 'parsed': {'value': 7}}]
+- `tool_choice="required"`: PASS (live check 2026-12-03, build 11856)
+  - with `thinking=True` and a 512-token cap: `world_list`
+  - with `thinking=False` and a 512-token cap: `world_list`
+  - used by the loop after a text-only turn; the recovery call disables thinking
+    so reasoning cannot consume the whole cap before the tool call is emitted
 - XML fallback parser: PASS
   - parsed: [{'name': 'submit_test', 'parsed': {'value': 7}}]
 

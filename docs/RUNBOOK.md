@@ -122,6 +122,151 @@ Notes:
 - `state/` is `0700`; it is never mounted into the sandbox.
 - If `doctor` fails the sandbox canary, do not run code; fix `bwrap` first.
 
+## Sandbox containment guarantees
+
+Every command executed through `sandbox.run` (Python, shell, and frozen
+experiments) is constrained. There are two possible containment modes, and
+every result states which one applied in `RunResult.aggregate_containment`
+(also in `as_dict()`, the doctor canary output, and any persisted result):
+
+- `"cgroup"`: the whole bubblewrap tree runs in a transient
+  `systemd-run --user --scope` unit with aggregate `MemoryMax`,
+  `MemorySwapMax=0`, `CPUQuota` and `TasksMax`, and `KillMode=control-group`.
+  Memory, CPU and task limits therefore cover the *sum* of all descendants.
+  `RunResult.cgroup_unit` records the exact transient unit name.
+- `"per_process"`: cgroup delegation is unavailable, so only the inherited
+  kernel RLIMITs apply. These are **not** aggregate: there is no whole-tree
+  memory or CPU cap. This is a deliberately documented, weaker mode.
+
+Limits come from `[sandbox]` in `config/gochu.toml`:
+
+| Setting | `cgroup` mode | `per_process` fallback |
+|---|---|---|
+| `memory_mib` | `MemoryMax` + `MemorySwapMax=0` on the whole tree (aggregate) | `RLIMIT_AS` on each process; N processes can each use `memory_mib` with **no aggregate cap** |
+| `cpus` | `CPUQuota=<cpus*100>%` on the whole tree | no quota; per-process `RLIMIT_CPU` backstop of `ceil(cpus * timeout_s) + 5`s (or `cpu_hard_s`), applied independently to each process |
+| `tasks` | `TasksMax` on the whole tree (aggregate) | `RLIMIT_NPROC` per sandbox user namespace; bounds that namespace, not a cgroup task count |
+| `fsize_mib` | `RLIMIT_FSIZE` per file | `RLIMIT_FSIZE` per file |
+| `dir_mib` | byte growth detection only (below) | byte growth detection only (below) |
+| `max_files` | new-file count detection only (below; `0` disables the static bound) | new-file count detection only (below) |
+| wall clock | `timeout_s`/`wall_s` kill | `timeout_s`/`wall_s` kill |
+
+The in-sandbox trampoline applies `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`,
+`RLIMIT_FSIZE` and disables core dumps before exec'ing the command, so every
+descendant inherits them. `RLIMIT_NPROC` is set *after* bubblewrap creates the
+user namespace; it is counted against that namespace rather than the host UID's
+process count. If the RLIMITs cannot be installed the run fails with
+`SandboxError` instead of proceeding unlimited.
+
+### Aggregate containment is mandatory when configured
+
+`[sandbox] require_cgroup = true` (default `false`) fails closed: if cgroup
+delegation is not available, `sandbox.run` raises `SandboxError` and **no
+command runs**. With the default `false`, the run proceeds in `per_process`
+mode and the weaker bounds above are recorded honestly. `systemd-run` must be
+able to reach the user bus (`DBUS_SESSION_BUS_ADDRESS` / `XDG_RUNTIME_DIR`).
+
+### Disk growth is detection, not a hard quota
+
+`dir_mib` is a budget for *growth* of the run's lab directory relative to the
+size measured before the run (`0` disables it). It is sampled every 10 ms while
+the run is live **and once after exit**, and the same post-exit check runs on
+cleanup/exception paths. A quick writer that exits between samples is therefore
+still marked `limit_hit="disk"` and logged, but the bytes already written cannot
+be prevented: grow faster than one sample interval and the run can overshoot by
+an arbitrary amount. On a disk hit the harness does **not** delete lab outputs.
+Use `fsize_mib` for a hard per-file cap; `dir_mib` is not a filesystem quota.
+
+`max_files` (and the per-session `[session] max_files_hard`, default 5,000)
+bounds the number of **new filesystem entries**: regular files (including
+zero-byte files), directories and symlinks. Symlinks are counted but never
+followed. A byte budget alone cannot stop a run from creating tens of thousands
+of empty files, empty directories or symlinks: that consumes inodes and makes
+each 10 ms accounting scan progressively more expensive. Every model-initiated
+sandbox run receives the smaller of the static `max_files` bound and the
+session's remaining entry budget; the poller kills the run when entry growth
+exceeds it and the post-run scan charges every new entry even if the run exited
+first. Directory metadata (`st_size`) is charged to the byte budget as well, so
+``mkdir`` floods cannot retain uncharged blocks. Reaching either budget exactly
+is accepted once and then exhausts the session: further file writes, artifacts
+and sandbox runs are refused. Lab outputs are never deleted, and both byte and
+entry accounting are persisted under `state/session_budget/`. If that state
+cannot be read or written, the session fails closed instead of restoring an
+empty budget.
+
+Entry detection is a bound, not a hard quota. The poller samples every 10 ms
+and stops a scan as soon as the entry budget is already exceeded, but a writer
+that creates entries faster than the harness can walk them can overshoot before
+the kill lands. Measured on a tmpfs lab with the default 5,000-entry session
+budget, a pure 50,000-`mkdir` burst (about 0.37 s uninterrupted) was stopped at
+about 13,400 retained directory entries (~0.11 s); a pure 50,000-symlink burst
+was stopped at about 10,300 entries (~0.12 s). With a 200-entry cap the same
+bursts stopped at about 3,100 directories and 3,400 symlinks. Overshoot grows
+with the write rate and the per-scan walk cost; set `max_files` /
+`max_files_hard` below the inode headroom the filesystem must keep and treat
+the residual as detection-only, like `dir_mib`.
+
+### How failures are classified
+
+Classification prefers real signals and systemd state over model-visible text:
+
+1. disk growth observed (live or post-exit) -> `disk`
+2. wall deadline reached -> `wall_timeout`
+3. process killed by `SIGXCPU` (`RLIMIT_CPU`) -> `cpu`
+4. systemd scope `Result=oom-kill`, including aggregate multi-process OOM
+   (the client may observe `SIGKILL` or `SIGTERM`) -> `memory`
+5. otherwise, for failed runs only, supplementary stderr markers identify the
+   signal-less failures: `RLIMIT_AS` (`MemoryError`/`ENOMEM`) -> `memory` and
+   `RLIMIT_NPROC` fork `EAGAIN` -> `tasks`
+
+A successful run never has its stdout/stderr markers interpreted, and a real
+signal always wins over a contradictory marker (for example, a deliberately
+printed `MemoryError` cannot disguise `SIGXCPU`). A hit is logged as
+`gochu sandbox: run terminated by ... limit ...` and appended to the run's
+captured stderr as a supplementary note.
+
+### Reporting and termination
+
+- `RunResult.limit_hit`, `.limits`, `.aggregate_containment` and
+  `.cgroup_unit` (all in `as_dict()`) record what actually happened.
+- `gochu doctor` canary output reports `limits`, `aggregate_containment`,
+  `cgroup_unit`, and exercises memory exhaustion (directly and from a forked
+  child), a process explosion, and an actual CPU burn (a child lowers its own
+  CPU limit and must die by `SIGXCPU`). `limits_ok` must be `ok`.
+- The canary probe is passed with `python -c`; the harness never writes a probe
+  file into the lab at a predictable path. A planted symlink in the lab cannot
+  redirect a harness-side write onto a host file. The lab root itself is lstat
+  checked and must be a real directory, not a symlink.
+
+Termination kills the scope's cgroup (`KillMode=control-group`, all
+descendants) **first**, then sends `SIGKILL` to the direct child's own process
+group only while that child is still alive; it never derives a target from the
+harness process group. `systemctl` is only ever invoked for generated
+`gochu-sbx-*` unit names (`_owned_unit`), and every run -- including a normal
+exit -- stops and resets its unit so no transient scope is orphaned.
+`bwrap --unshare-pid --die-with-parent` guarantees PID-namespace teardown.
+Unrelated processes, including an externally managed model server, are in
+different cgroups/sessions and are never signalled. `disk_usage_bytes(path)` is
+a cheap recursive size that counts regular files, directories and symlinks
+(symlinks are not followed; directory metadata is included); only the mounted
+lab path is measured.
+
+### When attended operation is required
+
+Run sandboxed workloads attended (or enable `require_cgroup = true` and fix
+delegation first) when any of the following holds:
+
+- the host reports `aggregate_containment = "per_process"` and the workload can
+  spawn subprocesses or allocate substantial memory (aggregate memory and CPU
+  are unbounded in that mode);
+- the workload is untrusted or model-generated and has not been observed to be
+  single-process, low-memory, and finite;
+- `gochu doctor` cannot pass the sandbox canary;
+- disk behavior matters: `dir_mib` only detects overshoot, it does not prevent
+  it, so a hostile or runaway writer needs an externally enforced quota.
+
+For unattended production runs, set `require_cgroup = true` so an unavailable
+cgroup still fails closed instead of silently degrading.
+
 ## Recovery
 
 A session killed with SIGKILL leaves `sessions.status=running`. The next run

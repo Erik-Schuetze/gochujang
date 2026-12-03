@@ -367,7 +367,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("run", help="run one bounded session")
     sp.add_argument("--once", action="store_true", default=True)
     sp.add_argument("--mock", action="store_true", help="scripted backend, no model")
-    sp.add_argument("--mode", choices=["open", "synthetic"], default="open")
+    sp.add_argument("--mode", choices=["open", "synthetic", "wander"],
+                    default="open",
+                    help="open (restored brief), synthetic (calibration), or "
+                         "wander (independent context with one sampled source)")
     sp.add_argument("--attach", action="store_true", help="use an already-running server")
     sp.add_argument("--keep-server", action="store_true")
     sp.add_argument("--max-turns", type=int, default=None)

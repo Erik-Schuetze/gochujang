@@ -35,6 +35,7 @@ repository.
 ./bin/gochu eval synthetic         # C1/C2 scoring machinery (no GPU)
 ./bin/gochu run --mock             # deterministic plumbing session
 ./bin/gochu run --once             # one real open-ended session
+./bin/gochu run --once --mode wander   # independent context from one sampled source
 ./bin/gochu status
 ./bin/gochu trail
 ./bin/gochu-api --check         # validate the read-only API
@@ -80,6 +81,14 @@ python3 -I -m unittest discover -s tests -v
   our interpretation.
 - **Enforce outside the model.** bwrap hides the host home, network, and GPU;
   paths are confined; only an owned llama-server is ever stopped.
+- **Discovery is an offer, not an assignment.** `discover` samples a public
+  MediaWiki article in the harness, so the agent does not have to invent a random
+  topic or formulate a search query. It may ignore every sample. `--mode wander`
+  starts an independent context from one sample without the accumulated brief.
+- **A tool call is the unit of work.** A text-only turn forces the next call to
+  use a tool; a second text-only turn ends the session. Recent observations are
+  written to `lab/in/observations.json` so analysis does not require transcribing
+  a table into a large tool argument.
 - **The Observatory interface is read-only.** `bin/gochu-api` serves the canonical
   SQLite record, status exports and registered artifacts on an independent
   lifecycle, or an immutable replicated generation in k3s. The M6 web dashboard

@@ -7,12 +7,10 @@ import os
 import shutil
 import socket
 import subprocess
-import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import sandbox, util
+from . import net, sandbox, util
 from .server import ServerManager, port_free, vram_used_mib
 
 
@@ -117,12 +115,16 @@ def run_doctor(paths, cfg, *, include_network: bool = True,
     # web (optional)
     if include_network:
         web = cfg.get("web", {})
-        url = str(web.get("searxng", "")).rstrip("/") + "/search?" + \
-            urllib.parse.urlencode({"q": "test", "format": "json"})
         try:
-            with urllib.request.urlopen(url, timeout=8) as resp:
-                ok = resp.status == 200
-            checks.append(_check("web_search", ok, {"searxng": web.get("searxng")},
+            # Use the same hardened network core as the web world rather than
+            # urllib.  The SearXNG origin is reserved for search(), so the
+            # diagnostic must exercise that path too.
+            policy = net.HttpPolicy.from_config(
+                web, connect_timeout=8.0, read_timeout=8.0)
+            response = net.search("gochu connectivity check", policy)
+            checks.append(_check("web_search", True,
+                                 {"searxng": web.get("searxng"),
+                                  "results": len(response.results)},
                                  required=False))
         except Exception as exc:
             checks.append(_check("web_search", False,

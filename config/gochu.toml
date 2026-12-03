@@ -43,33 +43,78 @@ completion_tokens_soft = 12000
 completion_tokens_hard = 20000
 prompt_tokens_soft = 80000
 prompt_tokens_hard = 150000
+# After one text-only turn, force a tool call with a smaller cap.  A second
+# text-only turn ends the session instead of spending the whole budget on prose.
+text_only_turns_hard = 2
+text_only_retry_tokens = 1024
 
 [sandbox]
 enabled = true
+# Refuse to run when cgroup resource controls are unavailable instead of
+# degrading to best-effort limits.  This workstation is the observation-period
+# baseline: cgroups are required here, while the code default (DEFAULTS) stays
+# false for portability to hosts without usable cgroups.
+require_cgroup = true
 memory_mib = 2048
 wall_s = 300
 wall_hard_s = 600
 cpus = 2
 tasks = 64
 fsize_mib = 50
+# Byte-growth detection.  Zero-byte files add no bytes but still consume
+# inodes and make accounting scans expensive, so max_files bounds per-run
+# new regular files too (including empty files; 0 disables the static bound,
+# while the session's remaining file budget is always applied dynamically).
 dir_mib = 200
+max_files = 5000
 output_bytes = 10485760
 python = "/usr/bin/python3"
 
 [web]
 searxng = "http://192.0.2.22:8080"
+# Read-only public web.  Both toggles fail closed: false refuses the tool call.
+search_enabled = true
+fetch_enabled = true
+# SearXNG safe-search level: 0 off, 1 moderate, 2 strict.
+safesearch = 1
+timeout_s = 15
 max_redirects = 3
 max_raw_bytes = 2097152
 max_text_bytes = 20480
-timeout_s = 15
-fetch_enabled = true
 search_results = 6
+max_query_chars = 300
+cache_ttl_s = 900
+cache_max_bytes = 33554432
+per_domain_min_interval_s = 1.0
+# Session-level budgets enforced by the harness, not the model.
+max_downloads_per_session = 40
+max_download_bytes_per_session = 52428800
+user_agent = "gochu/0.1 (+https://gochu.erik-schuetze.dev)"
+
+[discovery]
+# Harness-side random sampling of public material.  Sampling happens outside
+# the model; the result is recorded as an observation with provenance.
+enabled = true
+sources = ["wikipedia", "openalex"]
+timeout_s = 20
+max_bytes = 1048576
+max_text_bytes = 12000
+attempts = 3
+user_agent = "gochu/0.1 (open-ended research; Wikimedia API)"
+
+[synthetic]
+# Calibration is available through --mode synthetic, `eval synthetic`, and
+# explicit tests.  Ordinary open sessions hide synthetic observations by default.
+available_in_open = false
 
 [session]
 context_budget_tokens = 20000
 tool_output_bytes = 8192
 max_model_turns = 10
-wander_every_sessions = 5
+# Per-session ceiling on new lab files (including zero-byte files).  A byte
+# budget alone does not bound inode use: 20,000 empty files cost zero bytes
+# but can exhaust a filesystem and slow every accounting scan.
+max_files_hard = 5000
 
 [api]
 # Read-only Observatory API.  Loopback-only by default.
