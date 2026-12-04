@@ -913,6 +913,51 @@ class SnapshotTests(unittest.TestCase):
             with self.subTest(escape=label):
                 self._build_aborts_with_note(value, f"json-{label}")
 
+    def test_windows_path_denylist_ignores_json_escapes_and_latex(self) -> None:
+        # A drive letter plus separator is not enough: serialized JSON text
+        # stores ``d:\n`` for the string ``d:`` followed by a newline escape,
+        # and prose/math carries LaTeX-style ``x:\y``.  None of these are
+        # Windows paths, so publication must not abort on them.
+        false_positives = (
+            "d:\\n",
+            "f:\\t",
+            "t:\\\"",
+            "a:\\u1234",
+            "x:\\r",
+            "x:\\y",
+            # A JSON newline escape followed immediately by prose text.
+            "linearity in y:\\ny=-1: y1=1.3864",
+            # The drive letter itself serialized as a Unicode escape.
+            "\\u0043:\\",
+        )
+        for value in false_positives:
+            with self.subTest(value=value):
+                self.assertFalse(scan_manifest({"value": value}),
+                                 msg=f"false positive: {value!r}")
+        store = Store(self.paths)
+        store.migrate()
+        store.add_note(session_id=self.ids["session"],
+                       text="escaped text: " + " ".join(false_positives))
+        store.close()
+        result = self._build("windows-escapes")
+        self.assertEqual(result.integrity, "ok")
+
+    def test_windows_drive_paths_are_still_detected(self) -> None:
+        paths = (
+            r"C:\Users\alice",
+            r"D:\data\file",
+            r"C:/Users/alice",
+            r"C:\Program Files\tool.exe",
+            r"E:/work/private/data.bin",
+            r"D:\Research\private\notes.txt",
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertTrue(scan_manifest({"value": path}),
+                                msg=f"not detected: {path!r}")
+        self._build_aborts_with_note(
+            r"leaked C:\Users\alice\secret.txt", "windows-real-path")
+
     def test_balanced_bracket_host_path_aborts_a_real_build(self) -> None:
         self._build_aborts_with_note(
             "https://example.com/Foo_(bar)/etc/passwd", "bracket")

@@ -93,8 +93,17 @@ _DENY_PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
         rb"(?:^|[^A-Za-z0-9_])/"
         rb"(?:etc|usr|root|proc|run|sbin|bin|tmp|var|opt|srv|mnt|data)/",
         re.MULTILINE)),
+    # A drive letter must be followed by a separator and then a genuine path
+    # segment (three ordinary name bytes).  A bare ``[A-Za-z]:[\\/]`` also
+    # matches serialized JSON text such as ``d:\n`` (the string ``d:`` followed
+    # by a newline escape), ``t:\"`` and LaTeX control sequences like ``x:\y``.
+    # Requiring a real segment keeps those out while still catching drive paths
+    # (``C:\Users\alice``, ``D:\data\file``, ``C:/Users/alice``).  A serialized
+    # ``\uXXXX`` escape is rejected explicitly: its four hex digits would
+    # otherwise look like a short segment.
     ("absolute-windows-path", re.compile(
-        rb"(?i)(?:^|[^A-Za-z0-9_])[A-Za-z]:[\\/]",
+        rb"(?i)(?:^|[^A-Za-z0-9_])[A-Za-z]:[\\/]"
+        rb"(?![uU][0-9A-Fa-f]{4})[A-Za-z0-9_.~-]{3}",
         re.MULTILINE)),
     # High-confidence host paths abort even inside an http(s) URL span.  A
     # search-result URL may legitimately contain a path that looks like
