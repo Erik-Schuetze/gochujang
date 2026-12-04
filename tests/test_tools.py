@@ -740,12 +740,18 @@ class WriteBudgetCoverageToolTests(ToolTestBase):
         self.assertIn("write budget exceeded", out["error"])
 
     def test_experiment_artifacts_are_charged(self):
-        self.cfg.data["session"]["written_bytes_hard"] = 2_000
+        # Let the proposal succeed regardless of filesystem directory-metadata
+        # size (a new directory's st_size is charged to the byte budget and
+        # differs between tmpfs and ext4), then budget the run relative to what
+        # the proposal actually charged.
+        self.cfg.data["session"]["written_bytes_hard"] = 100_000
         proposed = self.tools.dispatch("experiment_propose", {
             "title": "charged artifacts", "code": "print('x')\n"})
         self.assertNotIn("error", proposed)
         eid = proposed["experiment_id"]
         frozen = self.paths.root / self.store.get_experiment(eid)["frozen_dir"]
+        self.cfg.data["session"]["written_bytes_hard"] = (
+            self.tools.counters["written_bytes"] + 1_000)
 
         def fake(command, **kwargs):
             (frozen / "huge.bin").write_bytes(b"x" * 5_000)
@@ -757,12 +763,16 @@ class WriteBudgetCoverageToolTests(ToolTestBase):
         self.assertIn("write budget exceeded", out["error"])
 
     def test_experiment_result_json_is_charged(self):
-        self.cfg.data["session"]["written_bytes_hard"] = 2_000
+        # See test_experiment_artifacts_are_charged: budget the run relative to
+        # the actual proposal charge so directory metadata cannot break it.
+        self.cfg.data["session"]["written_bytes_hard"] = 100_000
         proposed = self.tools.dispatch("experiment_propose", {
             "title": "charged metrics", "code": "print('x')\n"})
         self.assertNotIn("error", proposed)
         eid = proposed["experiment_id"]
         frozen = self.paths.root / self.store.get_experiment(eid)["frozen_dir"]
+        self.cfg.data["session"]["written_bytes_hard"] = (
+            self.tools.counters["written_bytes"] + 1_000)
 
         def fake(command, **kwargs):
             # result.json is metrics, not an artifact copy, but it is still

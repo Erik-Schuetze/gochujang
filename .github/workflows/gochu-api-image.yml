@@ -27,8 +27,13 @@ jobs:
           python-version: "3.14"
       - name: Install pre-existing calibration test dependency
         # calibration.py (not the API/publisher image) uses numpy.  The
-        # container itself remains stdlib-only.
-        run: python3 -m pip install --disable-pip-version-check numpy
+        # sandbox tests also run /usr/bin/python3 inside bwrap, which only
+        # binds /usr, so the system interpreter needs numpy in addition to the
+        # setup-python runner.  The container itself remains stdlib-only.
+        run: |
+          python3 -m pip install --disable-pip-version-check numpy
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-numpy
       - name: Unit tests
         run: python3 -I -m unittest discover -s tests -v
 
