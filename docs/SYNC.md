@@ -527,9 +527,13 @@ The publisher exports only research data:
   repository-relative. The host prefixes recognised by the scrubber and by the
   denylist include `/home/`, `/Users/`, `/root/`, `/etc/`, `/usr/`, `/proc/`,
   `/run/`, `/var/`, `/opt/`, `/srv/`, `/mnt/`, `/data/`, `/tmp/`, `/sbin/`,
-  `/bin/` and Windows drive paths. Relative paths containing `..` or `~` are
-  reduced to their basename. Model reasoning and ordinary research text are
-  preserved.
+  `/bin/` and Windows drive paths. A Windows drive path is recognised only
+  when the drive letter and separator are followed by a real path segment (at
+  least three ordinary filename bytes), so serialized JSON text such as
+  `d:\n`, `a:\u1234` and `t:\"` and LaTeX-like prose such as `x:\y` are kept
+  as ordinary research text rather than being mistaken for a host path.
+  Relative paths containing `..` or `~` are reduced to their basename. Model
+  reasoning and ordinary research text are preserved.
 - `status.json` drops process ids, host paths, model binary/model/template
   paths, `owned`, and argv details; it keeps the honest research state,
   timestamps, counts and evidence balance. If no readable status export exists,
