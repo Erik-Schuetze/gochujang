@@ -50,14 +50,16 @@ model server. It therefore remains available while Gochu is idle or stopped. See
 
 | World | Character | Trust |
 |---|---|---|
-| `synthetic` | hidden affine map, seeded noise, held-out actions; calibration instrument | harness |
-| `local` | host metrics as values (CPU, load, memory, GPU sysfs, processes, disk, timing) | local |
+| `synthetic` | hidden affine map, seeded noise, held-out actions; calibration only, absent from ordinary exploration | harness |
+| `local` | lab inventory; routine host telemetry only when deliberately requested with a reason | local |
 | `compute` | agent-written Python/shell in the sandbox | compute |
 | `web` | SearXNG search + public-IP-only fetch; untrusted envelope | external |
 | `discover` | harness-sampled random Wikipedia article: title, intro, categories, URL, provenance; no model-supplied query | external |
 
 Every observation stores `features_json` so predictions are scored numerically
-by the harness, not judged from prose.
+by the harness, not judged from prose.  Ordinary exploration builds the registry
+without `synthetic` and without routine host telemetry; calibration mode opts
+back in explicitly (D15).
 
 ## Research records
 

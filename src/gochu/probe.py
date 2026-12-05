@@ -7,7 +7,7 @@ from typing import Any
 
 from . import util
 from .backend import BackendError, LlamaBackend, parse_tool_calls_from_text
-from .server import ServerManager, vram_used_mib
+from .server import ServerManager, vram_total_mib, vram_used_mib
 
 SUBMIT_TOOL = {
     "type": "function",
@@ -23,6 +23,32 @@ SUBMIT_TOOL = {
     },
 }
 
+NEEDLE = "The access code is 7391."
+_FILLER_A = (
+    "The observatory log records routine calibration runs, weather notes, "
+    "and instrument drift readings. Nothing in this passage changes the "
+    "procedure. "
+)
+_FILLER_B = (
+    "A separate appendix lists routine inventory counts and shelf locations "
+    "for the archive; the totals are not used here. "
+)
+
+
+def long_context_prompt(tokens: int = 12000, filler: str = _FILLER_A,
+                        needle: str | None = NEEDLE) -> str:
+    """Deterministic filler long enough for a ~``tokens``-token prompt.
+
+    No tokenizer is available harness-side, so this leans on a rough
+    tokens-per-word ratio.  The exact count is measured from ``usage``.
+    """
+    chunk = filler * 40
+    chunks = max(2, tokens // 1200)
+    parts = [chunk for _ in range(chunks)]
+    if needle:
+        parts.insert(len(parts) // 2, needle)
+    return "\n\n".join(parts)
+
 
 def _call(backend: LlamaBackend, label: str, messages, **kw) -> dict[str, Any]:
     try:
@@ -37,13 +63,22 @@ def _call(backend: LlamaBackend, label: str, messages, **kw) -> dict[str, Any]:
             "usage": result.usage,
             "latency_s": round(result.latency, 2),
             "finish_reason": result.finish_reason,
+            "requested": {key: kw.get(key) for key in
+                          ("effort", "thinking", "max_tokens") if key in kw},
         }
     except BackendError as exc:
         return {"ok": False, "label": label, "error": str(exc)}
 
 
+def _probe_efforts(value: Any) -> list[str]:
+    items = value if isinstance(value, (list, tuple)) else [value]
+    efforts = [str(item).strip() for item in items if str(item).strip()]
+    return efforts or ["low", "high", "xhigh"]
+
+
 def run_probe(paths, cfg, *, attach: bool = False, keep: bool = False) -> dict[str, Any]:
     server_cfg = cfg.get("server", {})
+    model_cfg = cfg.get("model", {})
     manager = ServerManager(paths, server_cfg)
     started = False
     server_info: dict[str, Any] = {}
@@ -62,19 +97,20 @@ def run_probe(paths, cfg, *, attach: bool = False, keep: bool = False) -> dict[s
         health = manager.healthy()
         props = manager.props()
         models = manager.models()
-        backend = LlamaBackend(manager.host, manager.port, "qwen3.8-27b",
-                               cfg=cfg.get("model", {}))
+        backend = LlamaBackend(manager.host, manager.port, manager.alias,
+                               cfg=model_cfg)
+        efforts = _probe_efforts(server_cfg.get("probe_efforts"))
         tests: dict[str, Any] = {}
         tests["plain"] = _call(
             backend, "plain", [
                 {"role": "system", "content": "Answer tersely. No explanation."},
                 {"role": "user", "content": "Reply with exactly: OK"},
-            ], thinking=False, effort="low", max_tokens=32)
-        for effort in ("low", "medium", "xhigh"):
+            ], thinking=False, effort="off", max_tokens=32)
+        for effort in efforts:
             tests[f"thinking_{effort}"] = _call(
                 backend, f"thinking_{effort}", [
                     {"role": "user", "content": "What is 17 * 23? Reply with the number."},
-                ], thinking=True, effort=effort, max_tokens=1024)
+                ], thinking=True, effort=effort, max_tokens=2048)
         tests["native_tool"] = _call(
             backend, "native_tool", [
                 {"role": "system", "content": "Use the provided tool. Do not answer in text."},
@@ -91,7 +127,7 @@ def run_probe(paths, cfg, *, attach: bool = False, keep: bool = False) -> dict[s
                 {"role": "user", "content": (
                     "Output exactly this and nothing else:\n"
                     '<tool_call>{"name": "submit_test", "arguments": {"value": 7}}</tool_call>')},
-            ], thinking=False, effort="low", max_tokens=128)
+            ], thinking=False, effort="off", max_tokens=128)
         xml_calls = parse_tool_calls_from_text(xml_call.get("content", ""))
         xml_call["fallback_parsed"] = [{"name": c.name, "parsed": c.parsed} for c in xml_calls]
         tests["xml_fallback"] = xml_call
@@ -100,8 +136,26 @@ def run_probe(paths, cfg, *, attach: bool = False, keep: bool = False) -> dict[s
             backend, "prefill", [
                 {"role": "system", "content": "Answer with one word."},
                 {"role": "user", "content": long_text + "\n\nReply: OK"},
-            ], thinking=False, effort="low", max_tokens=16)
+            ], thinking=False, effort="off", max_tokens=16)
+        context_call = _call(
+            backend, "long_context", [
+                {"role": "system", "content": "Answer from the document. Be brief."},
+                {"role": "user", "content": (
+                    long_context_prompt() +
+                    "\n\nWhat is the access code? Reply with the four digits only.")},
+            ], thinking=False, effort="off", max_tokens=16)
+        context_call["found"] = "7391" in str(context_call.get("content", ""))
+        tests["long_context"] = context_call
+        # A different filler keeps prompt caching from hiding the prefill cost.
+        tests["long_prefill"] = _call(
+            backend, "long_prefill", [
+                {"role": "system", "content": "Answer with one word."},
+                {"role": "user", "content": (
+                    long_context_prompt(needle=None, filler=_FILLER_B) +
+                    "\n\nReply: OK")},
+            ], thinking=False, effort="off", max_tokens=16)
         vram_after = vram_used_mib()
+        vram_total = vram_total_mib()
         probe = {
             "generated_at": util.now_iso(),
             "server": server_info,
@@ -109,13 +163,31 @@ def run_probe(paths, cfg, *, attach: bool = False, keep: bool = False) -> dict[s
             "props": props,
             "models": models,
             "tests": tests,
-            "vram": {"before_mib": round(vram_before, 1), "after_mib": round(vram_after, 1)},
+            "vram": {
+                "before_mib": round(vram_before, 1),
+                "after_mib": round(vram_after, 1),
+                "total_mib": round(vram_total, 1),
+                "headroom_mib": round(vram_total - vram_after, 1) if vram_total else None,
+            },
             "config": {
+                "alias": manager.alias,
+                "model": server_cfg.get("model"),
+                "draft_model": server_cfg.get("draft_model") or None,
+                "template": server_cfg.get("template") or None,
+                "mmproj": server_cfg.get("mmproj") or None,
                 "context": server_cfg.get("context"),
                 "kv_cache": server_cfg.get("cache_type"),
+                "n_cpu_moe": server_cfg.get("n_cpu_moe"),
+                "load_mode": server_cfg.get("load_mode"),
+                "lazy_mode": server_cfg.get("lazy_mode"),
                 "speculative": server_cfg.get("speculative"),
+                "spec_draft_n_max": server_cfg.get("spec_draft_n_max"),
                 "reasoning_effort_default": server_cfg.get("reasoning_effort"),
-                "mmproj": None,
+                "probe_efforts": efforts,
+                "sampling": {key: model_cfg.get(key) for key in (
+                    "temperature", "top_p", "top_k", "min_p", "presence_penalty",
+                    "plain_temperature", "plain_top_p", "plain_top_k", "plain_min_p",
+                    "plain_presence_penalty")},
             },
         }
         util.atomic_write(paths.state / "probe.json",
@@ -129,10 +201,13 @@ def run_probe(paths, cfg, *, attach: bool = False, keep: bool = False) -> dict[s
 
 def _write_doc(paths, probe: dict[str, Any]) -> None:
     tests = probe.get("tests", {})
+    config = probe.get("config", {})
     native = tests.get("native_tool", {})
     forced = tests.get("forced_tool", {})
     xml = tests.get("xml_fallback", {})
-    plain = tests.get("plain", {})
+    prefill = tests.get("prefill", {})
+    long_context = tests.get("long_context", {})
+    long_prefill = tests.get("long_prefill", {})
     lines = [
         "# Model capabilities (measured)",
         "",
@@ -143,10 +218,19 @@ def _write_doc(paths, probe: dict[str, Any]) -> None:
         "",
         "## Server",
         "",
-        f"- Context: {probe.get('config', {}).get('context')}",
-        f"- KV cache: {probe.get('config', {}).get('kv_cache')}",
-        f"- Speculative decoding: {probe.get('config', {}).get('speculative')}",
-        f"- Vision: not loaded (text-only server)",
+        f"- Alias: {config.get('alias')}",
+        f"- Model: {config.get('model')}",
+        f"- MTP draft model: {config.get('draft_model') or 'not configured'}",
+        f"- Chat template: {config.get('template') or 'embedded in GGUF'}",
+        f"- Vision: {'loaded' if config.get('mmproj') else 'not loaded (text-only)'}",
+        f"- Context: {config.get('context')}",
+        f"- KV cache: {config.get('kv_cache')}",
+        f"- MoE CPU offload: {config.get('n_cpu_moe')} layers",
+        f"- Load / lazy mode: {config.get('load_mode')} / {config.get('lazy_mode')}",
+        f"- Speculative decoding: {config.get('speculative')} "
+        f"(n-max {config.get('spec_draft_n_max')})",
+        f"- Reasoning effort default: {config.get('reasoning_effort_default')}",
+        f"- Sampling: {config.get('sampling')}",
         f"- VRAM during probe: {probe.get('vram')}",
         "",
         "## Tool calling",
@@ -161,23 +245,37 @@ def _write_doc(paths, probe: dict[str, Any]) -> None:
         "## Thinking modes",
         "",
     ]
-    for name in ("plain", "thinking_low", "thinking_medium", "thinking_xhigh"):
-        t = tests.get(name, {})
-        lines.append(f"- {name}: ok={t.get('ok')} latency={t.get('latency_s')}s "
-                     f"completion_tokens={t.get('usage', {}).get('completion_tokens')} "
-                     f"reasoning_chars={t.get('reasoning_chars')}")
+    for name, t in tests.items():
+        if name != "plain" and not name.startswith("thinking_"):
+            continue
+        lines.append(
+            f"- {name}: ok={t.get('ok')} effort={t.get('requested', {}).get('effort')} "
+            f"latency={t.get('latency_s')}s "
+            f"completion_tokens={t.get('usage', {}).get('completion_tokens')} "
+            f"reasoning_chars={t.get('reasoning_chars')} "
+            f"finish_reason={t.get('finish_reason')}")
     lines += [
         "",
-        "## Prefill",
+        "## Prefill and long context",
         "",
-        f"- 3.6 KB prompt: latency={tests.get('prefill', {}).get('latency_s')}s, "
-        f"prompt_tokens={tests.get('prefill', {}).get('usage', {}).get('prompt_tokens')}",
+        f"- 3.6 KB prompt: latency={prefill.get('latency_s')}s, "
+        f"prompt_tokens={prefill.get('usage', {}).get('prompt_tokens')}",
+        f"- ~12K-token retrieval: {'PASS' if long_context.get('found') else 'FAIL'} "
+        f"(prompt_tokens={long_context.get('usage', {}).get('prompt_tokens')}, "
+        f"latency={long_context.get('latency_s')}s)",
+        f"- ~12K-token prefill: latency={long_prefill.get('latency_s')}s, "
+        f"prompt_tokens={long_prefill.get('usage', {}).get('prompt_tokens')}",
         "",
         "## Implications adopted by the harness",
         "",
-        "- Use native tool calls when available; fall back to the Qwen XML parser.",
-        "- Keep sessions at 2-3 model calls per cycle and 32K context until measurements",
-        "  justify larger settings.",
+        ("- Native tool calls are primary; the Qwen XML fallback parsed the "
+         "probe response."
+         if xml.get("fallback_parsed") else
+         "- Native tool calls are required: the Qwen XML fallback did not "
+         "parse this model's output in the probe."),
+        f"- Sessions trim to the configured prompt budget within the "
+        f"{config.get('context')}-token server context; the retrieval result above "
+        "is the evidence that the context is usable, not the allocation itself.",
         "- Do not resend reasoning traces: `preserve_thinking=false` for older turns.",
         "- Treat these as measurements of this build on this machine, not permanent claims.",
         "",

@@ -240,42 +240,73 @@ def _glob_ints(pattern: str) -> list[int]:
     return out
 
 
+_HOST_DIAGNOSTIC_ACTIONS = frozenset({
+    "cpu_freq", "loadavg", "meminfo", "gpu", "processes", "disk", "entropy",
+    "time_probe",
+})
+
+
 class LocalWorld(World):
     name = "local"
-    description = (
-        "Read-only host measurements: CPU frequencies, load, memory, GPU telemetry, "
-        "process counts, disk use, entropy, and timing probes. Values are shown; "
-        "host paths are not."
-    )
     trust = "local"
 
-    def __init__(self, lab: Path, root: Path):
+    def __init__(self, lab: Path, root: Path, *, diagnostics: bool = True):
         self.lab = lab
         self.root = root
+        # Routine host telemetry is not part of ordinary exploration.  It
+        # remains reachable for an operational or genuine investigation need,
+        # but must be requested deliberately (with a brief reason) and is not
+        # advertised by ``world_list``.
+        self.diagnostics = bool(diagnostics)
+
+    @property
+    def description(self) -> str:
+        if self.diagnostics:
+            return (
+                "Read-only host measurements: CPU frequencies, load, memory, "
+                "GPU telemetry, process counts, disk use, entropy, and timing "
+                "probes. Values are shown; host paths are not."
+            )
+        return ("Lab inventory and read-only files under /lab. Ordinary host "
+                "telemetry is not part of the default exploration surface.")
 
     def actions(self) -> list[dict[str, Any]]:
-        return [
-            {"name": "cpu_freq", "params": {}},
-            {"name": "loadavg", "params": {}},
-            {"name": "meminfo", "params": {}},
-            {"name": "gpu", "params": {}},
-            {"name": "processes", "params": {}},
-            {"name": "disk", "params": {}},
-            {"name": "entropy", "params": {}},
-            {"name": "time_probe", "params": {"reps": "int 1-50 (default 9)"}},
-            {"name": "lab_tree", "params": {"depth": "int 1-4 (default 3)"}},
-        ]
+        actions = [{"name": "lab_tree", "params": {"depth": "int 1-4 (default 3)"}}]
+        if self.diagnostics:
+            actions += [
+                {"name": "cpu_freq", "params": {}},
+                {"name": "loadavg", "params": {}},
+                {"name": "meminfo", "params": {}},
+                {"name": "gpu", "params": {}},
+                {"name": "processes", "params": {}},
+                {"name": "disk", "params": {}},
+                {"name": "entropy", "params": {}},
+                {"name": "time_probe",
+                 "params": {"reps": "int 1-50 (default 9)"}},
+            ]
+        return actions
 
     def observe(self, action: str, params: dict[str, Any] | None = None,
                 *, heldout: bool = False) -> Observation:
-        params = params or {}
+        params = dict(params or {})
         handler = getattr(self, f"_observe_{action}", None)
         if handler is None:
             raise WorldError(f"local world has no action {action!r}")
+        reason = ""
+        if action in _HOST_DIAGNOSTIC_ACTIONS and not self.diagnostics:
+            reason = str(params.get("reason", "")).strip()
+            if not reason:
+                raise WorldError(
+                    "routine host telemetry is outside the default exploration "
+                    "surface; if a question genuinely needs this measurement, "
+                    "call it again with a brief params.reason")
         features, content = handler(params)
+        source = f"local:{action}"
+        if reason:
+            source += ";reason=" + reason[:120].replace("\n", " ")
         return Observation(
             world=self.name, action=action, content=content, features=features,
-            source=f"local:{action}", trust=self.trust, noise_estimate=None,
+            source=source, trust=self.trust, noise_estimate=None,
             is_heldout=heldout, action_params=params,
         )
 
@@ -1363,12 +1394,25 @@ class WorldRegistry:
         return self.get(world).observe(action, params, heldout=heldout)
 
 
-def build_registry(paths, cfg) -> WorldRegistry:
+def build_registry(paths, cfg, *, include_synthetic: bool = True,
+                   include_host_diagnostics: bool = True) -> WorldRegistry:
+    """Build the world registry for one session.
+
+    Ordinary exploration passes ``include_synthetic=False`` and
+    ``include_host_diagnostics=False``: the calibration instrument and routine
+    host telemetry then disappear from ``world_list`` and cannot be called by
+    accident.  Calibration/operational contexts opt back in explicitly.  The
+    default keeps direct library use (tests, ``eval``) unchanged.
+    """
     worlds: dict[str, World] = {
-        "synthetic": SyntheticWorld(),
-        "local": LocalWorld(paths.lab, paths.root),
+        "local": LocalWorld(paths.lab, paths.root,
+                            diagnostics=include_host_diagnostics),
         "compute": ComputeWorld(paths.lab, cfg.get("sandbox", {})),
         "web": WebWorld(cfg.get("web", {})),
         "discover": DiscoveryWorld(cfg.get("discovery", {})),
     }
+    if include_synthetic:
+        # Keep the calibration instrument first only when it is deliberately
+        # part of this registry; otherwise it must not lead the world list.
+        worlds = {"synthetic": SyntheticWorld(), **worlds}
     return WorldRegistry(worlds)

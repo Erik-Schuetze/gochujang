@@ -129,7 +129,7 @@ def run_c1_c2(seed: int = 20261203, n_train: int = 12, n_heldout: int = 10) -> d
         "true_matrix": world.matrix,
         "true_bias": world.bias,
         "note": ("Harness self-test with a linear predictor. This demonstrates the "
-                 "scoring machinery, not that the 27B agent satisfies C1/C2."),
+                 "scoring machinery, not that the local agent satisfies C1/C2."),
     }
 
 

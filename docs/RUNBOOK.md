@@ -6,7 +6,9 @@
 ./bin/gochu probe                 # owns :8083, measures the stack, writes docs
 ./bin/gochu eval synthetic        # C1/C2 scoring machinery, no GPU
 ./bin/gochu run --mock            # deterministic plumbing session
-./bin/gochu run --once            # one real open-ended session on the 27B
+./bin/gochu run --once            # one real open-ended session on Qwen4
+./bin/gochu run --batch 4 --interval 0   # four sessions, one warm server
+./bin/gochu run --loop --interval 1800   # until Ctrl+C, STOP, or PAUSE
 ./bin/gochu status
 ./bin/gochu trail --limit 10
 ./bin/gochu journal               # model text + truncated reasoning excerpts
@@ -45,6 +47,63 @@ Replica mode over a replicated generation (the same binary):
 
 A non-loopback bind requires `GOCHU_API_TOKEN` (or a 0600 token file). See
 `docs/OBSERVATORY_INTEGRATION.md` for the `/data` layout and `current.json`.
+
+## Qwen4 model stack
+
+Gochu owns a Qwen4-35B-A3B server on `127.0.0.1:8083` for the duration of one
+session. It loads 62.3 GB of UD-Q8_K_XL weights plus a Q8_0 MTP head, so the
+first load is slow and the card is nearly full during a session.
+
+Before the first run:
+
+```sh
+pgrep -af 'Qwen4-35B-A3B'                 # expect nothing: no download in flight
+stat -c '%n %s' ~/scratch/miso-models/qwen4-35b-a3b-ud-q8k-xl/*.gguf
+# 40,530,169,952 and 21,760,487,616 for the two shards; 2,006,805,984 for MTP
+./bin/gochu doctor --json                 # model/shard sizes, b12977, embedded template
+```
+
+`doctor` fails on a partial download because `config/gochu.toml` pins
+`model_size_bytes` per shard. A missing `draft_model` is also fatal when
+configured: Qwen4's MTP head is a separate GGUF (`-md`), unlike Qwen3.8.
+
+Tuning loop:
+
+1. `./bin/gochu probe` starts the owned server, measures tool calls, thinking
+   efforts, a ~12K-token retrieval and prefill, and writes `state/probe.json`
+   plus `docs/MODEL_CAPABILITIES.md`.
+2. While it runs, compare `vram.after_mib` with `vram.total_mib` (reported in
+   `state/probe.json`). Target 1.5-3 GiB headroom.
+3. If llama.cpp exits on allocation failure or headroom is under ~1 GiB, raise
+   `n_cpu_moe` by 2 in `config/gochu.toml` and re-probe. If headroom is over
+   ~4 GiB, lower it by 2 for speed.
+4. Record the chosen value in `docs/DECISIONS.md` D13. Re-run `gochu probe` after
+   every change; do not hand-edit `docs/MODEL_CAPABILITIES.md`.
+
+`--n-cpu-moe` moves whole layers of expert weights, so the fit changes in steps.
+Do not use `--fit` to paper over an allocation failure: it can silently shrink
+the context. Startup fails closed when less than `min_free_vram_mib` (4096) is
+free, which catches a running game or a Miso server. Never run Gochu and Miso at
+the same time: each wants a 50-60 GB model on the same card.
+
+## Exploration surfaces
+
+Ordinary sessions (`--mode open`, `--mode wander`) do not list the synthetic
+calibration world and do not accept `world_observe(world="synthetic", ...)`.
+Calibration is explicit: `--mode synthetic`, `gochu eval synthetic`, tests and
+`--mock` plumbing.
+
+Routine host telemetry is not listed either.  `local.lab_tree` remains.  If a
+genuine investigation needs a host measurement, call it with a brief reason:
+
+```sh
+# inside the session, through the model-facing tool
+world_observe(world="local", action="cpu_freq", params={"reason": "..."})
+```
+
+Set `[local] diagnostics_in_open = true` to list the full local surface for an
+operational session.  Historical synthetic observations and notes remain
+retrievable with `memory_search`; only the live instrument is absent.
 
 ## Snapshot publication
 

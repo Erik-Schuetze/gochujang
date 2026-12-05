@@ -681,8 +681,19 @@ class Store:
         return self.one("SELECT * FROM sessions WHERE id=?", (sid,))
 
     def mark_stale_sessions(self) -> list[str]:
-        """Sessions left 'running' by a dead harness are marked interrupted."""
-        stale = [r["id"] for r in self.all("SELECT id FROM sessions WHERE status='running'")]
+        """Sessions left in a live phase by a dead harness are interrupted.
+
+        A session writes ``restoring``/``thinking``/``acting`` while it is
+        working.  This method runs under the session lock before a new row is
+        created, so any such row still present belongs to a process that died
+        without running its ``finally`` block (for example SIGKILL or an
+        operator interrupt during a long model call).  ``paused`` is an
+        intentional state and is not touched.
+        """
+        phases = ("running", "restoring", "thinking", "acting")
+        marks = ",".join("?" for _ in phases)
+        stale = [r["id"] for r in self.all(
+            f"SELECT id FROM sessions WHERE status IN ({marks})", phases)]
         for sid in stale:
             with self.tx() as c:
                 c.execute(

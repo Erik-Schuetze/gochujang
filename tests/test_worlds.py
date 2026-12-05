@@ -235,7 +235,7 @@ class SyntheticWorldTests(unittest.TestCase):
         self.assertTrue(result["c1_heldout_improvement"])
         self.assertTrue(result["c2_beats_shuffled_control"])
         self.assertLess(result["post_mae"], result["baseline_mean_mae"])
-        self.assertIn("not that the 27B", result["note"])
+        self.assertIn("not that the local agent", result["note"])
 
     def test_reseeded_noise_is_independent_between_sessions(self):
         a = SyntheticWorld(seed=42)
@@ -269,6 +269,43 @@ class SyntheticWorldTests(unittest.TestCase):
             self.assertIn("synthetic", [w["name"] for w in registry.list()])
             obs = registry.observe("synthetic", "probe", {"x": 0.0, "y": 0.0})
             self.assertEqual(obs.world, "synthetic")
+
+
+class RegistrySurfaceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paths = make_paths(self.tmp.name)
+        self.cfg = {"sandbox": {}, "web": {}, "discovery": {}}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_open_surface_hides_instrument_and_host_telemetry(self):
+        from gochu.worlds import build_registry
+
+        registry = build_registry(
+            self.paths, self.cfg, include_synthetic=False,
+            include_host_diagnostics=False)
+        names = [world["name"] for world in registry.list()]
+        self.assertNotIn("synthetic", names)
+        self.assertEqual(names[:1], ["local"])
+        local = registry.get("local")
+        self.assertEqual([a["name"] for a in local.actions()], ["lab_tree"])
+        with self.assertRaises(WorldError):
+            local.observe("cpu_freq")
+        obs = local.observe("cpu_freq", {"reason": "checking a rendering stall"})
+        self.assertIn("reason=checking a rendering stall", obs.source)
+
+    def test_calibration_surface_restores_the_instrument(self):
+        from gochu.worlds import build_registry
+
+        registry = build_registry(
+            self.paths, self.cfg, include_synthetic=True,
+            include_host_diagnostics=True)
+        names = [world["name"] for world in registry.list()]
+        self.assertEqual(names[0], "synthetic")
+        self.assertIn("cpu_freq",
+                      [a["name"] for a in registry.get("local").actions()])
 
 
 class LocalWorldTests(unittest.TestCase):

@@ -540,12 +540,24 @@ class RealDataReplicaTests(unittest.TestCase):
                 self.assertEqual(health["mode"], "replica")
                 status, current = _json(base, "/current")
                 self.assertEqual(status, 200)
-                live_count = manifest["counts"]["sessions"]
+                # ``counts`` in a manifest is the raw row total (used for
+                # receiver integrity); the Observatory-facing research view is
+                # ``counts_scope.research``.  The canonical record contains a
+                # scripted mock session, so the two must not be conflated.
+                live_count = manifest["counts_scope"]["research"]["sessions"]
                 self.assertEqual(current["counts"]["sessions"], live_count)
+                # ``/sessions`` is the provenance ledger: it includes the
+                # scripted session that the research counts exclude.  The
+                # research view is selected explicitly.
                 status, sessions = _json(base, "/sessions?limit=500")
-                self.assertEqual(sessions["pagination"]["total"], live_count)
+                self.assertEqual(sessions["pagination"]["total"],
+                                 manifest["counts"]["sessions"])
                 self.assertTrue(all(not item.get("pid")
                                     for item in sessions["items"]))
+                status, research_sessions = _json(
+                    base, "/sessions?limit=500&provenance=real")
+                self.assertEqual(research_sessions["pagination"]["total"],
+                                 live_count)
                 serialized = json.dumps(health) + json.dumps(current)
                 self.assertNotIn("/home/", serialized)
                 status, sync = _json(base, "/sync")

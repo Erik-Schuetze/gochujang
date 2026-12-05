@@ -125,19 +125,30 @@ class LlamaBackend:
         return {"kind": "llama", "host": self.host, "port": self.port,
                 "model": self.model, "stream": True}
 
+    def _sample(self, key: str, default: Any, *, plain: bool) -> Any:
+        if plain and f"plain_{key}" in self.cfg:
+            return self.cfg[f"plain_{key}"]
+        return self.cfg.get(key, default)
+
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
-             *, effort: str = "medium", thinking: bool = True,
+             *, effort: str = "high", thinking: bool = True,
              max_tokens: int | None = None, temperature: float | None = None,
              timeout_s: float | None = None, tool_choice: Any = None) -> ChatResult:
+        # Qwen4's card specifies different sampling for thinking and
+        # non-thinking turns; the forced-tool recovery call runs with thinking
+        # off and therefore uses the plain_* values.
+        plain = not thinking
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "stream": True,
             "stream_options": {"include_usage": True},
             "temperature": float(temperature if temperature is not None
-                                else self.cfg.get("temperature", 0.6)),
-            "top_p": float(self.cfg.get("top_p", 0.95)),
-            "top_k": int(self.cfg.get("top_k", 20)),
+                                else self._sample("temperature", 1.0, plain=plain)),
+            "top_p": float(self._sample("top_p", 0.95, plain=plain)),
+            "top_k": int(self._sample("top_k", 20, plain=plain)),
+            "min_p": float(self._sample("min_p", 0.0, plain=plain)),
+            "presence_penalty": float(self._sample("presence_penalty", 0.0, plain=plain)),
             "max_tokens": int(max_tokens if max_tokens is not None
                               else self.cfg.get("max_tokens", 4096)),
             "chat_template_kwargs": {
@@ -147,6 +158,18 @@ class LlamaBackend:
         }
         if thinking:
             payload["chat_template_kwargs"]["reasoning_effort"] = effort
+        else:
+            # A server launched with ``--reasoning-effort high`` (Qwen4) keeps
+            # that default in the template even when this request disables
+            # thinking.  The template then raises "Conflicting thinking
+            # settings: enable_thinking=false with reasoning_effort=high".
+            # Send the model's explicit non-thinking level instead.  Qwen3.8's
+            # template has no ``off`` level, so its config leaves this blank.
+            non_thinking_effort = str(
+                self.cfg.get("non_thinking_effort", "") or "").strip()
+            if non_thinking_effort:
+                payload["chat_template_kwargs"]["reasoning_effort"] = (
+                    non_thinking_effort)
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice if tool_choice is not None else "auto"
@@ -271,7 +294,7 @@ class MockBackend:
         return {"kind": "mock", "model": self.model, "scripted": len(self.responses)}
 
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
-             *, effort: str = "medium", thinking: bool = True,
+             *, effort: str = "high", thinking: bool = True,
              max_tokens: int | None = None, temperature: float | None = None,
              timeout_s: float | None = None, tool_choice: Any = None) -> ChatResult:
         started = time.monotonic()
@@ -324,7 +347,8 @@ def build_backend(cfg: dict[str, Any], *, mode: str = "real",
                   mock_script: list[Any] | None = None) -> Any:
     if mode == "mock":
         return MockBackend(mock_script)
-    return LlamaBackend(str(cfg.get("host", "127.0.0.1")),
-                        int(cfg.get("port", 8083)),
-                        str(cfg.get("alias", "qwen3.8-27b")),
+    server = cfg.get("server", cfg)
+    return LlamaBackend(str(server.get("host", "127.0.0.1")),
+                        int(server.get("port", 8083)),
+                        str(server.get("alias", "qwen4-35b-a3b")),
                         cfg=cfg.get("model", cfg))

@@ -34,6 +34,47 @@ def _print_json(obj: Any) -> None:
     print(json.dumps(obj, indent=2, sort_keys=True, default=str))
 
 
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected an integer, got {text!r}") from exc
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def _non_negative_float(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected a number, got {text!r}") from exc
+    if value < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return value
+
+
+def _wait_between_sessions(paths, seconds: float) -> bool:
+    """Sleep between sessions, noticing STOP/PAUSE within a few seconds."""
+    deadline = time.monotonic() + seconds
+    while True:
+        if paths.stop_flag.exists() or paths.pause_flag.exists():
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return True
+        time.sleep(min(5.0, remaining))
+
+
+def _publish(paths) -> None:
+    try:
+        from .sync.trigger import launch_after_session
+
+        launch_after_session(paths)
+    except Exception:  # noqa: BLE001 - never affect the session
+        pass
+
+
 # --------------------------------------------------------------------------
 def cmd_init(args) -> int:
     paths, cfg = _ctx(args)
@@ -127,10 +168,28 @@ def cmd_run(args) -> int:
     paths.ensure()
     store = Store(paths)
     store.migrate()
-    registry = build_registry(paths, cfg)
+    # Ordinary exploration gets a deliberately small surface: the synthetic
+    # calibration instrument and routine host telemetry are opt-in.  A
+    # synthetic-mode session is the instrument's intended context; the
+    # config flag is for an operator who explicitly needs the old surface.
+    # The scripted mock session is harness plumbing, not exploration: it uses
+    # the synthetic world deliberately, so keep its long-standing surface.
+    include_synthetic = (
+        args.mock
+        or args.mode == "synthetic"
+        or bool(cfg.get("synthetic.available_in_open", False)))
+    include_host_diagnostics = (
+        args.mock or bool(cfg.get("local.diagnostics_in_open", False)))
+    registry = build_registry(
+        paths, cfg, include_synthetic=include_synthetic,
+        include_host_diagnostics=include_host_diagnostics)
     manager = ServerManager(paths, cfg.get("server", {}))
     started = False
     backend = None
+    # 0 means "until Ctrl+C, STOP, or PAUSE".
+    limit = 0 if args.loop else int(args.batch or 1)
+    states: list[str] = []
+    interrupted = False
     try:
         if args.mock:
             backend = MockBackend(demo_responses())
@@ -140,20 +199,50 @@ def cmd_run(args) -> int:
             else:
                 result = manager.start(wait=True)
                 started = bool(result.get("started"))
-            backend = LlamaBackend(manager.host, manager.port, "qwen3.8-27b",
+            backend = LlamaBackend(manager.host, manager.port, manager.alias,
                                    cfg=cfg.get("model", {}))
         # Persist provenance so the Observatory can distinguish scripted plumbing
         # runs from real open-ended model sessions.  Calibration runs are marked
         # by mode=synthetic in the session record.
         trigger = "mock" if args.mock else "cli"
-        runner = SessionRunner(paths=paths, cfg=cfg, store=store, backend=backend,
-                               registry=registry, mode=args.mode, trigger=trigger)
-        result = runner.run()
-        _print_json(result)
-        return 0 if result.get("state") in ("finished", "completed") else 2
+        session = 0
+        while True:
+            if session and (paths.stop_flag.exists() or paths.pause_flag.exists()):
+                print("run: stop or pause flag present; no further sessions",
+                      file=sys.stderr)
+                break
+            if session and not args.mock:
+                if args.attach:
+                    if not manager.healthy():
+                        raise RuntimeError("attached model server is no longer healthy")
+                elif not manager.healthy():
+                    # A long batch should recover from a crashed server instead
+                    # of turning every remaining session into a model_error.
+                    print("run: model server is not healthy; restarting",
+                          file=sys.stderr)
+                    result = manager.start(wait=True)
+                    started = started or bool(result.get("started"))
+            session += 1
+            if limit > 1 or limit == 0:
+                where = f"{session}/{limit}" if limit else f"{session}"
+                print(f"run: session {where}", file=sys.stderr)
+            runner = SessionRunner(paths=paths, cfg=cfg, store=store,
+                                   backend=backend, registry=registry,
+                                   mode=args.mode, trigger=trigger)
+            result = runner.run()
+            _print_json(result)
+            states.append(str(result.get("state")))
+            # Best-effort, detached publication after each session.  It never
+            # delays or fails the research loop.
+            _publish(paths)
+            if limit and session >= limit:
+                break
+            if args.interval > 0:
+                if not _wait_between_sessions(paths, args.interval):
+                    break
     except KeyboardInterrupt:
+        interrupted = True
         print("interrupted", file=sys.stderr)
-        return 130
     except Exception as exc:
         print(f"gochu run failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
@@ -161,14 +250,12 @@ def cmd_run(args) -> int:
         if started and not args.keep_server:
             manager.stop()
         store.close()
-        # Best-effort, detached publication after a completed or interrupted
-        # session.  It must never delay or fail the research loop.
-        try:
-            from .sync.trigger import launch_after_session
-
-            launch_after_session(paths)
-        except Exception:  # noqa: BLE001 - never affect the session
-            pass
+        if not states:
+            _publish(paths)
+    if interrupted:
+        return 130
+    return 0 if states and all(
+        state in ("finished", "completed") for state in states) else 2
 
 
 def cmd_status(args) -> int:
@@ -364,8 +451,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("resume", help="clear pause/stop flags")
     sp.set_defaults(func=cmd_resume)
 
-    sp = sub.add_parser("run", help="run one bounded session")
-    sp.add_argument("--once", action="store_true", default=True)
+    sp = sub.add_parser("run", help="run bounded sessions")
+    sp.add_argument("--once", action="store_true", default=True,
+                    help="run a single session (default)")
     sp.add_argument("--mock", action="store_true", help="scripted backend, no model")
     sp.add_argument("--mode", choices=["open", "synthetic", "wander"],
                     default="open",
@@ -374,6 +462,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--attach", action="store_true", help="use an already-running server")
     sp.add_argument("--keep-server", action="store_true")
     sp.add_argument("--max-turns", type=int, default=None)
+    batch = sp.add_mutually_exclusive_group()
+    batch.add_argument(
+        "--batch", type=_positive_int, metavar="N",
+        help="run N sessions back-to-back, keeping the model server warm")
+    batch.add_argument(
+        "--loop", action="store_true",
+        help="run sessions until Ctrl+C, state/STOP, or state/PAUSE")
+    sp.add_argument(
+        "--interval", type=_non_negative_float, default=0.0, metavar="SECONDS",
+        help="wait between sessions (default: 0)")
     sp.set_defaults(func=cmd_run)
 
     sp = sub.add_parser("status", help="show real harness status")

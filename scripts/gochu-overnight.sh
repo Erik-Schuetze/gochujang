@@ -69,14 +69,20 @@ Commands:
 Environment overrides:
   GOCHU_NIGHT_MODE=open          open | synthetic | wander
   GOCHU_NIGHT_MAX_TURNS=8        model turns per session
-  GOCHU_NIGHT_SLEEP_S=1800       seconds between sessions
+  GOCHU_NIGHT_SLEEP_S=1800       seconds between sessions (0 = back-to-back)
   GOCHU_NIGHT_MAX_SESSIONS=8     sessions per overnight run
 
 Examples:
   ./scripts/gochu-overnight.sh start
   GOCHU_NIGHT_MAX_TURNS=12 ./scripts/gochu-overnight.sh start
+  GOCHU_NIGHT_SLEEP_S=0 ./scripts/gochu-overnight.sh start   # no gaps
   ./scripts/gochu-overnight.sh status
   ./scripts/gochu-overnight.sh stop
+
+This runner starts a fresh `gochu run` per session, so every session pays the
+model load.  For a warm server across sessions, call the CLI directly:
+  ./bin/gochu run --batch 8 --interval 1800
+  ./bin/gochu run --loop --interval 1800
 
 Log: state/logs/overnight.log
 
@@ -108,7 +114,7 @@ load_config() {
             ;;
     esac
     MAX_TURNS=$(validate_int GOCHU_NIGHT_MAX_TURNS "$MAX_TURNS" 1 100) || return 1
-    SLEEP=$(validate_int GOCHU_NIGHT_SLEEP_S "$SLEEP" 1 86400) || return 1
+    SLEEP=$(validate_int GOCHU_NIGHT_SLEEP_S "$SLEEP" 0 86400) || return 1
     MAX_SESSIONS=$(validate_int GOCHU_NIGHT_MAX_SESSIONS "$MAX_SESSIONS" 1 1000) || return 1
     # Export the validated values so the detached _loop child uses exactly the
     # same settings even if the caller's variables were not exported.

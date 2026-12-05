@@ -2,29 +2,73 @@
 # The agent can read this file but cannot modify it.
 
 [server]
-binary = "~/.local/opt/llama.cpp/llama-b11856/llama-server"
-model = "~/.local/share/miso/models/qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_XL.gguf"
-template = "~/.config/miso/templates/qwen3.8-27b-claude.jinja"
+# Qwen4 needs llama.cpp b12977 or newer (qwen4exp support).
+binary = "~/.local/opt/llama.cpp/llama-b12977/llama-server"
+# Unsloth dynamic Q8_K_XL, split over two shards.  llama.cpp follows the
+# -00001-of-00002 name pattern and loads the second shard itself.
+model = "~/scratch/miso-models/qwen4-35b-a3b-ud-q8k-xl/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"
+# One entry per shard, or a single int for an unsplit file.  Empty or 0
+# disables the check.  A mismatch fails startup instead of letting llama.cpp
+# load a truncated GGUF.
+model_size_bytes = [40530169952, 21760487616]
+# Qwen4's MTP head is a separate GGUF; without -md, --spec-type draft-mtp
+# has nothing to draft with.
+draft_model = "~/scratch/miso-models/qwen4-35b-a3b-ud-q8k-xl/mtp-Qwen4-35B-A3B-Q8_0.gguf"
+draft_model_size_bytes = 2006805984
+# Blank means text-only and the GGUF's embedded chat template.  A configured
+# path must exist; it is never silently ignored.
+mmproj = ""
+disable_mmproj_auto = true
+template = ""
+alias = "qwen4-35b-a3b"
 host = "127.0.0.1"
 port = 8083
+# Sessions trim history to 20K tokens, so 32K leaves room for the system
+# prompt, tool schemas and a 4096-token completion without pushing more
+# experts to the CPU.
 context = 32768
 gpu_layers = 99
-cache_type = "q8_0"
+cache_type = "f16"
+# MoE expert weights of the first N of 40 layers stay in host RAM.  This is
+# the tuning knob: raise it on allocation failure, lower it while keeping
+# 1.5-3 GiB of VRAM headroom.
+n_cpu_moe = 24
+# mmap + lazy auto keep the 21.8 GB n-gram embedding table on disk.
+load_mode = "mmap"
+lazy_mode = "auto"
 batch = 512
 ubatch = 256
-reasoning_effort = "medium"
+# Qwen4 accepts off/low/high/xhigh; "medium" is invalid.
+reasoning_effort = "high"
+probe_efforts = ["low", "high", "xhigh"]
 speculative = true
+spec_draft_n_max = 3
 attach = false
-min_free_vram_mib = 2048
-start_timeout_s = 180
+# Fail closed if another process (a game, Miso) is already using the GPU.
+min_free_vram_mib = 4096
+# 51 GB cold load from a SATA SSD.
+start_timeout_s = 300
 
 [model]
-temperature = 0.6
+# Qwen4 model card: thinking 1.0/0.95/20; non-thinking 0.7/0.80/20 with
+# presence penalty 1.5.  The forced-tool recovery call uses the plain values.
+temperature = 1.0
 top_p = 0.95
 top_k = 20
+min_p = 0.0
+presence_penalty = 0.0
+plain_temperature = 0.7
+plain_top_p = 0.80
+plain_top_k = 20
+plain_min_p = 0.0
+plain_presence_penalty = 1.5
+# A server-level --reasoning-effort high survives into a thinking-disabled
+# request; the Qwen4 template rejects that combination unless the request says
+# off explicitly.  Qwen3.8 has no "off" level, so its rollback sets this blank.
+non_thinking_effort = "off"
 max_tokens = 4096
-request_timeout_s = 300
-stall_timeout_s = 90
+request_timeout_s = 600
+stall_timeout_s = 120
 # Older assistant turns should not resend their reasoning.
 preserve_thinking = false
 
@@ -104,8 +148,17 @@ user_agent = "gochu/0.1 (open-ended research; Wikimedia API)"
 
 [synthetic]
 # Calibration is available through --mode synthetic, `eval synthetic`, and
-# explicit tests.  Ordinary open sessions hide synthetic observations by default.
+# explicit tests.  Ordinary open/wander sessions neither list nor accept the
+# synthetic world by default: the instrument is absent, not merely hidden from
+# the restored brief.
 available_in_open = false
+
+[local]
+# Routine host telemetry (CPU frequencies, load, memory, GPU, process counts,
+# disk, entropy, timing) is not part of the default exploration surface.  It
+# stays callable with a brief params.reason for a genuine investigation, and
+# this flag lists it again for an operational session.
+diagnostics_in_open = false
 
 [session]
 context_budget_tokens = 20000

@@ -1,48 +1,52 @@
 # Model capabilities (measured)
 
-Generated: 2026-12-03T16:01:02+00:00
+Generated: 2026-12-05T00:23:15+00:00
 
 This file records what the installed stack actually did, not what the model
 card claims. Re-run `gochu probe` after any binary/model/template change.
 
 ## Server
 
+- Alias: qwen4-35b-a3b
+- Model: ~/scratch/miso-models/qwen4-35b-a3b-ud-q8k-xl/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf
+- MTP draft model: ~/scratch/miso-models/qwen4-35b-a3b-ud-q8k-xl/mtp-Qwen4-35B-A3B-Q8_0.gguf
+- Chat template: embedded in GGUF
+- Vision: not loaded (text-only)
 - Context: 32768
-- KV cache: q8_0
-- Speculative decoding: True
-- Vision: not loaded (text-only server)
-- VRAM during probe: {'before_mib': 18790.2, 'after_mib': 18865.6}
+- KV cache: f16
+- MoE CPU offload: 24 layers
+- Load / lazy mode: mmap / auto
+- Speculative decoding: True (n-max 3)
+- Reasoning effort default: high
+- Sampling: {'min_p': 0.0, 'plain_min_p': 0.0, 'plain_presence_penalty': 1.5, 'plain_temperature': 0.7, 'plain_top_k': 20, 'plain_top_p': 0.8, 'presence_penalty': 0.0, 'temperature': 1.0, 'top_k': 20, 'top_p': 0.95}
+- VRAM during probe: {'after_mib': 22753.1, 'before_mib': 22580.4, 'headroom_mib': 1806.9, 'total_mib': 24560.0}
 
 ## Tool calling
 
 - Native tool call: PASS
-  - calls: [{'name': 'submit_test', 'arguments': '{"value":42}', 'parsed': {'value': 42}}]
+  - calls: [{'arguments': '{"value":42}', 'name': 'submit_test', 'parsed': {'value': 42}}]
 - Forced tool choice: PASS
-  - calls: [{'name': 'submit_test', 'arguments': '{"value":7}', 'parsed': {'value': 7}}]
-- `tool_choice="required"`: PASS (live check 2026-12-03, build 11856)
-  - with `thinking=True` and a 512-token cap: `world_list`
-  - with `thinking=False` and a 512-token cap: `world_list`
-  - used by the loop after a text-only turn; the recovery call disables thinking
-    so reasoning cannot consume the whole cap before the tool call is emitted
-- XML fallback parser: PASS
-  - parsed: [{'name': 'submit_test', 'parsed': {'value': 7}}]
+  - calls: [{'arguments': '{"value":7}', 'name': 'submit_test', 'parsed': {'value': 7}}]
+- XML fallback parser: FAIL
+  - parsed: []
 
 ## Thinking modes
 
-- plain: ok=True latency=0.49s completion_tokens=2 reasoning_chars=0
-- thinking_low: ok=True latency=1.1s completion_tokens=57 reasoning_chars=85
-- thinking_medium: ok=True latency=0.93s completion_tokens=57 reasoning_chars=85
-- thinking_xhigh: ok=True latency=1.1s completion_tokens=52 reasoning_chars=135
+- plain: ok=True effort=off latency=0.56s completion_tokens=2 reasoning_chars=0 finish_reason=stop
+- thinking_high: ok=True effort=high latency=0.98s completion_tokens=17 reasoning_chars=14 finish_reason=stop
+- thinking_low: ok=True effort=low latency=0.82s completion_tokens=9 reasoning_chars=4 finish_reason=stop
+- thinking_xhigh: ok=True effort=xhigh latency=0.98s completion_tokens=17 reasoning_chars=14 finish_reason=stop
 
-## Prefill
+## Prefill and long context
 
-- 3.6 KB prompt: latency=1.5s, prompt_tokens=826
+- 3.6 KB prompt: latency=4.27s, prompt_tokens=837
+- ~12K-token retrieval: PASS (prompt_tokens=10070, latency=49.72s)
+- ~12K-token prefill: latency=39.25s, prompt_tokens=8446
 
 ## Implications adopted by the harness
 
-- Use native tool calls when available; fall back to the Qwen XML parser.
-- Keep sessions at 2-3 model calls per cycle and 32K context until measurements
-  justify larger settings.
+- Native tool calls are required: the Qwen XML fallback did not parse this model's output in the probe.
+- Sessions trim to the configured prompt budget within the 32768-token server context; the retrieval result above is the evidence that the context is usable, not the allocation itself.
 - Do not resend reasoning traces: `preserve_thinking=false` for older turns.
 - Treat these as measurements of this build on this machine, not permanent claims.
 

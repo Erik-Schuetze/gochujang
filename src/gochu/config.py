@@ -7,7 +7,6 @@ read-only.  Values are validated loosely (clamped) rather than trusted.
 from __future__ import annotations
 
 import copy
-import shlex
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -17,29 +16,71 @@ from .paths import Paths
 
 DEFAULTS: dict[str, Any] = {
     "server": {
-        "binary": "~/.local/opt/llama.cpp/llama-b11856/llama-server",
-        "model": "~/.local/share/miso/models/qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-        "template": "~/.config/miso/templates/qwen3.8-27b-claude.jinja",
+        # Qwen4 needs llama.cpp b12977 or newer (qwen4exp support) and its MTP
+        # head ships as a separate GGUF, so speculative decoding requires -md.
+        "binary": "~/.local/opt/llama.cpp/llama-b12977/llama-server",
+        # Unsloth dynamic Q8_K_XL, split over two shards.  llama.cpp follows
+        # the -00001-of-00002 name pattern and loads the second shard itself.
+        "model": "~/scratch/miso-models/qwen4-35b-a3b-ud-q8k-xl/"
+                 "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+        # An int or one entry per shard; 0/[] disables the size check.
+        "model_size_bytes": [40530169952, 21760487616],
+        "draft_model": "~/scratch/miso-models/qwen4-35b-a3b-ud-q8k-xl/"
+                       "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        "draft_model_size_bytes": 2006805984,
+        # Blank mmproj/template mean text-only and the GGUF's embedded chat
+        # template.  A configured path is required and must exist.
+        "mmproj": "",
+        "disable_mmproj_auto": True,
+        "template": "",
+        "alias": "qwen4-35b-a3b",
         "host": "127.0.0.1",
         "port": 8083,
         "context": 32768,
         "gpu_layers": 99,
-        "cache_type": "q8_0",
+        # MoE expert weights of the first N of 40 layers stay in host RAM.
+        # This is the tuning knob: raise it on allocation failure, lower it
+        # while keeping 1.5-3 GiB of VRAM headroom.  Q8 needs more host
+        # residency than Q6_K, hence the higher starting point.
+        "n_cpu_moe": 24,
+        "load_mode": "mmap",
+        "lazy_mode": "auto",
+        "cache_type": "f16",
         "batch": 512,
         "ubatch": 256,
-        "reasoning_effort": "medium",
+        # Qwen4 accepts off/low/high/xhigh; "medium" is Qwen3.8-only and is
+        # intentionally not clamped here, so a TOML rollback still works.
+        "reasoning_effort": "high",
+        "probe_efforts": ["low", "high", "xhigh"],
         "speculative": True,
+        "spec_draft_n_max": 3,
         "attach": False,
-        "min_free_vram_mib": 2048,
-        "start_timeout_s": 180,
+        "min_free_vram_mib": 4096,
+        "start_timeout_s": 300,
     },
     "model": {
-        "temperature": 0.6,
+        # Qwen4 model card: thinking uses 1.0/0.95/20, non-thinking uses
+        # 0.7/0.80/20 with a presence penalty.  The forced-tool recovery call
+        # runs with thinking off and picks the plain_* values.
+        "temperature": 1.0,
         "top_p": 0.95,
         "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "plain_temperature": 0.7,
+        "plain_top_p": 0.80,
+        "plain_top_k": 20,
+        "plain_min_p": 0.0,
+        "plain_presence_penalty": 1.5,
+        # A server-level --reasoning-effort default survives into requests
+        # that disable thinking.  Qwen4's template requires an explicit "off"
+        # in that case; Qwen3.8 has no "off" level, so its override is empty.
+        "non_thinking_effort": "off",
         "max_tokens": 4096,
-        "request_timeout_s": 300,
-        "stall_timeout_s": 90,
+        # The first call after a cold load pays lazy-embedding page-cache
+        # misses and CPU-expert prefill, so the ceilings are generous.
+        "request_timeout_s": 600,
+        "stall_timeout_s": 120,
         "preserve_thinking": False,
     },
     "budgets": {
@@ -117,9 +158,16 @@ DEFAULTS: dict[str, Any] = {
     },
     "synthetic": {
         # Calibration remains available through --mode synthetic, `eval synthetic`
-        # and explicit tests.  Ordinary open sessions do not surface synthetic
-        # observations unless this is turned on deliberately.
+        # and explicit tests.  Ordinary open/wander sessions do not expose the
+        # instrument at all unless this is turned on deliberately.
         "available_in_open": False,
+    },
+    "local": {
+        # Routine host telemetry (CPU frequencies, load, memory, GPU, process
+        # counts, disk, entropy, timing) is not part of the default exploration
+        # surface.  It remains callable with a brief reason and can be listed
+        # explicitly for an operational or genuine-investigation session.
+        "diagnostics_in_open": False,
     },
     "api": {
         # Read-only Observatory API.  Defaults are loopback-only and
@@ -150,9 +198,9 @@ DEFAULTS: dict[str, Any] = {
         "max_files_hard": 5000,
         "initial_prompt": (
             "You have a lab, a local model, memory, and tools. There is no assigned "
-            "topic. Observe what is there, follow an interest, build something small, "
-            "or stop. Informal exploration needs no hypothesis. Output volume is not "
-            "a goal."
+            "topic. Follow an interest, read or think, build something small, test a "
+            "question, or stop. Informal exploration needs no hypothesis. Output "
+            "volume is not a goal."
         ),
     },
 }
@@ -297,7 +345,22 @@ def _section(data: dict[str, Any], name: str) -> dict[str, Any]:
     return section
 
 
+def _normalise_probe_efforts(value: Any, default: list[str]) -> list[str]:
+    """Accept a string or list of effort names; keep order, drop blanks."""
+    if isinstance(value, str):
+        items = [value]
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        items = []
+    efforts = [str(item).strip() for item in items if str(item).strip()]
+    return efforts or list(default)
+
+
 def _apply_clamps(data: dict[str, Any]) -> None:
+    server = _section(data, "server")
+    server["probe_efforts"] = _normalise_probe_efforts(
+        server.get("probe_efforts"), list(DEFAULTS["server"]["probe_efforts"]))
     web = _section(data, "web")
     _clamp_web(web, DEFAULTS["web"])
     discovery = _section(data, "discovery")
@@ -306,6 +369,9 @@ def _apply_clamps(data: dict[str, Any]) -> None:
     synthetic = _section(data, "synthetic")
     synthetic["available_in_open"] = _coerce_bool(
         synthetic.get("available_in_open", False), False)
+    local = _section(data, "local")
+    local["diagnostics_in_open"] = _coerce_bool(
+        local.get("diagnostics_in_open", False), False)
     budgets = _section(data, "budgets")
     _clamp_ints(budgets, DEFAULTS["budgets"], _BUDGET_INTS)
     session = _section(data, "session")
@@ -356,10 +422,6 @@ class Config:
                 return default
             cur = cur[part]
         return cur
-
-    @property
-    def server_argv_extra(self) -> list[str]:
-        return shlex.split(str(self.get("server.extra_args", "")))
 
     def as_dict(self) -> dict[str, Any]:
         return copy.deepcopy(self.data)

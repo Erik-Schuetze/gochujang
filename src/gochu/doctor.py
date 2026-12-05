@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from . import net, sandbox, util
-from .server import ServerManager, port_free, vram_used_mib
+from .server import (ServerError, ServerManager, configured_path, model_files,
+                     port_free, vram_total_mib, vram_used_mib)
 
 
 def _check(name: str, ok: bool, detail: Any, required: bool = True) -> dict[str, Any]:
@@ -51,12 +52,20 @@ def run_doctor(paths, cfg, *, include_network: bool = True,
 
     # model / server artifacts
     server_cfg = cfg.get("server", {})
-    model = Path(str(server_cfg.get("model", ""))).expanduser()
-    checks.append(_check("model", model.exists(),
-                         {"path": str(model), "size": model.stat().st_size if model.exists() else None}))
+    try:
+        detail = []
+        for path, expected in model_files(server_cfg):
+            actual = path.stat().st_size if path.is_file() else None
+            ok = actual is not None and (not expected or actual == expected)
+            detail.append({"path": str(path), "size": actual,
+                           "expected": expected, "ok": ok})
+        checks.append(_check("model", bool(detail) and all(d["ok"] for d in detail),
+                             detail))
+    except (OSError, ServerError) as exc:
+        checks.append(_check("model", False, str(exc)))
     binary = Path(str(server_cfg.get("binary", ""))).expanduser()
-    bin_ok = binary.exists() and os.access(binary, os.X_OK)
-    detail: Any = {"path": str(binary)}
+    bin_ok = binary.is_file() and os.access(binary, os.X_OK)
+    detail = {"path": str(binary)}
     if bin_ok:
         try:
             out = subprocess.run([str(binary), "--version"], capture_output=True, text=True,
@@ -65,8 +74,36 @@ def run_doctor(paths, cfg, *, include_network: bool = True,
         except (OSError, subprocess.TimeoutExpired) as exc:
             detail["version_error"] = str(exc)
     checks.append(_check("llama_server", bin_ok, detail))
-    template = Path(str(server_cfg.get("template", ""))).expanduser()
-    checks.append(_check("template", template.exists(), str(template), required=False))
+    template = configured_path(server_cfg, "template")
+    checks.append(_check("template", True if template is None else template.is_file(),
+                         "embedded in GGUF (no override)" if template is None
+                         else str(template), required=template is not None))
+    mmproj = configured_path(server_cfg, "mmproj")
+    checks.append(_check("mmproj", True if mmproj is None else mmproj.is_file(),
+                         "not loaded (text-only)" if mmproj is None
+                         else str(mmproj), required=mmproj is not None))
+    draft = configured_path(server_cfg, "draft_model")
+    if draft is None:
+        checks.append(_check(
+            "draft_model", True,
+            "not configured; MTP is only usable if the target GGUF embeds a head",
+            required=False))
+    else:
+        expected = int(server_cfg.get("draft_model_size_bytes", 0) or 0)
+        actual = draft.stat().st_size if draft.is_file() else None
+        ok = actual is not None and (not expected or actual == expected)
+        checks.append(_check("draft_model", ok,
+                             {"path": str(draft), "size": actual,
+                              "expected": expected}))
+    context = int(server_cfg.get("context", 0) or 0)
+    if context:
+        budget = int(cfg.get("session.context_budget_tokens", 0) or 0)
+        completion = int(cfg.get("model.max_tokens", 0) or 0)
+        checks.append(_check(
+            "context_budget", context >= budget + completion,
+            {"context": context, "session_budget": budget,
+             "max_tokens": completion, "margin": context - budget - completion},
+            required=False))
 
     # python deps
     deps = {}
@@ -94,10 +131,7 @@ def run_doctor(paths, cfg, *, include_network: bool = True,
     checks.append(_check("disk", usage.free > 5 * 2**30,
                          {"free_gib": round(usage.free / 2**30, 1)}))
     try:
-        import glob
-        total = max((int(Path(p).read_text().strip()) for p in
-                     glob.glob("/sys/class/drm/card*/device/mem_info_vram_total")),
-                    default=0) / 1048576.0
+        total = vram_total_mib()
         used = vram_used_mib()
         checks.append(_check("gpu_vram", total > 0,
                              {"total_mib": round(total, 1), "used_mib": round(used, 1)},

@@ -22,3 +22,6 @@ lab/.gochu_canary.py
 
 lab/.canary
 .claude/worktrees/
+
+# Entire agent workspace is canonical locally; none of it is committed.
+lab/

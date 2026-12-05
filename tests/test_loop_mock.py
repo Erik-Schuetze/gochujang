@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -8,12 +10,14 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import _bootstrap  # noqa: F401
 from helpers import REPO, make_paths
 
 from gochu import util
 from gochu.backend import BackendError, ChatResult, MockBackend, ToolCall
+from gochu.cli import _wait_between_sessions, main
 from gochu.config import DEFAULTS, load as load_config
 from gochu.db import Store
 from gochu.loop import (
@@ -608,6 +612,61 @@ require_cgroup = "true"
         # The shipped configuration documents the knob explicitly.
         shipped = (REPO / "config" / "gochu.toml").read_text()
         self.assertIn("require_cgroup = true", shipped)
+
+
+class EffortConfigTests(unittest.TestCase):
+    def test_loop_uses_configured_reasoning_effort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(tmp)
+            cfg = load_config(paths)
+            cfg.data["server"]["reasoning_effort"] = "low"
+            store = Store(paths)
+            store.migrate()
+            try:
+                registry = build_registry(paths, cfg)
+                backend = MockBackend([
+                    {"tool_calls": [{"name": "finish",
+                                     "arguments": {"reason": "done"}}]}])
+                runner = SessionRunner(paths=paths, cfg=cfg, store=store,
+                                       backend=backend, registry=registry,
+                                       mode="open", trigger="test")
+                runner.run()
+                self.assertTrue(backend.calls)
+                self.assertTrue(all(call["effort"] == "low"
+                                    for call in backend.calls))
+            finally:
+                store.close()
+
+
+class BatchRunTests(unittest.TestCase):
+    def test_mock_batch_runs_each_session_and_keeps_the_record(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = make_paths(tmp)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                code = main(["--root", str(paths.root), "run", "--mock",
+                             "--batch", "2"])
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertEqual(out.getvalue().count('"session_id"'), 2)
+            store = Store(paths)
+            try:
+                count = store.all("SELECT COUNT(*) AS n FROM sessions")[0]["n"]
+            finally:
+                store.close()
+            self.assertEqual(count, 2)
+
+    def test_batch_size_must_be_positive(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            main(["run", "--mock", "--batch", "0"])
+
+    def test_stop_flag_interrupts_the_interval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stop = Path(tmp) / "STOP"
+            paths = SimpleNamespace(stop_flag=stop,
+                                    pause_flag=Path(tmp) / "PAUSE")
+            stop.write_text("")
+            self.assertFalse(_wait_between_sessions(paths, 2.0))
 
 
 class WebPolicyTests(unittest.TestCase):
@@ -1438,6 +1497,21 @@ class RecoveryTests(unittest.TestCase):
         return subprocess.run(
             [str(self.launcher), "--root", str(self.paths.root), "run", "--mock"],
             capture_output=True, text=True, env=env, timeout=180)
+
+    def test_stale_thinking_session_is_interrupted(self):
+        store = Store(self.paths)
+        store.migrate()
+        sid = store.create_session(
+            mode="open", trigger="test", config_json="{}",
+            model_meta_json="{}", budget_json="{}")
+        with store.tx() as conn:
+            conn.execute("UPDATE sessions SET status='thinking' WHERE id=?", (sid,))
+        stale = store.mark_stale_sessions()
+        self.assertEqual(stale, [sid])
+        row = store.get_session(sid)
+        self.assertEqual(row["status"], "interrupted")
+        self.assertIsNotNone(row["ended_at"])
+        store.close()
 
     def test_kill_at_step_three_recovers_without_duplicate(self):
         first = self._go(crash_at=3)

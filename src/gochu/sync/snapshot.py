@@ -619,6 +619,53 @@ def _redact_json_paths(value: Any, root: Path) -> Any:
     return value
 
 
+# A host path embedded in prose or program output (for example a compiler
+# diagnostic in a recorded tool result).  The denylist already scans these
+# strings; the publication copy must redact them too, because a tool result is
+# ordinary evidence and is not a place the model deliberately wrote a path.
+_EMBEDDED_HOST_PATH_RE = re.compile(
+    r"(^|[^A-Za-z0-9_]|\\[ntr])("
+    r"/(?:etc|usr|root|proc|run|sbin|bin|tmp|var|opt|srv|mnt|data|home|Users)"
+    r"/[^\s\"'<>`\\,;|]*"
+    r"|[A-Za-z]:[\\/][^\s\"'<>`\\,;|]*)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_HTTP_URL_TEXT_RE = re.compile(r"(?i)https?://[^\s\"'<>`\\]+")
+
+
+def _redact_text_paths(value: str, root: Path) -> str:
+    """Replace absolute host paths embedded anywhere in a text value.
+
+    HTTP(S) URLs are left alone: a search-result URL may legitimately contain
+    a path-like component, and the denylist already treats it as URL text.  The
+    leading group also accepts a JSON escape (``\\n``) so a path at the start of
+    a recorded line is not hidden behind the escape's letter.
+    """
+    spans = [(match.start(), match.end())
+             for match in _HTTP_URL_TEXT_RE.finditer(value)]
+
+    def replace(match: re.Match[str]) -> str:
+        path = match.group(2)
+        if any(start <= match.start(2) < end for start, end in spans):
+            return match.group(0)
+        return match.group(1) + _repo_relative(path, root)
+
+    return _EMBEDDED_HOST_PATH_RE.sub(replace, value)
+
+
+def _redact_text_json_paths(value: Any, root: Path) -> Any:
+    if isinstance(value, dict):
+        return {key: _redact_text_json_paths(item, root)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_text_json_paths(item, root) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_text_json_paths(item, root) for item in value]
+    if isinstance(value, str):
+        return _redact_text_paths(value, root)
+    return value
+
+
 def _sanitize_tables(conn: sqlite3.Connection, root: Path) -> None:
     optional = [column for column in ("server_json", "overrides_json")
                 if _has_column(conn, "sessions", column)]
@@ -637,6 +684,21 @@ def _sanitize_tables(conn: sqlite3.Connection, root: Path) -> None:
         conn.execute(
             f"UPDATE sessions SET pid=NULL, {assignments} WHERE id=?",
             (*values, row[0]))
+
+    # Tool results are recorded evidence.  A compiler or interpreter can print
+    # an absolute host path into stdout/stderr; that is not a deliberate model
+    # note, and the published copy must not carry it.  Scrub embedded paths
+    # while preserving the rest of the recorded output.
+    if _has_table(conn, "steps") and _has_column(conn, "steps", "detail_json"):
+        for row in conn.execute(
+                "SELECT id, detail_json FROM steps "
+                "WHERE detail_json IS NOT NULL").fetchall():
+            parsed = util.loads(row[1], None)
+            if parsed is None:
+                continue
+            conn.execute(
+                "UPDATE steps SET detail_json=? WHERE id=?",
+                (util.dumps(_redact_text_json_paths(parsed, root)), row[0]))
 
     # New schema-v2 provenance/lifecycle JSON is research record.  Preserve its
     # structure, but never publish embedded secrets or absolute host paths.

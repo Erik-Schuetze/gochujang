@@ -36,6 +36,8 @@ repository.
 ./bin/gochu run --mock             # deterministic plumbing session
 ./bin/gochu run --once             # one real open-ended session
 ./bin/gochu run --once --mode wander   # independent context from one sampled source
+./bin/gochu run --batch 4          # four sessions, one warm model server
+./bin/gochu run --loop             # sessions until Ctrl+C, STOP, or PAUSE
 ./bin/gochu status
 ./bin/gochu trail
 ./bin/gochu-api --check         # validate the read-only API
@@ -85,6 +87,11 @@ python3 -I -m unittest discover -s tests -v
   MediaWiki article in the harness, so the agent does not have to invent a random
   topic or formulate a search query. It may ignore every sample. `--mode wander`
   starts an independent context from one sample without the accumulated brief.
+- **The instrument is calibration-only.** Ordinary open and wander sessions do
+  not list or accept the synthetic world. `--mode synthetic` remains the
+  explicit calibration context. Routine host telemetry is likewise not a
+  default surface; it is callable deliberately with a reason, and can be listed
+  with `[local] diagnostics_in_open = true`.
 - **A tool call is the unit of work.** A text-only turn forces the next call to
   use a tool; a second text-only turn ends the session. Recent observations are
   written to `lab/in/observations.json` so analysis does not require transcribing
@@ -102,7 +109,7 @@ python3 -I -m unittest discover -s tests -v
 ## Honest status
 
 - C1/C2 scoring machinery is demonstrated with a mock linear predictor. The real
-  27B's behavior is measured separately and reported in the trail; it is not
+  agent's behavior is measured separately and reported in the trail; it is not
   assumed.
 - C3–C5, independent evaluation, and self-model are not yet implemented. The API
   reports the self-model as unavailable rather than fabricating one.
