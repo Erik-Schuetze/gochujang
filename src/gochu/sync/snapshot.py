@@ -985,6 +985,152 @@ def _references_withheld(value: Any, needles: tuple[str, ...]) -> bool:
     return False
 
 
+_FINGERPRINT_WINDOW = 64
+_FINGERPRINT_MAX_PER_ARTIFACT = 512
+_FINGERPRINT_MAX_TOTAL = 8192
+_FINGERPRINT_SHORT_MAX = 64
+
+
+def _normalise_fingerprint_text(value: Any) -> str:
+    return " ".join(str(value or "").split()).lower()
+
+
+def _withheld_fingerprints(artifact_store: ArtifactStore,
+                           withheld: list[dict[str, Any]]
+                           ) -> tuple[set[str], list[str]]:
+    """Distinctive normalized windows from bytes that must not be published.
+
+    Withheld artifacts remain readable only in the protected store.  If their
+    text is pasted verbatim into a note, theory, observation or raw activity
+    record, the same restriction must still apply.  These windows are checked
+    against every published text value after the snapshot database is built;
+    a match aborts publication rather than silently exposing the content.
+    """
+    windows: set[str] = set()
+    short: list[str] = []
+    for item in withheld:
+        digest = (str(item.get("hash") or "").strip().lower())
+        if not SHA256_RE.fullmatch(digest):
+            continue
+        try:
+            data = artifact_store.read_bytes(
+                digest, max_bytes=MAX_PUBLIC_BYTES)
+        except (FileNotFoundError, OSError, ValueError):
+            continue
+        if b"\x00" in data:
+            continue
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        normalised = _normalise_fingerprint_text(text)
+        if len(normalised) < 24:
+            continue
+        if len(normalised) < _FINGERPRINT_WINDOW:
+            if len(short) < _FINGERPRINT_SHORT_MAX:
+                short.append(normalised)
+            continue
+        positions = max(
+            1, (len(normalised) - _FINGERPRINT_WINDOW) // 16 + 1)
+        stride = max(16, (len(normalised) - _FINGERPRINT_WINDOW)
+                     // max(1, positions))
+        taken = 0
+        for start in range(0, len(normalised) - _FINGERPRINT_WINDOW + 1,
+                           stride):
+            windows.add(normalised[start:start + _FINGERPRINT_WINDOW])
+            taken += 1
+            if (taken >= _FINGERPRINT_MAX_PER_ARTIFACT
+                    or len(windows) >= _FINGERPRINT_MAX_TOTAL):
+                break
+        if len(windows) >= _FINGERPRINT_MAX_TOTAL:
+            break
+    return windows, short
+
+
+def _fingerprint_hit(value: str, windows: set[str],
+                     short: list[str]) -> bool:
+    if not windows and not short:
+        return False
+    normalised = _normalise_fingerprint_text(value)
+    if len(normalised) >= _FINGERPRINT_WINDOW:
+        last = len(normalised) - _FINGERPRINT_WINDOW
+        for start in range(last + 1):
+            if normalised[start:start + _FINGERPRINT_WINDOW] in windows:
+                return True
+    for needle in short:
+        if needle in normalised:
+            return True
+    return False
+
+
+_WITHHELD_MARKER = (
+    "withheld: content matches an artifact that is not eligible for "
+    "publication")
+
+
+def _redact_withheld_content(
+        conn: sqlite3.Connection,
+        fingerprints: tuple[set[str], list[str]]) -> dict[str, Any]:
+    """Replace published text that reproduces withheld artifact content.
+
+    Journal entries, notes, theories, observations, episode summaries and raw
+    activity records are all public surfaces.  A record that carries a
+    distinctive verbatim window from a withheld artifact is replaced with an
+    explicit marker in the snapshot copy; the canonical research record is
+    untouched.  Matching FTS indexes are rebuilt so the text cannot survive in
+    an index shadow table.
+    """
+    windows, short = fingerprints
+    if not windows and not short:
+        return {"redacted_fields": 0, "redacted_locations": []}
+    redacted = 0
+    locations: list[str] = []
+    tables = [row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' "
+        "AND name NOT LIKE 'sqlite_%'")]
+    for table in tables:
+        # Include FTS virtual tables (their text is independently queryable)
+        # but not FTS shadow tables, which follow their parent.
+        if "_fts_" in table and not table.endswith("_fts"):
+            continue
+        columns = [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+        if not columns:
+            continue
+        id_column = "id" if "id" in columns else None
+        text_columns = [column for column in columns
+                        if column not in ("id", "session_id")]
+        select = ", ".join(("id" if id_column else "rowid", *text_columns))
+        for row in conn.execute(f"SELECT {select} FROM {table}").fetchall():
+            row_id = row[0]
+            for index, column in enumerate(text_columns, start=1):
+                value = row[index]
+                if not isinstance(value, str):
+                    continue
+                if not _fingerprint_hit(value, windows, short):
+                    continue
+                marker = (util.dumps({"withheld": True,
+                                      "reason": _WITHHELD_MARKER})
+                          if column.endswith("_json") else _WITHHELD_MARKER)
+                criterion = "id=?" if id_column else "rowid=?"
+                conn.execute(
+                    f"UPDATE {table} SET {column}=? WHERE {criterion}",
+                    (marker, row_id))
+                redacted += 1
+                if len(locations) < 50:
+                    locations.append(f"{table}.{column}:{row_id}")
+    # Rebuild every FTS index from the redacted source tables.  Shadow-table
+    # text must not outlive the redaction.
+    for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name LIKE '%_fts' AND name NOT LIKE '%_fts_%'").fetchall():
+        table = row[0]
+        try:
+            conn.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')")
+        except sqlite3.Error:
+            continue
+    return {"redacted_fields": redacted, "redacted_locations": locations}
+
+
 def _withhold_unreleased_references(conn: sqlite3.Connection, root: Path,
                                     withheld: list[dict[str, Any]]) -> dict[str, int]:
     """Remove ineligible artifact references from the published record.
@@ -1658,14 +1804,19 @@ def _scan_bytes(data: bytes, location: str,
 
 
 def _scan_database(conn: sqlite3.Connection, db_path: Path,
-                   hits: list[dict[str, Any]]) -> None:
+                   hits: list[dict[str, Any]],
+                   fingerprints: tuple[set[str], list[str]] | None = None
+                   ) -> None:
     """Scan every published text value, then the raw database as a backstop.
 
     Row-level scanning always runs: a clean whole-file scan does not prove that
     a value is safe once decodings are considered, and offsets inside a SQLite
-    page image are not a useful publication location.
+    page image are not a useful publication location.  Withheld artifact
+    content is matched against every text cell so that journal entries, notes,
+    theories and raw activity records cannot carry it into publication.
     """
     localized = 0
+    fingerprint_windows, fingerprint_short = fingerprints or (set(), [])
     tables = [row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' "
         "AND name NOT LIKE 'sqlite_%'")]
@@ -1680,6 +1831,13 @@ def _scan_database(conn: sqlite3.Connection, db_path: Path,
                 value = row[index]
                 if not isinstance(value, str):
                     continue
+                if _fingerprint_hit(value, fingerprint_windows,
+                                    fingerprint_short):
+                    hits.append({
+                        "pattern": "withheld-artifact-content",
+                        "location": f"{table}.{column}:{row_id}",
+                        "excerpt": "[withheld artifact content]",
+                    })
                 payload = value.encode("utf-8", "replace")
                 for name, candidate, offset in _pattern_hits(payload):
                     hits.append({
@@ -1825,9 +1983,11 @@ def build_snapshot(paths: Paths, *, artifact_roots: Iterable[Path],
         except CurationError as exc:
             # A corrupt decision store is not the same as "nothing curated".
             # Refuse to activate a silently degraded generation; the receiver
-            # keeps the last valid snapshot until a human fixes the state file.
+            # keeps the last valid snapshot until the state file is fixed.
             raise SnapshotError(
                 f"artifact curation state is unreadable: {exc}") from exc
+        withheld_fingerprints = _withheld_fingerprints(
+            artifact_store, withheld)
         # Recovery and verification cover every registered artifact, including
         # ones that are not (or not yet) authorized for publication.  The
         # protected store is internal; only the publication filter below is
@@ -1846,6 +2006,8 @@ def build_snapshot(paths: Paths, *, artifact_roots: Iterable[Path],
         try:
             withheld_stats = _withhold_unreleased_references(
                 conn, root, withheld)
+            redaction_stats = _redact_withheld_content(
+                conn, withheld_fingerprints)
             for item in withheld:
                 conn.execute("DELETE FROM artifacts WHERE id=?",
                              (item["id"],))
@@ -1927,7 +2089,8 @@ def build_snapshot(paths: Paths, *, artifact_roots: Iterable[Path],
         artifact_recovery={
             "publication": {"eligible": len(released),
                             "withheld": len(withheld),
-                            **withheld_stats},
+                            **withheld_stats,
+                            **redaction_stats},
             "recovery_error": recovery_error,
             **recovery.as_dict(),
         },
@@ -1937,7 +2100,7 @@ def build_snapshot(paths: Paths, *, artifact_roots: Iterable[Path],
     scan_conn = sqlite3.connect(f"file:{db_out}?mode=ro", uri=True)
     scan_conn.row_factory = sqlite3.Row
     try:
-        _scan_database(scan_conn, db_out, hits)
+        _scan_database(scan_conn, db_out, hits, withheld_fingerprints)
     finally:
         scan_conn.close()
     _scan_status(status_doc, status_bytes, hits)

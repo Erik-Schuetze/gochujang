@@ -313,6 +313,31 @@ class TextOnlyTests(unittest.TestCase):
         self.assertIn("Final reserved model turn", final_text)
         self.assertEqual(self.store.recent_episodes(1)[0]["title"], "reserved")
 
+    def test_final_turn_has_reserved_token_capacity(self) -> None:
+        self.cfg.data.setdefault("session", {})["max_model_turns"] = 4
+        self.cfg.data.setdefault("budgets", {})["completion_tokens_hard"] = 1000
+        self.cfg.data["budgets"]["finalization_tokens"] = 400
+        runner, backend = self._runner([
+            {"tool_calls": [{"name": "research_note",
+                             "arguments": {"text": "used the working budget"}}],
+             "usage": {"completion_tokens": 600}},
+            {"tool_calls": [
+                {"name": "checkpoint",
+                 "arguments": {"title": "token reserve", "summary": "recorded"}},
+                {"name": "finish", "arguments": {"reason": "done"}},
+            ]},
+        ])
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+        # The second call is the reserved final turn: ordinary work stopped at
+        # 1000 - 400 tokens, leaving the full reserve for checkpointing.
+        self.assertEqual(len(backend.calls), 2)
+        self.assertEqual(backend.calls[1]["tool_choice"], "required")
+        self.assertFalse(backend.calls[1]["thinking"])
+        self.assertGreaterEqual(backend.calls[1]["max_tokens"], 400)
+        self.assertEqual(self.store.recent_episodes(1)[0]["title"],
+                         "token reserve")
+
     def test_final_turn_refuses_ordinary_work(self) -> None:
         self.cfg.data.setdefault("session", {})["max_model_turns"] = 3
         runner, backend = self._runner([

@@ -194,6 +194,14 @@ publication and reported in the publisher's local `artifact_recovery` detail.
 Verified recovery copies an original only when it still matches the recorded
 SHA-256 and size; a modified original is reported, never substituted.
 
+Withholding also applies across publication surfaces. If a step, episode,
+note, theory, observation, question or other published text reproduces a
+distinctive verbatim window from a withheld artifact, the snapshot copy
+replaces that field with an explicit withheld marker and rebuilds the matching
+FTS indexes. The canonical research record is untouched; the local
+`artifact_recovery.publication` detail counts the redacted fields. A final scan
+of the built database fails closed if any such content survives.
+
 Schema v2 adds provenance and lifecycle data to the snapshot: observation
 columns `requested_url`, `final_url`, `retrieved_at`, `http_status`,
 `content_type`, `raw_sha256` and `provenance_json`; the `observation_sources`

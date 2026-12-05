@@ -96,6 +96,9 @@ DEFAULTS: dict[str, Any] = {
         "experiments_hard": 2,
         "completion_tokens_soft": 12000,
         "completion_tokens_hard": 20000,
+        # Reserved inside the completion-token cap so the final model turn
+        # always has room to write a checkpoint.
+        "finalization_tokens": 2048,
         "prompt_tokens_soft": 80000,
         "prompt_tokens_hard": 150000,
         # A turn with no tool call spends budget and leaves no record.  After the
@@ -291,6 +294,7 @@ _BUDGET_INTS: dict[str, tuple[int, int]] = {
     "experiments_hard": (0, 10000),
     "completion_tokens_soft": (0, 100_000_000),
     "completion_tokens_hard": (1, 100_000_000),
+    "finalization_tokens": (256, 100_000_000),
     "prompt_tokens_soft": (0, 100_000_000),
     "prompt_tokens_hard": (0, 100_000_000),
     "text_only_turns_hard": (1, 100),

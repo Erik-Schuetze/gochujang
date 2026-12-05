@@ -1014,6 +1014,14 @@ class SessionRunner:
         soft_models = int(budgets_cfg.get("model_calls_soft", 6))
         max_steps = int(budgets_cfg.get("steps_hard", 40))
         token_hard = int(budgets_cfg.get("completion_tokens_hard", 20000))
+        # Reserve completion tokens inside the existing hard cap for the final
+        # checkpoint turn.  Ordinary work stops at work_token_cap; the reserved
+        # remainder is only available to finalization.
+        finalization_tokens = (
+            max(0, min(token_hard, int(budgets_cfg.get(
+                "finalization_tokens", 2048))))
+            if reserve_final_turn else 0)
+        work_token_cap = max(0, token_hard - finalization_tokens)
         self._budget_nudged = False
 
         # Provenance is captured once, before any model or tool work.  The
@@ -1088,9 +1096,14 @@ class SessionRunner:
                 if time.monotonic() - started > hard_wall:
                     state = "timeout"
                     break
-                if completion_tokens >= token_hard:
-                    state = "token_budget"
-                    break
+                if final_turn:
+                    if completion_tokens >= token_hard:
+                        state = "token_budget"
+                        break
+                elif completion_tokens >= work_token_cap:
+                    # Do not let ordinary work consume the reserved capacity.
+                    self._finalize_now = True
+                    final_turn = True
                 if store.get_session(sid)["last_step"] >= max_steps:
                     if (reserve_final_turn and not self.tools.checkpointed
                             and model_calls < max_turns):
@@ -1105,10 +1118,18 @@ class SessionRunner:
                 self._export(state="thinking",
                              extra={"budgets": self._budget_view(model_calls, completion_tokens,
                                                                  self.tools.counters["tool_calls"])})
-                remaining_tokens = token_hard - completion_tokens
+                remaining_tokens = ((token_hard if final_turn
+                                     else work_token_cap) - completion_tokens)
                 if remaining_tokens <= 0:
-                    state = "token_budget"
-                    break
+                    if final_turn:
+                        state = "token_budget"
+                        break
+                    self._finalize_now = True
+                    final_turn = True
+                    remaining_tokens = token_hard - completion_tokens
+                    if remaining_tokens <= 0:
+                        state = "token_budget"
+                        break
                 call_max = min(int(self.cfg.get("model.max_tokens", 4096)),
                                max(256, remaining_tokens))
                 chat_kwargs: dict[str, Any] = {
@@ -1116,7 +1137,7 @@ class SessionRunner:
                                   or "high"),
                     "thinking": True, "max_tokens": call_max,
                 }
-                if self._force_tool_next:
+                if self._force_tool_next and not final_turn:
                     call_max = min(call_max, int(
                         budgets_cfg.get("text_only_retry_tokens", 1024)))
                     chat_kwargs["max_tokens"] = call_max

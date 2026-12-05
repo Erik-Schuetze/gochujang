@@ -156,6 +156,9 @@ model server, is bounded by `[curation]` in `config/gochu.toml`, and cannot
 override the deterministic publication policy. If the model is unavailable or a
 decision is uncertain/malformed, the artifact is withheld for that publication
 and its bytes stay in `state/artifact-store/`; no operator action is required.
+`artifact_recovery.publication.redacted_fields` reports journal/notes/activity
+fields that quoted a withheld artifact and were replaced by a marker in the
+published snapshot.
 
 A 409 `stale_generation` or `sequence_conflict` reconciles the local sequence and
 abandons the pending generation; the next run starts higher. A 409

@@ -85,6 +85,8 @@ experiments_soft = 1
 experiments_hard = 2
 completion_tokens_soft = 12000
 completion_tokens_hard = 20000
+# Reserved inside completion_tokens_hard for the final checkpoint turn.
+finalization_tokens = 2048
 prompt_tokens_soft = 80000
 prompt_tokens_hard = 150000
 # After one text-only turn, force a tool call with a smaller cap.  A second

@@ -1217,6 +1217,93 @@ class SnapshotTests(unittest.TestCase):
                          build_manifest(result, source_id="src-" + "a" * 32,
                                         sequence=1, source_version="0.1.0"))
 
+    def test_withheld_content_cannot_reappear_in_journal_records(self) -> None:
+        content = (
+            "PROPRIETARY DRAFT: an unpublished manuscript chapter about "
+            "restricted material. This exact wording must never be copied "
+            "into a public journal, note, theory, observation or activity "
+            "record while the artifact itself remains withheld from release.")
+        surfaces = ("note", "theory", "observation", "episode", "step")
+        for surface in surfaces:
+            with self.subTest(surface=surface), tempfile.TemporaryDirectory() as tmp:
+                paths, ids = _fixture(tmp)
+                path = paths.lab_artifacts / "EXP-test" / "withheld.txt"
+                path.write_text(content, encoding="utf-8")
+                store = Store(paths)
+                try:
+                    stored = ArtifactStore(paths.artifact_store).put(path)
+                    artifact_id = store.add_artifact(
+                        session_id=ids["session"], name="withheld.txt",
+                        path=str(path.relative_to(paths.root)),
+                        hash=stored.sha256, size=stored.size)
+                    CurationStore(
+                        paths.artifact_curation,
+                        paths.locks / "artifact-curation.lock").set_decision(
+                            artifact_id, stored.sha256, stored.size,
+                            recommendation="withhold",
+                            reason="curator withheld this manuscript")
+                    if surface == "note":
+                        store.add_note(session_id=ids["session"],
+                                       text=content)
+                    elif surface == "theory":
+                        store.add_theory(session_id=ids["session"],
+                                         statement=content)
+                    elif surface == "observation":
+                        store.add_observation(
+                            session_id=ids["session"], world="local",
+                            action="probe", action_json={}, content=content,
+                            features={}, trust="harness", source="test")
+                    elif surface == "episode":
+                        store.add_episode(session_id=ids["session"],
+                                          title="journal episode",
+                                          summary=content)
+                    else:
+                        store.next_step(ids["session"], "action", "fs_read",
+                                        "completed", {"args": "{}",
+                                                      "result": content})
+                finally:
+                    store.close()
+                result = build_snapshot(
+                    paths,
+                    artifact_roots=(paths.lab_artifacts,),
+                    status_stale_seconds=900,
+                    build_dir=Path(tmp) / "withheld-content")
+                self.assertGreaterEqual(
+                    result.artifact_recovery["publication"].get(
+                        "redacted_fields", 0), 1)
+                conn = sqlite3.connect(
+                    f"file:{result.db_path}?mode=ro", uri=True)
+                try:
+                    tables = [row[0] for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' "
+                        "AND name NOT LIKE 'sqlite_%'")]
+                    leaked = []
+                    for table in tables:
+                        columns = [row[1] for row in conn.execute(
+                            f"PRAGMA table_info({table})")]
+                        if not columns:
+                            continue
+                        for row in conn.execute(f"SELECT * FROM {table}"):
+                            for value in row:
+                                if (isinstance(value, str)
+                                        and content in value):
+                                    leaked.append(table)
+                    self.assertEqual(leaked, [], msg=f"surface={surface}")
+                    table, column = {
+                        "note": ("notes", "text"),
+                        "theory": ("theories", "statement"),
+                        "observation": ("observations", "content"),
+                        "episode": ("episodes", "summary"),
+                        "step": ("steps", "detail_json"),
+                    }[surface]
+                    values = [row[0] for row in conn.execute(
+                        f"SELECT {column} FROM {table}")]
+                    self.assertTrue(
+                        any("content matches an artifact" in str(v)
+                            for v in values), msg=f"surface={surface}")
+                finally:
+                    conn.close()
+
     def test_corrupt_curation_state_aborts_rather_than_degrading(self) -> None:
         self.paths.artifact_curation.parent.mkdir(parents=True, exist_ok=True)
         self.paths.artifact_curation.write_text("{not json", encoding="utf-8")

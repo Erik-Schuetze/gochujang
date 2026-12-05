@@ -71,7 +71,8 @@ would otherwise expose the whole file.
    recovery call); a second text-only turn jumps to the reserved final turn.
    The last model call inside `max_model_turns` is reserved for finalization:
    only `checkpoint` and `finish` are accepted, so meaningful work cannot
-   consume the capacity needed to record a checkpoint.
+   consume the capacity needed to record a checkpoint. A `finalization_tokens`
+   slice of the existing completion-token cap is reserved for the same turn.
 4. Check pause/stop flags, wall time, model/tool/step/token budgets between calls.
 5. On exit, require a checkpoint episode or write an honest harness-generated one.
 6. Export status atomically; stop only a server this harness started.
