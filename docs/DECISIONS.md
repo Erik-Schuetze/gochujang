@@ -96,6 +96,10 @@ tool arguments.
 
 ## D13: Qwen4-35B-A3B replaces Qwen3.8-27B
 
+**Status (2026-12-05): adopted; integration and evaluation closed.**  No further
+LLM or hardware benchmark is required, and no Qwen3.8 comparison was run.  The
+remaining notes are implementation and rollback detail.
+
 The harness owns a Qwen4-35B-A3B server: Unsloth dynamic `UD-Q8_K_XL` split over
 two shards (62.3 GB on disk), its separate `mtp-Qwen4-35B-A3B-Q8_0.gguf` head,
 and llama.cpp b12977 (commit `1579b0254`, Vulkan on the RX 7900 XTX). Q6_K was
@@ -185,3 +189,12 @@ is now sent whenever thinking is disabled for Qwen4; Qwen3.8 sets it blank
 because its template has no `off` level and ignores effort when thinking is
 off.  The value is model configuration, not a code constant, so a rollback
 does not require a code edit.
+
+## D17: Evaluation is closed; check scope should match the change
+
+Qwen4 selection is settled.  Follow-up work should not rerun model or hardware
+benchmarks, and should not run the full `unittest discover` suite merely as a
+ritual.  A docs-only or narrowly scoped follow-up may run its targeted tests (or
+none); the full suite is for changes with broad code-path blast radius.  This is
+a delivery preference, not a claim that tests or measurements are unimportant:
+when a change can break a tested path, test that path.

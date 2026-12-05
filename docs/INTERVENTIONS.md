@@ -119,3 +119,10 @@ model-call budget immediately after its checkpoint.  The harness now treats an
 accepted checkpoint as a completed session even when a later budget check
 expires, so that record will read `finished` in future runs.  No session had a
 text-only turn, a tool-argument parse failure, or the non-thinking effort error.
+
+## 2026-12-05 — Qwen4 evaluation closed
+
+Qwen4-35B-A3B is the production model; the integration, tuning and independent
+wander observation are complete.  Further comparative model trials, LLM
+benchmarks and hardware benchmarks are not required.  Qwen3.8-27B remains the
+documented rollback only.
