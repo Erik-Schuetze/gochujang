@@ -13,7 +13,8 @@ from typing import Any
 from ..paths import get_paths
 from . import API_RELEASE, API_VERSION
 from .config import ConfigError, init_token, load_settings
-from .replica import (SHA256_RE, ReplicaUnavailable, pin)
+from .artifacts import SHA256_RE
+from .replica import ReplicaUnavailable, pin
 from .server import create_server
 from .status_source import read_replica_status, read_status
 from .store import probe_database

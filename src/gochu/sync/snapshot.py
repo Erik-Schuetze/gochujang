@@ -19,13 +19,18 @@ import sqlite3
 import stat as stat_mod
 import unicodedata
 import urllib.parse
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable
 
 from .. import util
+from ..artifact_curation import CurationError, CurationStore
+from ..artifact_store import (ArtifactStore, ArtifactStoreError, SHA256_RE,
+                              RecoveryReport,
+                              recover_registered_artifacts)
 from ..db import SYNTHETIC_WORLDS, _json_extract_available
 from ..paths import Paths
+from ..publication_policy import MAX_PUBLIC_BYTES, evaluate_artifact
 from . import SANITIZATION_RULES, SANITIZATION_VERSION
 from .canonical import canonical_bytes, rfc3339, rfc3339_now
 
@@ -436,7 +441,8 @@ class ArtifactEntry:
     sha256: str | None
     size: int | None
     missing: bool = False
-    source_path: Path | None = None
+    status: str = "ok"
+    reason: str | None = None
 
     def manifest_entry(self) -> dict[str, Any]:
         entry: dict[str, Any] = {
@@ -449,6 +455,10 @@ class ArtifactEntry:
         }
         if self.missing:
             entry["missing"] = True
+        if self.status != "ok":
+            entry["status"] = self.status
+        if self.reason:
+            entry["reason"] = self.reason
         return entry
 
 
@@ -473,6 +483,10 @@ class SnapshotResult:
     foreign_keys_ok: bool = True
     foreign_key_violations: tuple[dict[str, Any], ...] = ()
     sanitization_rules: tuple[str, ...] = SANITIZATION_RULES
+    # Local operator detail only.  This is never written into the published
+    # manifest or snapshot: it can describe artifacts that are not released.
+    artifact_recovery: dict[str, Any] = field(default_factory=dict)
+    withheld_artifacts: int = 0
 
     def relocated(self, build_dir: Path) -> "SnapshotResult":
         build_dir = Path(build_dir)
@@ -875,54 +889,234 @@ def resolve_artifact(raw: Any, root: Path,
     return ResolvedArtifact(str(relative).replace(os.sep, "/"), absolute, "ok")
 
 
-def _omit_artifact(conn: sqlite3.Connection, row: Any, name: str,
-                   recorded_path: str) -> None:
-    """Rewrite an excluded artifact row to a safe path and drop its hash."""
-    conn.execute(
-        "UPDATE artifacts SET path=?, hash=NULL, size=NULL WHERE id=?",
-        (recorded_path or name, row[0]))
+def _public_artifact_path(raw: Any, root: Path) -> str:
+    """Sanitize a recorded path for publication without changing its meaning.
+
+    Normal ``lab/...`` paths are preserved exactly.  Absolute host paths,
+    traversal and control characters are reduced to a safe repo-relative or
+    basename form.  Content never depends on this value: publication reads the
+    protected store by hash.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    if any(ord(ch) < 32 or ch == "\x7f" for ch in raw):
+        return _artifact_safe_name(raw)
+    return _repo_relative(raw.strip(), root)
+
+
+def _eligible_rows(conn: sqlite3.Connection, curation: CurationStore,
+                   artifact_store: ArtifactStore
+                   ) -> tuple[set[str], list[dict[str, Any]]]:
+    """Split artifact rows into publicly eligible and withheld.
+
+    Eligibility requires both a curator recommendation bound to the exact
+    content hash and a fresh deterministic policy check of the stored bytes.
+    The curator can only narrow the policy.  An unreadable curation file or an
+    unavailable blob withholds; it never releases by default.
+    """
+    try:
+        decisions = curation.decisions()
+    except CurationError:
+        raise
+    released: set[str] = set()
+    withheld: list[dict[str, Any]] = []
+    for row in conn.execute(
+            "SELECT id, name, path, hash, size FROM artifacts "
+            "ORDER BY created_at, id").fetchall():
+        artifact_id = str(row[0])
+        item = {"id": artifact_id, "name": str(row[1] or ""),
+                "path": str(row[2] or ""), "hash": row[3], "size": row[4]}
+        digest = (str(row[3] or "").strip().lower())
+        if not SHA256_RE.fullmatch(digest):
+            withheld.append(item)
+            continue
+        recorded_size = row[4]
+        try:
+            size_int = int(recorded_size) if recorded_size is not None else None
+        except (TypeError, ValueError):
+            size_int = None
+        if size_int is not None and size_int > MAX_PUBLIC_BYTES:
+            withheld.append(item)
+            continue
+        if artifact_store.blob_status(digest, size_int) != "present":
+            withheld.append(item)
+            continue
+        try:
+            data = artifact_store.read_bytes(digest,
+                                             max_bytes=MAX_PUBLIC_BYTES + 1)
+        except (FileNotFoundError, OSError, ValueError):
+            withheld.append(item)
+            continue
+        policy = evaluate_artifact(row[1], row[2], data,
+                                   max_bytes=MAX_PUBLIC_BYTES)
+        if (not policy.eligible
+                or not curation.is_published(artifact_id, digest, size_int,
+                                             decisions=decisions)):
+            withheld.append(item)
+            continue
+        released.add(artifact_id)
+    return released, withheld
+
+
+def _path_like_variants(raw: Any, root: Path) -> set[str]:
+    """Variants of a recorded path that may appear in serialized step detail."""
+    text = str(raw or "").strip().replace("\\", "/")
+    if not text:
+        return set()
+    variants = {text}
+    public = _public_artifact_path(text, root).replace("\\", "/")
+    if public:
+        variants.add(public)
+        if public.startswith("lab/"):
+            variants.add(public[4:])
+        else:
+            variants.add("lab/" + public)
+    return {value for value in variants if len(value) >= 8}
+
+
+def _references_withheld(value: Any, needles: tuple[str, ...]) -> bool:
+    if isinstance(value, str):
+        return any(needle in value for needle in needles)
+    if isinstance(value, dict):
+        return any(_references_withheld(item, needles)
+                   for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_references_withheld(item, needles) for item in value)
+    return False
+
+
+def _withhold_unreleased_references(conn: sqlite3.Connection, root: Path,
+                                    withheld: list[dict[str, Any]]) -> dict[str, int]:
+    """Remove ineligible artifact references from the published record.
+
+    Tool arguments and results can embed a whole file (``fs_write``) or its
+    content (``fs_read``/``python_run``).  When a step mentions an artifact that
+    is not eligible for public publication, the harness keeps the step's
+    existence but replaces its detail with a withheld marker.  Artifact-id lists
+    on episodes and experiment runs are filtered to eligible ids.
+    """
+    if not withheld:
+        return {"withheld_steps": 0, "withheld_references": 0}
+    needles: set[str] = set()
+    for item in withheld:
+        needles.update(_path_like_variants(item.get("path"), root))
+        artifact_id = str(item.get("id") or "")
+        if len(artifact_id) >= 8:
+            needles.add(artifact_id)
+        # Do not use the content hash as a needle: an identical blob may be
+        # published under another artifact id, and its legitimate references
+        # must not be redacted.
+    ordered = tuple(sorted(needles))
+    marker = ("withheld: this step references an artifact that is not "
+              "eligible for public publication")
+    withheld_steps = 0
+    if _has_table(conn, "steps") and _has_column(conn, "steps", "detail_json"):
+        for row in conn.execute(
+                "SELECT id, detail_json FROM steps "
+                "WHERE detail_json IS NOT NULL").fetchall():
+            parsed = util.loads(row[1], None)
+            if parsed is None or not _references_withheld(parsed, ordered):
+                continue
+            conn.execute(
+                "UPDATE steps SET detail_json=? WHERE id=?",
+                (util.dumps({"withheld": True, "reason": marker}), row[0]))
+            withheld_steps += 1
+    filtered = 0
+    for table in ("episodes", "experiment_runs"):
+        if not _has_table(conn, table) or not _has_column(
+                conn, table, "artifacts_json"):
+            continue
+        for row in conn.execute(
+                f"SELECT id, artifacts_json FROM {table} "
+                "WHERE artifacts_json IS NOT NULL").fetchall():
+            parsed = util.loads(row[1], None)
+            if not isinstance(parsed, list):
+                continue
+            kept = []
+            for item in parsed:
+                if isinstance(item, dict):
+                    artifact_id = str(item.get("artifact_id")
+                                      or item.get("id") or "")
+                    if artifact_id and artifact_id in needles:
+                        continue
+                    if _references_withheld(item, ordered):
+                        continue
+                elif str(item) in needles:
+                    continue
+                kept.append(item)
+            if len(kept) != len(parsed):
+                conn.execute(
+                    f"UPDATE {table} SET artifacts_json=? WHERE id=?",
+                    (util.dumps(kept), row[0]))
+                filtered += len(parsed) - len(kept)
+    return {"withheld_steps": withheld_steps,
+            "withheld_references": filtered}
 
 
 def _collect_artifacts(conn: sqlite3.Connection, root: Path,
-                       allowed_roots: Iterable[Path],
+                       artifact_store: ArtifactStore,
+                       recovery: RecoveryReport,
                        hits: list[dict[str, Any]] | None = None
                        ) -> list[ArtifactEntry]:
     rows = conn.execute(
-        "SELECT id, name, kind, path FROM artifacts ORDER BY created_at, id"
-    ).fetchall()
+        "SELECT id, name, kind, path, hash, size FROM artifacts "
+        "ORDER BY created_at, id").fetchall()
     entries: list[ArtifactEntry] = []
     total_bytes = 0
+    recovered_by_id = recovery.by_id()
     conn.execute("BEGIN IMMEDIATE")
     try:
         for row in rows:
-            resolved = resolve_artifact(row[3], root, allowed_roots)
+            artifact_id = str(row[0])
             name = str(row[1] or Path(str(row[3] or "")).name or "artifact")
             kind = str(row[2] or "file")
-            safe_recorded = resolved.recorded_path or _artifact_safe_name(
-                str(row[3] or name))
-            if resolved.status == "forbidden":
-                _omit_artifact(conn, row, name, safe_recorded)
-                continue
-            if resolved.status == "missing":
-                conn.execute(
-                    "UPDATE artifacts SET path=?, hash=NULL, size=NULL WHERE id=?",
-                    (safe_recorded, row[0]))
+            safe_recorded = _public_artifact_path(row[3], root)
+            if not safe_recorded:
+                safe_recorded = _artifact_safe_name(str(row[3] or name))
+            # Only the path is sanitized in the published copy; the recorded
+            # hash, size and identity are preserved exactly.
+            if isinstance(row[3], str) and safe_recorded != row[3]:
+                conn.execute("UPDATE artifacts SET path=? WHERE id=?",
+                             (safe_recorded, artifact_id))
+            digest = (str(row[4]).strip().lower()
+                      if isinstance(row[4], str) else "")
+            if not SHA256_RE.fullmatch(digest):
                 entries.append(ArtifactEntry(
-                    id=str(row[0]), name=name, kind=kind,
+                    id=artifact_id, name=name, kind=kind,
                     recorded_path=safe_recorded, sha256=None, size=None,
-                    missing=True))
+                    missing=True, status="unverified",
+                    reason="registration recorded no usable SHA-256"))
                 continue
-            assert resolved.path is not None
-            # The lstat checks in resolve_artifact are advisory only.  Open the
-            # file once with O_NOFOLLOW/O_NONBLOCK and hash/scan the bytes from
-            # that same descriptor so a symlink or content swap cannot redirect
-            # the read.  Read in bounded chunks: a single artifact may be up to
-            # 100 MiB and the aggregate budget is 1 GiB, which must not be held
-            # in memory at once.
+            recorded_size: int | None
             try:
-                with util.safe_open_regular(
-                        resolved.path, max_bytes=MAX_ARTIFACT_BYTES) as (
-                            fd, _opened_size):
+                recorded_size = int(row[5]) if row[5] is not None else None
+            except (TypeError, ValueError):
+                recorded_size = None
+            blob_state = artifact_store.blob_status(digest, recorded_size)
+            if blob_state != "present":
+                report = recovered_by_id.get(artifact_id)
+                status = report.status if report is not None else blob_state
+                reason = (report.reason if report is not None else None)
+                if reason is None:
+                    reason = {
+                        "missing": "protected artifact bytes are missing",
+                        "unsafe": ("protected artifact blob is a symlink or "
+                                   "non-regular file"),
+                        "corrupt": ("protected artifact blob does not match "
+                                    "its recorded size"),
+                    }.get(blob_state, "protected artifact bytes are unavailable")
+                entries.append(ArtifactEntry(
+                    id=artifact_id, name=name, kind=kind,
+                    recorded_path=safe_recorded, sha256=digest,
+                    size=recorded_size, missing=True, status=status,
+                    reason=reason))
+                continue
+            try:
+                # The store is content-addressed: open the blob once and hash
+                # and scan the same descriptor.  The working file is never
+                # read here, so later edits cannot change what is published.
+                with artifact_store.open_blob(
+                        digest, expected_size=recorded_size) as (fd, size):
                     hasher = hashlib.sha256()
                     artifact_total = 0
                     artifact_hits: list[dict[str, Any]] = []
@@ -934,8 +1128,8 @@ def _collect_artifacts(conn: sqlite3.Connection, root: Path,
                         artifact_total += len(chunk)
                         if artifact_total > MAX_ARTIFACT_BYTES:
                             raise util.PathTooLargeError(
-                                "file exceeds size limit "
-                                f"({MAX_ARTIFACT_BYTES}): {resolved.path}")
+                                "artifact exceeds size limit "
+                                f"({MAX_ARTIFACT_BYTES})")
                         hasher.update(chunk)
                         if (total_bytes + artifact_total
                                 > MAX_ARTIFACT_TOTAL_BYTES):
@@ -955,38 +1149,56 @@ def _collect_artifacts(conn: sqlite3.Connection, root: Path,
                                 "excerpt": _excerpt(candidate, offset),
                             })
                         carry = window[-_SCAN_OVERLAP_BYTES:]
-                    digest = hasher.hexdigest()
-                    size = artifact_total
+                    actual_digest = hasher.hexdigest()
+                    actual_size = artifact_total
             except FileNotFoundError:
-                conn.execute(
-                    "UPDATE artifacts SET path=?, hash=NULL, size=NULL WHERE id=?",
-                    (safe_recorded, row[0]))
                 entries.append(ArtifactEntry(
-                    id=str(row[0]), name=name, kind=kind,
-                    recorded_path=safe_recorded, sha256=None, size=None,
-                    missing=True))
+                    id=artifact_id, name=name, kind=kind,
+                    recorded_path=safe_recorded, sha256=digest,
+                    size=recorded_size, missing=True, status="missing",
+                    reason="protected artifact bytes disappeared"))
+                continue
+            except ArtifactStoreError:
+                entries.append(ArtifactEntry(
+                    id=artifact_id, name=name, kind=kind,
+                    recorded_path=safe_recorded, sha256=digest,
+                    size=recorded_size, missing=True, status="corrupt",
+                    reason="protected artifact blob does not match its record"))
                 continue
             except util.PathTooLargeError:
-                _omit_artifact(conn, row, name, safe_recorded)
+                entries.append(ArtifactEntry(
+                    id=artifact_id, name=name, kind=kind,
+                    recorded_path=safe_recorded, sha256=digest,
+                    size=recorded_size, missing=True, status="too_large",
+                    reason=("protected artifact exceeds the publication size "
+                            f"limit ({MAX_ARTIFACT_BYTES} bytes)")))
                 continue
             except util.UnsafePathError:
-                # A component was swapped for a symlink (or the target stopped
-                # being a regular file) after resolution: never read it.
-                _omit_artifact(conn, row, name, safe_recorded)
+                entries.append(ArtifactEntry(
+                    id=artifact_id, name=name, kind=kind,
+                    recorded_path=safe_recorded, sha256=digest,
+                    size=recorded_size, missing=True, status="unsafe",
+                    reason=("protected artifact blob is a symlink or "
+                            "non-regular file")))
+                continue
+            if actual_digest != digest or (
+                    recorded_size is not None and actual_size != recorded_size):
+                entries.append(ArtifactEntry(
+                    id=artifact_id, name=name, kind=kind,
+                    recorded_path=safe_recorded, sha256=digest,
+                    size=recorded_size, missing=True, status="corrupt",
+                    reason=("protected artifact bytes do not match their "
+                            "recorded SHA-256/size")))
                 continue
             total_bytes += artifact_total
-            conn.execute(
-                "UPDATE artifacts SET path=?, hash=?, size=? WHERE id=?",
-                (safe_recorded, digest, size, row[0]))
             if hits is not None:
-                location = f"artifact:{row[0]} sha256={digest}"
+                location = f"artifact:{artifact_id} sha256={digest}"
                 for hit in artifact_hits:
                     hit["location"] = location
                 hits.extend(artifact_hits)
             entries.append(ArtifactEntry(
-                id=str(row[0]), name=name, kind=kind,
-                recorded_path=safe_recorded, sha256=digest, size=size,
-                source_path=resolved.path))
+                id=artifact_id, name=name, kind=kind,
+                recorded_path=safe_recorded, sha256=digest, size=actual_size))
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
@@ -1429,11 +1641,20 @@ def _json_string_paths(value: Any, prefix: str = "$") -> Iterable[tuple[str, str
         yield prefix, value
 
 
+def scan_bytes(data: bytes, location: str = "artifact") -> list[dict[str, Any]]:
+    """Scan artifact bytes against the publication denylist.
+
+    The deterministic policy uses this as a mandatory check.  The curator is an
+    additional layer, not a substitute; publication scans the full stored blob.
+    """
+    return [{"pattern": name, "location": location,
+             "excerpt": _excerpt(candidate, offset)}
+            for name, candidate, offset in _pattern_hits(data)]
+
+
 def _scan_bytes(data: bytes, location: str,
                 hits: list[dict[str, Any]]) -> None:
-    for name, candidate, offset in _pattern_hits(data):
-        hits.append({"pattern": name, "location": location,
-                     "excerpt": _excerpt(candidate, offset)})
+    hits.extend(scan_bytes(data, location))
 
 
 def _scan_database(conn: sqlite3.Connection, db_path: Path,
@@ -1592,9 +1813,50 @@ def build_snapshot(paths: Paths, *, artifact_roots: Iterable[Path],
         except Exception:
             conn.execute("ROLLBACK")
             raise
+        del artifact_roots  # publication reads the curated protected store
         hits: list[dict[str, Any]] = []
-        # Artifacts are hashed and scanned here, from one descriptor each.
-        artifacts = _collect_artifacts(conn, root, artifact_roots, hits)
+        artifact_store = ArtifactStore(paths.artifact_store)
+        curation = CurationStore(
+            paths.artifact_curation,
+            paths.locks / "artifact-curation.lock")
+        try:
+            released, withheld = _eligible_rows(
+                conn, curation, artifact_store)
+        except CurationError as exc:
+            # A corrupt decision store is not the same as "nothing curated".
+            # Refuse to activate a silently degraded generation; the receiver
+            # keeps the last valid snapshot until a human fixes the state file.
+            raise SnapshotError(
+                f"artifact curation state is unreadable: {exc}") from exc
+        # Recovery and verification cover every registered artifact, including
+        # ones that are not (or not yet) authorized for publication.  The
+        # protected store is internal; only the publication filter below is
+        # public.
+        recovery_rows = [dict(row) for row in conn.execute(
+            "SELECT id, name, path, hash, size FROM artifacts "
+            "ORDER BY created_at, id")]
+        recovery_error: str | None = None
+        try:
+            recovery = recover_registered_artifacts(
+                recovery_rows, lab=paths.lab, store=artifact_store)
+        except Exception as exc:  # noqa: BLE001 - never block other records
+            recovery_error = f"{type(exc).__name__}: {exc}"
+            recovery = RecoveryReport()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            withheld_stats = _withhold_unreleased_references(
+                conn, root, withheld)
+            for item in withheld:
+                conn.execute("DELETE FROM artifacts WHERE id=?",
+                             (item["id"],))
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        # Only curated, hash-bound artifacts remain in the published database.
+        # Their bytes are hashed and scanned from the immutable store.
+        artifacts = _collect_artifacts(
+            conn, root, artifact_store, recovery, hits)
         counts = _counts(conn)
         research_counts = _research_counts(conn)
         excluded_counts = {table: max(0, counts[table] - research_counts[table])
@@ -1607,6 +1869,14 @@ def build_snapshot(paths: Paths, *, artifact_roots: Iterable[Path],
                 f"snapshot foreign-key check failed for: {tables}")
         schema_version = _schema_version(conn)
         status_doc = _status_document(paths, conn, root, status_stale_seconds)
+        last_artifact = status_doc.get("last_artifact")
+        if (isinstance(last_artifact, dict)
+                and str(last_artifact.get("id") or "") not in released):
+            status_doc["last_artifact"] = {
+                "withheld": True,
+                "reason": "artifact not eligible for public publication"}
+        if isinstance(status_doc.get("counts"), dict):
+            status_doc["counts"]["artifacts"] = counts["artifacts"]
 
         status_path = status_dir / "status.json"
         status_bytes = canonical_bytes(status_doc)
@@ -1654,6 +1924,14 @@ def build_snapshot(paths: Paths, *, artifact_roots: Iterable[Path],
         integrity=integrity,
         foreign_keys_ok=not fk_violations,
         foreign_key_violations=tuple(fk_violations),
+        artifact_recovery={
+            "publication": {"eligible": len(released),
+                            "withheld": len(withheld),
+                            **withheld_stats},
+            "recovery_error": recovery_error,
+            **recovery.as_dict(),
+        },
+        withheld_artifacts=len(withheld),
     )
 
     scan_conn = sqlite3.connect(f"file:{db_out}?mode=ro", uri=True)

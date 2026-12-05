@@ -9,13 +9,14 @@ from pathlib import Path
 from typing import Any
 
 from .. import util
+from ..artifact_store import ArtifactStore, ArtifactStoreError
 from ..paths import Paths
 from .canonical import rfc3339_now, verify
 from .client import IngestClient, IngestError
 from .config import PublishSettings
 from .manifest import build_manifest
 from .snapshot import (SanitizationError, SnapshotError, build_snapshot,
-                       remove_build_dir, resolve_artifact, scan_manifest)
+                       remove_build_dir, scan_manifest)
 from .state import (PublishLocked, abandon_pending, clear_pending,
                     load_pending, load_state, load_uploaded,
                     pending_generation_dir, publish_root, publisher_lock,
@@ -198,17 +199,30 @@ class Publisher:
         save_pending(self.paths, pending)
         outcome = self._upload_pending(pending, state, trigger=trigger)
         outcome.manifest_sha256 = outcome.manifest_sha256 or digest
+        outcome.detail = dict(outcome.detail or {})
+        outcome.detail["artifact_recovery"] = result.artifact_recovery
         return outcome
 
     # ---------------------------------------------------------------- upload
     def _artifact_source(self, entry: dict[str, Any]) -> Path:
-        resolved = resolve_artifact(entry.get("recorded_path"), self.paths.root,
-                                    self.settings.artifact_roots)
-        if resolved.status != "ok" or resolved.path is None:
+        """Return the immutable stored blob for a manifest artifact.
+
+        Uploads never read the mutable recorded path.  The hash and size in the
+        manifest identify the exact protected blob produced by the snapshot.
+        """
+        sha = str(entry.get("sha256") or "")
+        expected_size = _as_int(entry.get("size"))
+        store = ArtifactStore(self.paths.artifact_store)
+        try:
+            state = store.blob_status(sha, expected_size)
+            if state != "present":
+                raise PendingChanged(
+                    f"artifact {entry.get('id')} is no longer uploadable: "
+                    f"protected blob is {state}")
+            return store.blob_path(sha)
+        except ArtifactStoreError as exc:
             raise PendingChanged(
-                f"artifact {entry.get('id')} is no longer uploadable: "
-                f"{resolved.reason}")
-        return resolved.path
+                f"artifact {entry.get('id')} is no longer uploadable: {exc}") from exc
 
     def _upload_pending(self, pending: dict[str, Any], state: dict[str, Any],
                         *, trigger: str) -> PublishOutcome:
@@ -431,7 +445,8 @@ class Publisher:
                 counts=dict(result.counts),
                 missing_artifacts=[entry.id for entry in result.artifacts
                                    if entry.missing],
-                detail={"trigger": trigger, "manifest": manifest})
+                detail={"trigger": trigger, "manifest": manifest,
+                        "artifact_recovery": result.artifact_recovery})
         except SanitizationError as exc:
             return PublishOutcome(ok=False, state="denylist_abort",
                                   dry_run=True, error=str(exc),

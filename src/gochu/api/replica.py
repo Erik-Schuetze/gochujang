@@ -9,22 +9,17 @@ mixed response.
 from __future__ import annotations
 
 import json
-import os
 import re
-import stat as stat_mod
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from .. import util
-from .artifacts import (ArtifactError, ArtifactForbidden, ArtifactHandle,
-                        ArtifactNotFound, content_type, iso_mtime)
+from .artifacts import HashBlobRegistry
 from .serialize import age_seconds
 
 GENERATION_RE = re.compile(r"^g-[0-9]{10}-[a-f0-9]{16}$")
-SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 
 # A fresh export can still describe an active harness.  A replica cannot know
 # that it is active *now*, so it reports the last value instead of claiming it.
@@ -189,95 +184,34 @@ def pin(root: Path, sync_stale_seconds: int) -> ReplicaView:
     )
 
 
-class ReplicaArtifactRegistry:
-    """Resolve artifacts by recorded content hash, never by recorded path."""
+class ReplicaArtifactRegistry(HashBlobRegistry):
+    """Resolve artifacts by recorded content hash, never by recorded path.
+
+    When a manifest entry describes why an artifact's bytes are unavailable,
+    that status and reason are surfaced to API clients instead of a generic
+    404.  Only released artifacts appear in a published generation at all.
+    """
 
     def __init__(self, view: ReplicaView):
+        super().__init__(view.root.resolve(), view.artifacts_dir,
+                         label="artifact blob")
         self.view = view
-        self.root = view.root.resolve()
-        self.artifacts_dir = view.artifacts_dir
-
-    def _sha(self, row: dict[str, Any]) -> str:
-        raw = row.get("hash")
-        if not isinstance(raw, str):
-            raise ArtifactForbidden("artifact has no recorded content hash")
-        digest = raw.strip().lower()
-        if not SHA256_RE.fullmatch(digest):
-            raise ArtifactForbidden("artifact content hash is not a SHA-256 hex value")
-        return digest
-
-    def _path(self, row: dict[str, Any]) -> Path:
-        path = self.artifacts_dir / self._sha(row)
-        if not util.is_within(path, self.root):
-            raise ArtifactForbidden("artifact blob escapes the replica root")
-        return path
+        entries = (view.manifest or {}).get("artifacts")
+        self._availability: dict[str, dict[str, Any]] = {}
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("id"):
+                    self._availability[str(entry["id"])] = entry
 
     def describe(self, row: dict[str, Any]) -> dict[str, Any]:
-        name = str(row.get("name") or row.get("id") or "artifact")
-        media, inline = content_type(name)
-        out: dict[str, Any] = {
-            "content_type": media,
-            "inline": inline,
-            "content_url": f"/v1/artifacts/{row.get('id')}/content",
-            "retrievable": False,
-        }
-        try:
-            path = self._path(row)
-            info = path.lstat()
-            if stat_mod.S_ISLNK(info.st_mode):
-                out["reason"] = "artifact blob is a symlink"
-                return out
-            if not stat_mod.S_ISREG(info.st_mode):
-                out["reason"] = "artifact blob is not a regular file"
-                return out
-            if not os.access(path, os.R_OK):
-                out["reason"] = "artifact blob is not readable"
-                return out
-            out.update({
-                "retrievable": True,
-                "size_on_disk": info.st_size,
-                "modified_at": iso_mtime(path),
-            })
-        except ArtifactError as exc:
-            out["reason"] = str(exc)
-        except OSError as exc:
-            out["reason"] = ("artifact blob is unavailable: "
-                             f"{exc.strerror or type(exc).__name__}")
+        out = super().describe(row)
+        if not out.get("retrievable"):
+            entry = self._availability.get(str(row.get("id") or ""))
+            if entry:
+                status = entry.get("status")
+                reason = entry.get("reason")
+                if status:
+                    out["status"] = str(status)
+                if reason:
+                    out["reason"] = str(reason)
         return out
-
-    def etag(self, row: dict[str, Any], handle: ArtifactHandle) -> str:
-        return f'W/"{handle.size}-{handle.st_mtime_ns}"'
-
-    @contextmanager
-    def open(self, row: dict[str, Any]) -> Iterator[ArtifactHandle]:
-        path = self._path(row)
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(path, flags)
-        except OSError as exc:
-            message = f"cannot open artifact blob: {exc.strerror or exc}"
-            if getattr(exc, "errno", None) == 2:
-                raise ArtifactNotFound(message) from exc
-            raise ArtifactForbidden(message) from exc
-        try:
-            info = os.fstat(fd)
-            if not stat_mod.S_ISREG(info.st_mode):
-                raise ArtifactForbidden("artifact blob is not a regular file")
-            try:
-                actual = Path(os.readlink(f"/proc/self/fd/{fd}")).resolve()
-                if not util.is_within(actual, self.root):
-                    raise ArtifactForbidden(
-                        "opened artifact blob is outside the replica root")
-            except OSError:
-                pass
-            handle = ArtifactHandle(fd=fd, size=info.st_size,
-                                    st_mtime_ns=info.st_mtime_ns)
-            try:
-                yield handle
-            finally:
-                handle.close()
-        finally:
-            try:
-                os.close(fd)
-            except OSError:
-                pass

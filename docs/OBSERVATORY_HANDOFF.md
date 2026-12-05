@@ -30,9 +30,12 @@ The harness now ships a separate, versioned HTTP JSON API:
 - Default loopback with no token. LAN binding requires a bearer token from
   `GOCHU_API_TOKEN` or `state/api.token`, supports source CIDR restrictions, and
   disables CORS by default.
-- Artifacts are id-addressed and confined to `lab/artifacts`,
-  `lab/experiments`, `lab/theories` and `lab/notes`; traversal and symlink
-  escapes are rejected.
+- Artifacts are id-addressed; bytes resolve by recorded SHA-256 from the
+  protected content-addressed store (`state/artifact-store/blobs/` in live
+  mode, the pinned generation in replica mode). The recorded working path is
+  metadata and is never used for filesystem access. Only artifacts that pass
+  the deterministic publication policy and a hash-bound curator decision appear
+  in a published generation; symlinks and escapes are rejected.
 - Unavailable capabilities are explicit: no stored thread/graph tables (views
   are derived), no self-model, no skill execution, no control endpoints, no
   model polling, no web dashboard.

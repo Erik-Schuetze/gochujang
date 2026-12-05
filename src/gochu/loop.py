@@ -58,7 +58,9 @@ Work in short cycles:
   question.
 - A turn with no tool call spends budget and leaves no record. If you need to
   think, use research_note. If you are done, call checkpoint then finish.
-- Reserve one tool call for checkpoint.
+- The final model turn is reserved for finalization: the harness will force
+  checkpoint (and finish if you are done) and will not accept new work then.
+  Do not begin work you cannot record on the turn before it.
 - Reason as much as a step requires. Deeper thinking is optional, not required
   every turn; when a tool call would answer the question, prefer the tool call.
 - world_list shows the surfaces available in this session; world_observe
@@ -98,7 +100,7 @@ Boundaries:
 USER_TEMPLATE = """{initial_prompt}
 
 Environment: {now}. Model: {model}.
-Budget: {model_calls_hard} model turns, {tool_calls_hard} tool calls, {wall_min} minutes. Reserve one tool call for checkpoint.
+Budget: {model_calls_hard} model turns, {tool_calls_hard} tool calls, {wall_min} minutes. The last model turn is reserved: it accepts only checkpoint and finish, so checkpoint before then.
 
 {restored}
 """
@@ -106,6 +108,13 @@ Budget: {model_calls_hard} model turns, {tool_calls_hard} tool calls, {wall_min}
 
 CONSOLIDATION_TOOLS = {"checkpoint", "finish", "research_note", "memory_remember",
                        "experiment_conclude"}
+
+FINALIZATION_PROMPT = """Final reserved model turn. Do not start new work.
+Call checkpoint now with a title and an accurate summary of the work and the
+evidence, and call finish in the same response if you are done. Only checkpoint
+and finish are accepted on this turn; other tool calls are refused."""
+FINISH_PROMPT = """Final reserved model turn. The checkpoint is already
+recorded. Call finish if you are done; other tool calls are refused."""
 
 # Ordinary-brief observation compaction.  Context is a scarce resource: one
 # high-volume world or source must not crowd out everything else.  Selection is
@@ -994,6 +1003,12 @@ class SessionRunner:
         hard_wall = float(budgets_cfg.get("session_wall_hard_s", 1800))
         max_turns = min(int(self.cfg.get("session.max_model_turns", 10)),
                         int(budgets_cfg.get("model_calls_hard", 10)))
+        # One turn inside the existing cap is reserved for finalization.  The
+        # total budget is unchanged: ordinary work gets max_turns - 1 calls and
+        # the last call can only checkpoint/finish.  A single-turn budget has
+        # no room to reserve.
+        reserve_final_turn = max_turns > 1
+        work_turns = max_turns - 1 if reserve_final_turn else max_turns
         max_tool = int(budgets_cfg.get("tool_calls_hard", 24))
         soft_tool = int(budgets_cfg.get("tool_calls_soft", 16))
         soft_models = int(budgets_cfg.get("model_calls_soft", 6))
@@ -1035,6 +1050,8 @@ class SessionRunner:
             self.noise_salt = reseed(sid)
         self._text_only_turns = 0
         self._force_tool_next = False
+        self._finalize_now = False
+        self._final_prompt_sent = False
         self.tools = SessionTools(paths=self.paths, cfg=self.cfg, store=store,
                                   registry=self.registry, session_id=sid,
                                   budgets=budgets_cfg)
@@ -1059,6 +1076,9 @@ class SessionRunner:
                                            f"(mode={self.mode}, stale={stale})")
         try:
             while model_calls < max_turns:
+                final_turn = (reserve_final_turn
+                              and (self._finalize_now
+                                   or model_calls >= work_turns))
                 if self.paths.stop_flag.exists():
                     state = "stopped"
                     break
@@ -1072,8 +1092,15 @@ class SessionRunner:
                     state = "token_budget"
                     break
                 if store.get_session(sid)["last_step"] >= max_steps:
-                    state = "step_budget"
-                    break
+                    if (reserve_final_turn and not self.tools.checkpointed
+                            and model_calls < max_turns):
+                        # Step exhaustion must not consume the reserved
+                        # finalization turn before it can record anything.
+                        self._finalize_now = True
+                        final_turn = True
+                    else:
+                        state = "step_budget"
+                        break
                 state = "thinking"
                 self._export(state="thinking",
                              extra={"budgets": self._budget_view(model_calls, completion_tokens,
@@ -1097,6 +1124,19 @@ class SessionRunner:
                     # Reasoning can consume the whole retry cap before the tool
                     # call is emitted; the recovery turn is for acting, not
                     # thinking.  The model still chooses which tool to use.
+                    chat_kwargs["thinking"] = False
+                if final_turn:
+                    # The reserved turn is administrative, not exploratory.
+                    # Forcing a tool call and refusing ordinary tools makes the
+                    # capacity real rather than advisory.  A backend-error
+                    # retry keeps the same message instead of duplicating it.
+                    if not self._final_prompt_sent:
+                        messages.append({
+                            "role": "user",
+                            "content": (FINISH_PROMPT if self.tools.checkpointed
+                                        else FINALIZATION_PROMPT)})
+                        self._final_prompt_sent = True
+                    chat_kwargs["tool_choice"] = "required"
                     chat_kwargs["thinking"] = False
                 try:
                     result = self.backend.chat(messages, schemas, **chat_kwargs)
@@ -1128,7 +1168,10 @@ class SessionRunner:
                         1, (len(result.content) + len(result.reasoning)) // 4)
                 if result.tool_calls:
                     self._force_tool_next = False
-                    self._text_only_turns = 0
+                    # A forced finalization call is administrative; it does not
+                    # erase the prose-only turns that made it necessary.
+                    if not (final_turn and self._finalize_now):
+                        self._text_only_turns = 0
                 step_n = store.next_step(sid, "model", "chat", "completed", {
                     "turn": model_calls, "tool_calls": [t.name for t in result.tool_calls],
                     "content": util.truncate(result.content, 8000),
@@ -1156,6 +1199,15 @@ class SessionRunner:
                     score_line = "text-only turn"
                     if self._text_only_turns >= int(
                             budgets_cfg.get("text_only_turns_hard", 2)):
+                        if (reserve_final_turn and not final_turn
+                                and not self.tools.checkpointed
+                                and model_calls < max_turns):
+                            # Skip the remaining ordinary turns and use the
+                            # reserved finalization turn now, before prose
+                            # exhausts the model-call budget.
+                            self._finalize_now = True
+                            state = "acting"
+                            continue
                         state = "text_only"
                         break
                     messages.append({"role": "user", "content": (
@@ -1169,7 +1221,21 @@ class SessionRunner:
 
                 for tc in result.tool_calls:
                     over_budget = self.tools.counters["tool_calls"] >= max_tool
-                    if tc.parse_error:
+                    if final_turn and not tc.parse_error:
+                        if tc.name not in ("checkpoint", "finish"):
+                            tool_result = {
+                                "error": ("final reserved turn: only checkpoint and "
+                                          "finish are accepted; do not start new work")}
+                        elif (tc.name == "finish"
+                              and not self.tools.checkpointed):
+                            tool_result = {
+                                "error": ("record the checkpoint before finish; "
+                                          "the final turn exists to preserve the "
+                                          "session record")}
+                        else:
+                            self.tools.counters["tool_calls"] += 1
+                            tool_result = self.tools.dispatch(tc.name, tc.parsed)
+                    elif tc.parse_error:
                         self.tools.counters["tool_calls"] += 1
                         parse_repairs += 1
                         tool_result = {"error": (
@@ -1215,6 +1281,13 @@ class SessionRunner:
                                                       "ok": "error" not in tool_result}})
                     if self.tools.finished:
                         break
+                if final_turn:
+                    # Exactly one reserved model turn.  A checkpoint is enough
+                    # to close the session; finishing is optional.
+                    state = ("finished"
+                             if (self.tools.finished or self.tools.checkpointed)
+                             else "budget_exhausted")
+                    break
                 if self.tools.finished:
                     state = "finished"
                     break

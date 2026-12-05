@@ -95,7 +95,7 @@ The `[api]` section of `config/gochu.toml` (defaults in `src/gochu/config.py`):
 | `replica_root` | `/data` | Replica data root containing `current.json` and `generations/`. |
 | `sync_stale_seconds` | `1800` | Age at which replication itself is flagged stale. |
 | `log_requests` | `true` | Per-request access log (path only, no query string). |
-| `artifact_roots` | `lab/artifacts, lab/experiments, lab/theories, lab/notes` | Only files under these repository-relative roots may be served (live mode). |
+| `artifact_roots` | `lab/artifacts, lab/experiments, lab/theories, lab/notes` | Deprecated. Registered artifact bytes are served from the protected content-addressed store; these roots no longer gate content. Kept for configuration compatibility. |
 
 Precedence: CLI flags > environment > `config/gochu.toml` > code defaults.
 
@@ -903,27 +903,34 @@ Artifacts are addressed by database id, never by caller-supplied path.
 `GET /v1/artifacts/{id}/content` streams bytes with `Content-Length`, `ETag`,
 `Last-Modified` and `Content-Disposition`. `If-None-Match` returns `304`. `HEAD`
 returns headers only. No `Range` support. The `ETag` is a weak size/mtime change
-detector over the actual file. The recorded `hash` is not re-verified on read;
-it is the value recorded at registration.
+detector over the stored blob.
+
+Live mode resolves `artifacts.hash` to
+`state/artifact-store/blobs/<sha256>`. The recorded `path` is metadata only.
+Replica mode resolves the same hash under `<replica_root>/artifacts/<sha256>`.
+Neither mode re-reads a mutable working file.
 
 Security rules:
 
-- The recorded path must be repository-relative, contain no `..`/`~`, resolve
-  inside `api.artifact_roots`, and be a regular file.
-- Any symlink component is refused.
+- The recorded hash must be a lowercase SHA-256 hex digest; the blob must be a
+  regular, non-symlink file inside the protected store.
 - After `open(O_RDONLY|O_NOFOLLOW)`, the descriptor is checked through
-  `/proc/self/fd` to confirm the opened object is still inside a permitted root.
-- HTML, XHTML, SVG, JavaScript and XML are served as
-  `application/octet-stream` attachments. Text, JSON, CSV, Markdown and common
-  images/PDF may be inline.
-- Missing/incomplete files produce `404 artifact_not_found`; forbidden paths
-  produce `403 artifact_forbidden`. Metadata remains available with
-  `retrievable: false` and a `reason`.
+  `/proc/self/fd` to confirm the opened object is still inside the store.
+- HTML, XHTML, SVG, JavaScript, XML and WebAssembly are served as
+  `application/octet-stream` attachments. Text, JSON, CSV, Markdown and safe
+  raster images may be inline. Agent-served content also carries
+  `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src
+  'none'; sandbox`.
+- Missing blobs produce `404 artifact_not_found`; an absent/invalid hash or a
+  blob outside the store produces `403 artifact_forbidden`. Metadata remains
+  available with `retrievable: false`, and replica mode forwards the manifest
+  `status`/`reason` (for example `missing`, `corrupt`, `unsafe`).
 
-No real artifacts existed at verification time (both genuine sessions produced
-none), so `/v1/artifacts` correctly returned an empty list. Artifact behavior is
-exercised against a temporary fixture in `tests/test_api.py`; the canonical
-database was not populated with fake artifacts.
+Only artifacts admitted by the autonomous publication policy and an
+eligible, hash-bound curator decision appear in a published generation at all.
+Uncertified artifacts are therefore absent from the public replica rather than
+present as metadata-only records; their bytes remain in the local protected
+store.
 
 ## Graph, memory, skills, self-model
 

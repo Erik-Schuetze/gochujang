@@ -20,6 +20,8 @@ from helpers import REPO, make_paths
 
 from gochu import util
 from gochu.api.config import load_settings
+from gochu.artifact_curation import CurationStore
+from gochu.artifact_store import ArtifactStore
 from gochu.api.server import create_server
 from gochu.config import load as load_config
 from gochu.db import SCHEMA_VERSION, Store
@@ -81,11 +83,16 @@ def _fixture(tmp: str):
     artifact_path = paths.lab_artifacts / "EXP-test" / "result.json"
     artifact_path.parent.mkdir(parents=True, exist_ok=True)
     artifact_path.write_bytes(ARTIFACT_BYTES)
+    stored = ArtifactStore(paths.artifact_store).put(artifact_path)
     artifact = store.add_artifact(
         session_id=session, name="result.json",
         path=str(artifact_path.relative_to(paths.root)),
-        hash=util.sha256_file(artifact_path), size=artifact_path.stat().st_size,
-        kind="experiment_output")
+        hash=stored.sha256, size=stored.size, kind="experiment_output")
+    CurationStore(
+        paths.artifact_curation,
+        paths.locks / "artifact-curation.lock").set_decision(
+            artifact, stored.sha256, stored.size,
+            recommendation="eligible", reason="replica fixture")
     status = {"generated_at": util.now_iso(), "state": "finished",
               "session": {"id": session, "status": "finished"},
               "counts": {"sessions": 1}}
@@ -458,12 +465,19 @@ class ReplicaKeepAliveTests(unittest.TestCase):
                     second_path = (paths.lab_artifacts / "EXP-test"
                                    / "result2.json")
                     second_path.write_bytes(b'{"mae": 0.02}\n')
+                    second_stored = ArtifactStore(paths.artifact_store).put(
+                        second_path)
                     second_artifact = store.add_artifact(
                         session_id=ids["session"], name="result2.json",
                         path=str(second_path.relative_to(paths.root)),
-                        hash=util.sha256_file(second_path),
-                        size=second_path.stat().st_size,
-                        kind="experiment_output")
+                        hash=second_stored.sha256,
+                        size=second_stored.size, kind="experiment_output")
+                    CurationStore(
+                        paths.artifact_curation,
+                        paths.locks / "artifact-curation.lock").set_decision(
+                            second_artifact, second_stored.sha256,
+                            second_stored.size, recommendation="eligible",
+                            reason="second replica fixture")
                     store.close()
                     second = _publish(paths, fake)
                     self.assertNotEqual(second.generation_id,
@@ -497,6 +511,44 @@ class ReplicaKeepAliveTests(unittest.TestCase):
                     server.server_close()
                 if thread is not None:
                     thread.join(5)
+                fake.stop()
+
+
+class ReplicaOfflineArtifactTests(unittest.TestCase):
+    def test_curated_artifact_survives_loss_of_the_workstation_source(self) -> None:
+        """The public replica serves a curated artifact without the workstation.
+
+        Deleting both the working file and the local protected store after
+        publication proves that presentation depends only on the replicated
+        content-addressed blob, not on a live workstation path.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, ids = _fixture(tmp)
+            fake = FakeIngest(Path(tmp) / "receiver").start()
+            try:
+                outcome = _publish(paths, fake)
+                shutil.rmtree(paths.artifact_store)
+                (paths.lab_artifacts / "EXP-test" / "result.json").unlink()
+                settings = load_settings(
+                    paths, host="127.0.0.1", port=0, token=TOKEN,
+                    mode="replica", replica_root=str(fake.root),
+                    log_requests=False)
+                with _serve(settings) as base:
+                    status, body = _json(base, "/artifacts")
+                    self.assertEqual(status, 200)
+                    item = next(i for i in body["items"]
+                                if i["id"] == ids["artifact"])
+                    self.assertTrue(item["retrievable"], item)
+                    self.assertEqual(item["file"]["content_type"],
+                                     "application/json; charset=utf-8")
+                    status, content = _bytes(
+                        base, f"/artifacts/{ids['artifact']}/content")
+                    self.assertEqual(status, 200)
+                    self.assertEqual(content, ARTIFACT_BYTES)
+                self.assertTrue(
+                    (fake.root / "artifacts" / ids["artifact_sha"]).is_file())
+                self.assertEqual(outcome.state, "active")
+            finally:
                 fake.stop()
 
 

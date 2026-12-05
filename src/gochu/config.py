@@ -203,6 +203,15 @@ DEFAULTS: dict[str, Any] = {
             "volume is not a goal."
         ),
     },
+    "curation": {
+        # Autonomous public-artifact screening.  This is not part of the
+        # research loop: it runs between sessions and its failures only
+        # withhold artifacts.
+        "enabled": True,
+        "max_artifacts_per_run": 4,
+        "max_tokens": 256,
+        "timeout_s": 60.0,
+    },
 }
 
 
@@ -298,6 +307,14 @@ _SESSION_INTS: dict[str, tuple[int, int]] = {
     "max_model_turns": (1, 100000),
 }
 
+_CURATION_INTS: dict[str, tuple[int, int]] = {
+    "max_artifacts_per_run": (1, 32),
+    "max_tokens": (64, 1024),
+}
+_CURATION_FLOATS: dict[str, tuple[float, float]] = {
+    "timeout_s": (5.0, 300.0),
+}
+
 
 def _clamp_ints(section: dict[str, Any], defaults: dict[str, Any],
                 bounds: dict[str, tuple[int, int]]) -> None:
@@ -376,6 +393,17 @@ def _apply_clamps(data: dict[str, Any]) -> None:
     _clamp_ints(budgets, DEFAULTS["budgets"], _BUDGET_INTS)
     session = _section(data, "session")
     _clamp_ints(session, DEFAULTS["session"], _SESSION_INTS)
+    curation = _section(data, "curation")
+    curation["enabled"] = _coerce_bool(
+        curation.get("enabled", True), True)
+    _clamp_ints(curation, DEFAULTS["curation"], _CURATION_INTS)
+    for key, (low, high) in _CURATION_FLOATS.items():
+        default = float(DEFAULTS["curation"][key])
+        try:
+            value = float(curation.get(key, default))
+        except (TypeError, ValueError):
+            value = default
+        curation[key] = max(low, min(high, value))
     sandbox = _section(data, "sandbox")
     sandbox["enabled"] = _coerce_bool(sandbox.get("enabled", True), True)
     sandbox["require_cgroup"] = _coerce_bool(

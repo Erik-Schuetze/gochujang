@@ -19,6 +19,8 @@ from types import SimpleNamespace
 from typing import Any, Iterator
 
 from . import util
+from .artifact_store import (ArtifactMismatch, ArtifactStore,
+                             ArtifactStoreError)
 from .sandbox import (DiskAuditError, SandboxError,
                       growth_cap as sandbox_growth_cap,
                       resolve_timeout as sandbox_resolve_timeout,
@@ -283,24 +285,6 @@ def _create_private_file(path: Path, payload: bytes) -> None:
             os.close(fd)
         except OSError:
             pass
-
-
-def _hash_file_nofollow(path: Path) -> str:
-    try:
-        fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
-    except OSError as exc:
-        raise ToolError(f"cannot open file for hashing: {exc}") from exc
-    digest = hashlib.sha256()
-    try:
-        with os.fdopen(fd, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-    return digest.hexdigest()
 
 
 def _copy_file_nofollow(source: Path, dest: Path) -> tuple[str, int]:
@@ -734,6 +718,7 @@ class SessionTools:
         self.paths = paths
         self.cfg = cfg
         self.store = store
+        self.artifact_store = ArtifactStore(paths.artifact_store)
         self.registry = registry
         self.session_id = session_id
         self.budgets = budgets
@@ -2139,16 +2124,24 @@ class SessionTools:
             # The source bytes were already charged from the experiment's
             # writable tree; registering the copy must not charge again.
             self._session_written_paths.add(str(dest))
+            try:
+                stored = self.artifact_store.put(
+                    dest, expected_sha256=h, expected_size=size)
+            except ArtifactMismatch as exc:
+                raise ToolError(
+                    f"experiment artifact changed while being preserved: {exc}")
+            except (ArtifactStoreError, OSError, ValueError) as exc:
+                raise ToolError(f"cannot preserve experiment artifact: {exc}") from exc
             aid = self.store.add_artifact(
                 session_id=self.session_id, name=rel.as_posix(),
                 path=f"lab/artifacts/{eid}/{rel.as_posix()}",
-                hash=h, size=size, kind="experiment_output",
+                hash=stored.sha256, size=stored.size, kind="experiment_output",
                 manifest={"experiment_id": eid},
             )
             self.last_artifact_id = aid
             out.append({"artifact_id": aid,
                         "path": f"lab/artifacts/{eid}/{rel.as_posix()}",
-                        "hash": h, "size": size})
+                        "hash": stored.sha256, "size": stored.size})
         return out
 
     def _resolve_experiment_predictions(self, eid: str, metrics: dict[str, Any]) -> list[dict]:
@@ -2261,9 +2254,13 @@ class SessionTools:
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
             raise ToolError("refusing to register a non-regular file")
         rel = path.relative_to(self.paths.lab.resolve()).as_posix()
+        try:
+            stored = self.artifact_store.put(path)
+        except (ArtifactStoreError, OSError, ValueError) as exc:
+            raise ToolError(f"cannot preserve artifact bytes: {exc}") from exc
         aid = self.store.add_artifact(
             session_id=self.session_id, name=path.name, path=f"lab/{rel}",
-            hash=_hash_file_nofollow(path), size=info.st_size, kind="file",
+            hash=stored.sha256, size=stored.size, kind="file",
             manifest={"written_by": "fs_write"},
             content_type=_content_type(path), step_id=self._current_step_id(),
             source="fs_write",
@@ -2285,7 +2282,10 @@ class SessionTools:
                 "registerable as research evidence")
         if str(path) not in self._session_written_paths:
             self._charge_written_bytes(size)
-        h = _hash_file_nofollow(path)
+        try:
+            stored = self.artifact_store.put(path)
+        except (ArtifactStoreError, OSError, ValueError) as exc:
+            raise ToolError(f"cannot preserve artifact bytes: {exc}") from exc
         content_type = str(args.get("content_type") or "") or _content_type(path)
         manifest: dict[str, Any] = {"registered_via": "artifact_register"}
         for key in ("title", "description", "purpose"):
@@ -2294,13 +2294,14 @@ class SessionTools:
                 manifest[key] = util.truncate(value, 4000)
         aid = self.store.add_artifact(
             session_id=self.session_id, name=str(args.get("name") or path.name),
-            path=logical, hash=h, size=size, kind=str(args.get("kind") or "file"),
+            path=logical, hash=stored.sha256, size=stored.size,
+            kind=str(args.get("kind") or "file"),
             manifest=manifest, content_type=content_type,
             step_id=self._current_step_id(), source="artifact_register",
         )
         self.last_artifact_id = aid
-        return {"artifact_id": aid, "path": logical, "hash": h, "size": size,
-                "content_type": content_type,
+        return {"artifact_id": aid, "path": logical, "hash": stored.sha256,
+                "size": stored.size, "content_type": content_type,
                 "manifest": manifest}
 
     def _t_artifact_inventory(self, args: dict) -> dict:

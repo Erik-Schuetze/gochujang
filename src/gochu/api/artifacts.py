@@ -1,10 +1,14 @@
 """Confined artifact retrieval.
 
-Artifacts are addressed by database id, never by a caller-supplied path.  The
-recorded path must be relative to the repository, must resolve inside one of the
-configured artifact roots, and must be a regular file.  Symlinks and ``..``
-components are rejected.  The opened descriptor is re-checked through
-``/proc/self/fd`` so a concurrent replacement cannot swap in another file.
+Artifacts are addressed by database id, never by a caller-supplied path.  Live
+mode resolves the recorded content hash under ``state/artifact-store/blobs``;
+replica mode resolves it under the pinned generation's ``artifacts/`` directory.
+The recorded working path is metadata only.  Symlinks are rejected and the
+opened descriptor is re-checked through ``/proc/self/fd`` so a concurrent
+replacement cannot swap in another file.
+
+``ArtifactRegistry`` remains for callers that explicitly want the older
+path-confined live mode; the API server uses ``StoredArtifactRegistry``.
 """
 
 from __future__ import annotations
@@ -12,6 +16,7 @@ from __future__ import annotations
 import errno
 import mimetypes
 import os
+import re
 import stat as stat_mod
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -44,6 +49,9 @@ EXTRA_TYPES = {
     ".yml": "application/yaml",
     ".log": "text/plain",
 }
+
+
+SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 
 
 class ArtifactError(ValueError):
@@ -218,6 +226,136 @@ class ArtifactRegistry:
             return  # /proc is unavailable; the pre-open resolve check still applies.
         if not any(is_within(actual, allowed) for allowed in self.allowed_roots):
             raise ArtifactForbidden("opened artifact is outside the permitted roots")
+
+
+class HashBlobRegistry:
+    """Resolve artifacts by recorded content hash inside a blob directory.
+
+    The database record's path is metadata only.  Bytes come from
+    ``<blobs_dir>/<sha256>``, so a mutable working file cannot change what is
+    served and an unrelated host path can never be reached.
+    """
+
+    def __init__(self, root: Path, blobs_dir: Path, *,
+                 label: str = "artifact blob"):
+        self.root = Path(root).resolve()
+        self.blobs_dir = Path(blobs_dir)
+        self.label = label
+
+    def _sha(self, row: dict[str, Any]) -> str:
+        raw = row.get("hash")
+        if not isinstance(raw, str):
+            raise ArtifactForbidden("artifact has no recorded content hash")
+        digest = raw.strip().lower()
+        if not SHA256_RE.fullmatch(digest):
+            raise ArtifactForbidden(
+                "artifact content hash is not a SHA-256 hex value")
+        return digest
+
+    def _path(self, row: dict[str, Any]) -> Path:
+        path = self.blobs_dir / self._sha(row)
+        if not is_within(path, self.root):
+            raise ArtifactForbidden(
+                f"{self.label} escapes the protected store")
+        return path
+
+    def describe(self, row: dict[str, Any]) -> dict[str, Any]:
+        name = str(row.get("name") or row.get("id") or "artifact")
+        media, inline = content_type(name)
+        out: dict[str, Any] = {
+            "content_type": media,
+            "inline": inline,
+            "content_url": f"/v1/artifacts/{quote(str(row.get('id') or ''), safe='')}/content",
+            "retrievable": False,
+            "status": "unavailable",
+        }
+        try:
+            path = self._path(row)
+            info = path.lstat()
+            if stat_mod.S_ISLNK(info.st_mode):
+                out["reason"] = f"{self.label} is a symlink"
+                out["status"] = "unsafe"
+                return out
+            if not stat_mod.S_ISREG(info.st_mode):
+                out["reason"] = f"{self.label} is not a regular file"
+                out["status"] = "unsafe"
+                return out
+            if not os.access(path, os.R_OK):
+                out["reason"] = f"{self.label} is not readable"
+                out["status"] = "unreadable"
+                return out
+            out.update({
+                "retrievable": True,
+                "status": "ok",
+                "size_on_disk": info.st_size,
+                "modified_at": iso_mtime(path),
+            })
+        except ArtifactNotFound as exc:
+            out["reason"] = str(exc)
+            out["status"] = "missing"
+        except ArtifactForbidden as exc:
+            out["reason"] = str(exc)
+            out["status"] = "forbidden"
+        except FileNotFoundError:
+            out["reason"] = f"{self.label} is missing"
+            out["status"] = "missing"
+        except ArtifactError as exc:
+            out["reason"] = str(exc)
+        except OSError as exc:
+            out["reason"] = (f"{self.label} is unavailable: "
+                             f"{exc.strerror or type(exc).__name__}")
+        return out
+
+    def etag(self, row: dict[str, Any], handle: "ArtifactHandle") -> str:
+        return f'W/"{handle.size}-{handle.st_mtime_ns}"'
+
+    @contextmanager
+    def open(self, row: dict[str, Any]) -> Iterator["ArtifactHandle"]:
+        path = self._path(row)
+        flags = (os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+                 | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            message = f"cannot open {self.label}: {exc.strerror or exc}"
+            if getattr(exc, "errno", None) == errno.ENOENT:
+                raise ArtifactNotFound(message) from exc
+            raise ArtifactForbidden(message) from exc
+        try:
+            info = os.fstat(fd)
+            if not stat_mod.S_ISREG(info.st_mode):
+                raise ArtifactForbidden(
+                    f"{self.label} is not a regular file")
+            self._verify_fd(fd)
+            handle = ArtifactHandle(fd=fd, size=info.st_size,
+                                    st_mtime_ns=info.st_mtime_ns)
+            try:
+                yield handle
+            finally:
+                handle.close()
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _verify_fd(self, fd: int) -> None:
+        try:
+            actual = Path(os.readlink(f"/proc/self/fd/{fd}")).resolve()
+        except OSError:
+            return
+        if not is_within(actual, self.root):
+            raise ArtifactForbidden(
+                f"opened {self.label} is outside the protected store")
+
+
+class StoredArtifactRegistry(HashBlobRegistry):
+    """Read artifacts from the harness-owned content-addressed store."""
+
+    def __init__(self, root: Path):
+        store_root = Path(root) / "state" / "artifact-store"
+        super().__init__(store_root, store_root / "blobs",
+                         label="protected artifact blob")
 
 
 class ArtifactHandle:

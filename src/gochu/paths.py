@@ -76,6 +76,10 @@ class Paths:
     @property
     def backups(self) -> Path: return self.state / "backups"
     @property
+    def artifact_store(self) -> Path: return self.state / "artifact-store"
+    @property
+    def artifact_curation(self) -> Path: return self.state / "artifact-curation.json"
+    @property
     def locks(self) -> Path: return self.state / "locks"
     @property
     def server_dir(self) -> Path: return self.state / "server"
@@ -92,13 +96,15 @@ class Paths:
             self.docs, self.deploy, self.data, self.lab, self.lab_notes, self.lab_in,
             self.lab_out, self.lab_theories, self.lab_experiments, self.lab_artifacts,
             self.lab_skills, self.lab_portfolio, self.state, self.logs,
-            self.experiments_state, self.backups, self.locks, self.server_dir,
+            self.experiments_state, self.backups, self.artifact_store,
+            self.locks, self.server_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self.state, 0o700)
-        except OSError:
-            pass
+        for directory in (self.state, self.artifact_store):
+            try:
+                os.chmod(directory, 0o700)
+            except OSError:
+                pass
 
 
 def get_paths(root: Path | str | None = None) -> Paths:

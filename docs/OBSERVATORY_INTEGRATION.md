@@ -173,7 +173,12 @@ The replica API opens the snapshot with `mode=ro&immutable=1` and
 Artifacts are resolved by content hash only:
 `artifacts.id -> database hash -> /data/artifacts/<sha256>`. The recorded
 `path` is metadata and is never used for filesystem access. Blob names must
-match `^[a-f0-9]{64}$`.
+match `^[a-f0-9]{64}$`. Only artifacts that passed the deterministic publication
+policy and an eligible, hash-bound curator decision appear in the snapshot;
+withheld artifacts remain on the workstation. Manifest entries may carry
+`status` and `reason` when an admitted artifact's bytes are missing or corrupt,
+and the replica API forwards them as `file.status`/`file.reason` so the
+Observatory can explain a metadata-only record.
 
 ## Replicated API additions
 

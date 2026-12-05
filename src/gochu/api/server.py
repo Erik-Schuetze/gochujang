@@ -27,7 +27,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .. import util
 from . import API_RELEASE, API_VERSION
 from .artifacts import (ArtifactError, ArtifactForbidden, ArtifactNotFound,
-                        ArtifactRegistry, content_disposition, content_type)
+                        StoredArtifactRegistry, content_disposition,
+                        content_type)
 from .config import ApiSettings
 from .replica import (ACTIVE_STATES, ReplicaArtifactRegistry, ReplicaUnavailable,
                       pin)
@@ -75,7 +76,9 @@ class ApiApplication:
         self.settings = settings
         self.started_monotonic = time.monotonic()
         self.started_at = util.now_iso()
-        self.artifacts = ArtifactRegistry(settings.root, settings.artifact_roots)
+        # Live mode reads only the protected content-addressed store.  The
+        # mutable lab path recorded on the row is metadata, never a read path.
+        self.artifacts = StoredArtifactRegistry(settings.root)
 
     # ------------------------------------------------------------- utilities
     def uptime_seconds(self) -> float:
@@ -743,10 +746,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             "notes": {"available": db_ok},
             "artifacts": {"available": db_ok,
                           "mode": ("content-addressed replica blobs" if replica
-                                   else "id-addressed, confined"),
+                                   else "content-addressed protected store"),
                           "roots": ([] if replica else
-                                    [str(p.relative_to(self.settings.root))
-                                     for p in self.settings.artifact_roots])},
+                                    ["state/artifact-store/blobs"])},
             "sources": {"available": db_ok, "derived": True,
                         "source": "observations.source, requested_url, final_url "
                                   "and provenance_json",

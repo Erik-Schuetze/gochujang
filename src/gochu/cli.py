@@ -232,6 +232,15 @@ def cmd_run(args) -> int:
             result = runner.run()
             _print_json(result)
             states.append(str(result.get("state")))
+            # Between sessions, spend a small bounded budget on public-artifact
+            # curation using the already-running model server.  Curation never
+            # touches research memory and its failure only withholds artifacts.
+            if not args.mock and args.mode != "synthetic":
+                try:
+                    from .artifact_curation import curate_pending_artifacts
+                    curate_pending_artifacts(paths, cfg, backend=backend)
+                except Exception:  # noqa: BLE001 - never affect research
+                    pass
             # Best-effort, detached publication after each session.  It never
             # delays or fails the research loop.
             _publish(paths)
@@ -359,14 +368,149 @@ def cmd_research(args) -> int:
     return 0
 
 
+def _artifact_rows(store: Store, limit: int | None = None) -> list[dict[str, Any]]:
+    sql = ("SELECT id, session_id, name, kind, path, hash, size, source, "
+           "content_type, created_at FROM artifacts ORDER BY created_at DESC")
+    if limit is not None:
+        return store.all(sql + " LIMIT ?", (int(limit),))
+    return store.all(sql)
+
+
+def _artifact_store(paths):
+    from .artifact_store import ArtifactStore
+    return ArtifactStore(paths.artifact_store)
+
+
+def _curation_store(paths):
+    from .artifact_curation import CurationStore
+    return CurationStore(paths.artifact_curation,
+                         paths.locks / "artifact-curation.lock")
+
+
+def _artifact_publication_view(paths, row: dict[str, Any],
+                               records: dict[str, dict[str, Any]]
+                               ) -> dict[str, Any]:
+    store = _artifact_store(paths)
+    digest = str(row.get("hash") or "")
+    size = row.get("size")
+    record = records.get(str(row.get("id"))) or {}
+    blob = store.blob_status(digest, size) if digest else "no_hash"
+    bound = bool(record.get("sha256")
+                 and str(record.get("sha256")).lower() == digest.lower())
+    recommendation = str(record.get("recommendation") or "uncurated")
+    if record and not bound:
+        recommendation = "stale"
+    return {
+        "recommendation": recommendation,
+        "reason": record.get("reason"),
+        "exhibition": record.get("exhibition"),
+        "curated_at": record.get("curated_at"),
+        "source": record.get("source"),
+        "hash_bound": bound,
+        "blob": blob,
+        "retrievable": (blob == "present" and bound
+                        and recommendation == "eligible"),
+    }
+
+
+def _print_artifact_list(paths, rows, curation, status: str) -> None:
+    records = curation.decisions()
+    out = []
+    for row in rows:
+        publication = _artifact_publication_view(paths, row, records)
+        if status != "all" and publication["recommendation"] != status:
+            continue
+        out.append({**row, "publication": publication})
+    _print_json({
+        "count": len(out),
+        "status": status,
+        "artifacts": out,
+        "note": ("internal preservation is unconditional; public publication "
+                 "requires an eligible, hash-bound curator decision and a "
+                 "passing deterministic policy check."),
+    })
+
+
+def _artifact_show(paths, store: Store, args) -> int:
+    artifact_id = str(args.artifact_id or "")
+    row = store.one(
+        "SELECT id, session_id, name, kind, path, hash, size, source, "
+        "content_type, created_at FROM artifacts WHERE id=?", (artifact_id,))
+    if row is None:
+        print(f"unknown artifact: {artifact_id}", file=sys.stderr)
+        return 2
+    digest = str(row.get("hash") or "")
+    max_bytes = max(1, int(args.max_bytes))
+    try:
+        data = _artifact_store(paths).read_bytes(digest, max_bytes=max_bytes)
+    except FileNotFoundError:
+        print("protected artifact bytes are missing; run "
+              "`gochu artifacts verify --recover`", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001 - CLI boundary
+        print(f"cannot read protected artifact: {exc}", file=sys.stderr)
+        return 1
+    from .sync.snapshot import scan_bytes
+    hits = scan_bytes(data, f"artifact:{artifact_id}")
+    if args.json:
+        _print_json({"artifact": row, "content": data.decode("utf-8", "replace"),
+                     "truncated": len(data) >= max_bytes,
+                     "denylist_hits": hits})
+    else:
+        print(f"# {row['id']} {row['name']} ({row['size']} bytes, sha256={digest})",
+              file=sys.stderr)
+        for hit in hits:
+            print(f"# WARNING denylist {hit['pattern']}: {hit['excerpt']}",
+                  file=sys.stderr)
+        sys.stdout.write(data.decode("utf-8", "replace"))
+    return 0
+
+
+def _artifact_verify(paths, store: Store, args) -> int:
+    from .artifact_store import recover_registered_artifacts
+    rows = [dict(row) for row in store.all(
+        "SELECT id, name, path, hash, size FROM artifacts "
+        "ORDER BY created_at, id")]
+    report = recover_registered_artifacts(
+        rows, lab=paths.lab, store=_artifact_store(paths),
+        recover=bool(args.recover))
+    payload = report.as_dict()
+    payload["recovered"] = bool(args.recover)
+    payload["ok"] = all(
+        entry.status in ("present", "recovered", "recoverable")
+        for entry in report.entries)
+    _print_json(payload)
+    return 0 if payload["ok"] else 1
+
+
+def _artifact_curate(paths, cfg, store: Store, args) -> int:
+    from .artifact_curation import curate_pending_artifacts
+    report = curate_pending_artifacts(paths, cfg, max_artifacts=args.limit)
+    _print_json(report)
+    return 0 if report.get("ok") else 1
+
+
 def cmd_artifacts(args) -> int:
-    paths, _ = _ctx(args)
+    paths, cfg = _ctx(args)
     store = Store(paths)
     store.migrate()
-    _print_json(store.all("SELECT * FROM artifacts ORDER BY created_at DESC LIMIT ?",
-                          (args.limit,)))
-    store.close()
-    return 0
+    try:
+        action = getattr(args, "action", "list") or "list"
+        if action == "list":
+            _print_artifact_list(paths, _artifact_rows(
+                store, args.limit if args.limit is not None else 20),
+                _curation_store(paths), args.status)
+            return 0
+        if action == "show":
+            return _artifact_show(paths, store, args)
+        if action == "verify":
+            return _artifact_verify(paths, store, args)
+        if action == "curate":
+            return _artifact_curate(paths, cfg, store, args)
+        print(f"unknown artifacts action: {action}", file=sys.stderr)
+        return 2
+    finally:
+        store.close()
 
 
 def cmd_config(args) -> int:
@@ -502,8 +646,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--limit", type=int, default=20)
     sp.set_defaults(func=cmd_research)
 
-    sp = sub.add_parser("artifacts", help="list artifacts")
-    sp.add_argument("--limit", type=int, default=20)
+    sp = sub.add_parser(
+        "artifacts",
+        help="list, inspect, verify and curate artifacts")
+    sp.add_argument("action", nargs="?", default="list",
+                    choices=["list", "show", "verify", "curate"])
+    sp.add_argument("artifact_id", nargs="?", help="artifact id (show)")
+    sp.add_argument("--limit", type=int, default=None,
+                    help="list: max rows (default 20); curate: candidate cap")
+    sp.add_argument("--status", default="all",
+                    choices=["all", "uncurated", "stale", "eligible",
+                             "withhold", "uncertain"])
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--recover", action="store_true",
+                    help="verify: copy originals that still match their hash")
+    sp.add_argument("--max-bytes", type=int, default=65536,
+                    help="show preview limit (default 65536)")
     sp.set_defaults(func=cmd_artifacts)
 
     sp = sub.add_parser("config", help="print effective configuration")

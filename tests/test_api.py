@@ -17,6 +17,7 @@ from helpers import REPO, make_paths
 
 from gochu import util
 from gochu.api.config import ConfigError, init_token, load_settings
+from gochu.artifact_store import ArtifactStore
 from gochu.api.server import create_server
 from gochu.api.store import ReadStore
 from gochu.db import Store
@@ -177,27 +178,30 @@ class ApiFixture(unittest.TestCase):
                                     "exit_code": 0, "timed_out": False}),
             conclusion="linear model holds")
 
+        artifact_store = ArtifactStore(cls.paths.artifact_store)
         artifact_path = cls.paths.lab_artifacts / "EXP-test" / "result.json"
         artifact_path.parent.mkdir(parents=True, exist_ok=True)
         artifact_path.write_text('{"mae": 0.01}\n')
+        stored = artifact_store.put(artifact_path)
         cls.artifact = store.add_artifact(
             session_id=cls.real_session, name="result.json",
             path=str(artifact_path.relative_to(cls.paths.root)),
-            hash=util.sha256_file(artifact_path), size=artifact_path.stat().st_size,
+            hash=stored.sha256, size=stored.size,
             kind="experiment_output", manifest={"experiment_id": cls.experiment},
             content_type="application/json", step_id=1,
             source="experiment:EXP-test")
         html_path = cls.paths.lab_artifacts / "EXP-test" / "page.html"
         html_path.write_text("<script>alert(1)</script>")
+        html_stored = artifact_store.put(html_path)
         cls.html_artifact = store.add_artifact(
             session_id=cls.real_session, name="page.html",
             path=str(html_path.relative_to(cls.paths.root)),
-            hash=util.sha256_file(html_path), size=html_path.stat().st_size,
-            kind="plot")
-        # A permitted path whose file is missing.
+            hash=html_stored.sha256, size=html_stored.size, kind="plot")
+        # A valid hash whose protected blob is absent: 404, never a fallback
+        # to a mutable working file.
         cls.missing_artifact = store.add_artifact(
             session_id=cls.real_session, name="missing.json",
-            path="lab/artifacts/EXP-test/missing.json", hash=None, size=None)
+            path="lab/artifacts/EXP-test/missing.json", hash="0" * 64, size=1)
         # Paths that must never be served.
         outside = cls.paths.lab_out / "secret.txt"
         outside.write_text("not an artifact")

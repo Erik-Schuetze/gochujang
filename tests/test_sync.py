@@ -19,6 +19,8 @@ import _bootstrap  # noqa: F401
 from helpers import REPO, make_paths
 
 from gochu import util
+from gochu.artifact_curation import CurationStore
+from gochu.artifact_store import ArtifactStore
 from gochu.config import load as load_config
 from gochu.db import Store
 from gochu.status import append_feed, write_status
@@ -96,17 +98,29 @@ def _fixture(tmp: str):
     artifact_path = paths.lab_artifacts / "EXP-test" / "result.json"
     artifact_path.parent.mkdir(parents=True, exist_ok=True)
     artifact_path.write_bytes(ARTIFACT_BYTES)
+    artifact_store = ArtifactStore(paths.artifact_store)
+    stored = artifact_store.put(artifact_path)
     artifact = store.add_artifact(
         session_id=session, name="result.json",
         path=str(artifact_path.relative_to(paths.root)),
-        hash=util.sha256_file(artifact_path), size=artifact_path.stat().st_size,
+        hash=stored.sha256, size=stored.size,
         kind="experiment_output", manifest={"experiment_id": "EXP-test"},
         content_type="application/json", step_id=step_id,
         source="experiment:EXP-test")
-    # Permitted path whose file is missing.
+    curation = CurationStore(paths.artifact_curation,
+                             paths.locks / "artifact-curation.lock")
+    curation.set_decision(artifact, stored.sha256, stored.size,
+                          recommendation="eligible",
+                          reason="fixture source artifact")
+    # A released registration whose protected bytes are absent: it must appear
+    # explicitly as missing rather than silently substituting anything.
+    missing_sha = "1" * 64
     missing = store.add_artifact(
         session_id=session, name="missing.json",
-        path="lab/artifacts/EXP-test/missing.json", hash=None, size=None)
+        path="lab/artifacts/EXP-test/missing.json", hash=missing_sha, size=1)
+    curation.set_decision(missing, missing_sha, 1,
+                          recommendation="eligible",
+                          reason="fixture exercises missing-blob withholding")
     # Inside the repository but outside the artifact roots.
     outside_file = paths.lab_out / "secret.txt"
     outside_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1079,12 +1093,21 @@ class SnapshotTests(unittest.TestCase):
     def test_forbidden_traversal_artifact_paths_are_sanitized(self) -> None:
         store = Store(self.paths)
         store.migrate()
+        source = self.paths.lab_artifacts / "EXP-test" / "safe.txt"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"safe reviewed content\n")
+        stored = ArtifactStore(self.paths.artifact_store).put(source)
+        curation = CurationStore(self.paths.artifact_curation,
+                                 self.paths.locks / "artifact-curation.lock")
         expected = {}
         for raw in ("../../etc/passwd", "~/secret/id_rsa",
                     r"..\..\windows\system32\x", r"C:\Users\alice\secret.txt"):
             artifact_id = store.add_artifact(
-                session_id=self.ids["session"], name="evil", path=raw,
-                hash=None, size=None)
+                session_id=self.ids["session"], name="evil.txt", path=raw,
+                hash=stored.sha256, size=stored.size)
+            curation.set_decision(artifact_id, stored.sha256, stored.size,
+                                  recommendation="eligible",
+                                  reason="safe content, malicious path metadata")
             expected[artifact_id] = Path(raw.replace("\\", "/")).name
         store.close()
         result = self._build("traversal")
@@ -1098,7 +1121,7 @@ class SnapshotTests(unittest.TestCase):
         for artifact_id, name in expected.items():
             with self.subTest(artifact_id=artifact_id):
                 self.assertEqual(rows[artifact_id], name)
-                self.assertNotIn(artifact_id, manifest_ids)
+                self.assertIn(artifact_id, manifest_ids)
         for path in rows.values():
             self.assertNotIn("..", path)
             self.assertNotIn("~", path)
@@ -1155,7 +1178,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(manifest["counts_scope"]["research"]["sessions"], 1)
         self.assertEqual(manifest["counts_scope"]["excluded"]["sessions"], 3)
 
-    def test_artifact_manifest_and_hash_update(self) -> None:
+    def test_artifact_manifest_preserves_registration_identity(self) -> None:
         result = self._build()
         by_id = {entry.id: entry for entry in result.artifacts}
         included = by_id[self.ids["artifact"]]
@@ -1163,11 +1186,16 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(included.sha256, util.sha256_bytes(ARTIFACT_BYTES))
         self.assertEqual(included.size, len(ARTIFACT_BYTES))
         self.assertEqual(included.recorded_path, "lab/artifacts/EXP-test/result.json")
-        self.assertTrue(by_id[self.ids["missing"]].missing)
-        self.assertIsNone(by_id[self.ids["missing"]].sha256)
+        # A curated artifact whose protected bytes are missing is withheld, and
+        # the internal recovery report identifies the loss explicitly.
+        self.assertNotIn(self.ids["missing"], by_id)
+        self.assertGreaterEqual(result.artifact_recovery["counts"].get(
+            "missing", 0), 1)
+        # Uncurated artifacts never enter the published database.
         self.assertNotIn(self.ids["outside"], by_id)
         if self.ids["symlink"]:
             self.assertNotIn(self.ids["symlink"], by_id)
+        self.assertGreaterEqual(result.withheld_artifacts, 2)
         conn = sqlite3.connect(f"file:{result.db_path}?mode=ro", uri=True)
         try:
             digest, size = conn.execute(
@@ -1175,12 +1203,44 @@ class SnapshotTests(unittest.TestCase):
                 (self.ids["artifact"],)).fetchone()
             self.assertEqual(digest, util.sha256_bytes(ARTIFACT_BYTES))
             self.assertEqual(size, len(ARTIFACT_BYTES))
-            missing_digest = conn.execute(
-                "SELECT hash FROM artifacts WHERE id=?",
-                (self.ids["missing"],)).fetchone()[0]
-            self.assertIsNone(missing_digest)
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM artifacts WHERE id=?",
+                (self.ids["missing"],)).fetchone())
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM artifacts WHERE id=?",
+                (self.ids["outside"],)).fetchone())
         finally:
             conn.close()
+        # Recovery is explicit internal state, not a manifest field.
+        self.assertIn("counts", result.artifact_recovery)
+        self.assertNotIn("artifact_recovery",
+                         build_manifest(result, source_id="src-" + "a" * 32,
+                                        sequence=1, source_version="0.1.0"))
+
+    def test_corrupt_curation_state_aborts_rather_than_degrading(self) -> None:
+        self.paths.artifact_curation.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.artifact_curation.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(SnapshotError):
+            self._build("corrupt-curation")
+
+    def test_modified_working_file_is_not_published(self) -> None:
+        original = util.sha256_bytes(ARTIFACT_BYTES)
+        artifact_path = self.paths.lab_artifacts / "EXP-test" / "result.json"
+        artifact_path.write_bytes(b"REPLACED WORKING COPY")
+        result = self._build("immutable")
+        by_id = {entry.id: entry for entry in result.artifacts}
+        entry = by_id[self.ids["artifact"]]
+        self.assertEqual(entry.sha256, original)
+        self.assertEqual(entry.size, len(ARTIFACT_BYTES))
+        self.assertFalse(entry.missing)
+        conn = sqlite3.connect(f"file:{result.db_path}?mode=ro", uri=True)
+        try:
+            self.assertEqual(
+                conn.execute("SELECT hash FROM artifacts WHERE id=?",
+                             (self.ids["artifact"],)).fetchone()[0], original)
+        finally:
+            conn.close()
+        self.assertNotIn(b"REPLACED WORKING COPY", result.db_path.read_bytes())
 
     def test_resolve_artifact_rejects_escapes(self) -> None:
         allowed = (self.paths.lab_artifacts,)
@@ -1421,51 +1481,51 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(result.research_counts["sessions"], 5)
         self.assertEqual(result.excluded_counts["sessions"], 4)
 
-    def test_artifact_symlink_swap_is_rejected(self) -> None:
-        from gochu.sync import snapshot as snapshot_mod
-
-        real_resolve = snapshot_mod.resolve_artifact
+    def test_artifact_symlink_swap_cannot_redirect_publication(self) -> None:
         target = self.paths.lab_artifacts / "EXP-test" / "result.json"
         host = Path(self.tmp.name) / "host-secret.txt"
         host.write_text("sk-proj-SwappedSecret1234567890")
-
-        def swapping_resolve(raw, root, allowed):
-            resolved = real_resolve(raw, root, allowed)
-            if resolved.status == "ok" and resolved.path == target:
-                # Simulate the TOCTOU window: replace the vetted file with a
-                # symlink after resolve_artifact returned but before the read.
-                target.unlink()
-                target.symlink_to(host)
-            return resolved
-
-        with mock.patch.object(snapshot_mod, "resolve_artifact",
-                               side_effect=swapping_resolve):
-            result = self._build("toctou")
+        target.unlink()
+        target.symlink_to(host)
+        result = self._build("toctou")
         by_id = {entry.id: entry for entry in result.artifacts}
-        self.assertNotIn(self.ids["artifact"], by_id)
+        entry = by_id[self.ids["artifact"]]
+        self.assertFalse(entry.missing)
+        self.assertEqual(entry.sha256, util.sha256_bytes(ARTIFACT_BYTES))
         conn = sqlite3.connect(f"file:{result.db_path}?mode=ro", uri=True)
         try:
             digest = conn.execute("SELECT hash FROM artifacts WHERE id=?",
                                   (self.ids["artifact"],)).fetchone()[0]
         finally:
             conn.close()
-        self.assertIsNone(digest)
+        self.assertEqual(digest, util.sha256_bytes(ARTIFACT_BYTES))
         self.assertNotIn(b"SwappedSecret", result.db_path.read_bytes())
 
     def test_artifact_size_caps_are_enforced(self) -> None:
         from gochu.sync import snapshot as snapshot_mod
 
-        with mock.patch.object(snapshot_mod, "MAX_ARTIFACT_BYTES", 4):
+        with mock.patch.object(snapshot_mod, "MAX_PUBLIC_BYTES", 4):
             result = self._build("artifact-cap")
         by_id = {entry.id: entry for entry in result.artifacts}
         self.assertNotIn(self.ids["artifact"], by_id)
+        self.assertGreaterEqual(result.withheld_artifacts, 1)
         conn = sqlite3.connect(f"file:{result.db_path}?mode=ro", uri=True)
         try:
-            digest = conn.execute("SELECT hash FROM artifacts WHERE id=?",
-                                  (self.ids["artifact"],)).fetchone()[0]
+            # The published copy contains no row; nothing from the artifact is
+            # exposed.  The canonical record and protected blob are untouched.
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM artifacts WHERE id=?",
+                (self.ids["artifact"],)).fetchone())
         finally:
             conn.close()
-        self.assertIsNone(digest)
+        store = Store(self.paths)
+        try:
+            self.assertEqual(
+                store.one("SELECT hash FROM artifacts WHERE id=?",
+                          (self.ids["artifact"],))["hash"],
+                util.sha256_bytes(ARTIFACT_BYTES))
+        finally:
+            store.close()
 
         with mock.patch.object(snapshot_mod, "MAX_ARTIFACT_TOTAL_BYTES", 4):
             with self.assertRaises(SnapshotError):
@@ -1504,16 +1564,31 @@ class SnapshotTests(unittest.TestCase):
         path = self.paths.lab_artifacts / "EXP-test" / "boundary.txt"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(payload)
-        store.add_artifact(
+        stored = ArtifactStore(self.paths.artifact_store).put(path)
+        artifact_id = store.add_artifact(
             session_id=self.ids["session"], name="boundary.txt",
-            path=str(path.relative_to(self.paths.root)), hash=None, size=None)
+            path=str(path.relative_to(self.paths.root)),
+            hash=stored.sha256, size=stored.size)
+        CurationStore(
+            self.paths.artifact_curation,
+            self.paths.locks / "artifact-curation.lock").set_decision(
+                artifact_id, stored.sha256, stored.size,
+                recommendation="eligible",
+                reason="chunk-boundary curation fixture")
         store.close()
 
-        with self.assertRaises(SanitizationError) as caught:
-            self._build("artifact-boundary")
-        self.assertTrue(any(hit["location"].startswith("artifact:")
-                            for hit in caught.exception.hits),
-                        msg=json.dumps(caught.exception.hits))
+        # A denylist hit in an artifact withholds that artifact; it does not
+        # abort publication of the rest of the research record.
+        result = self._build("artifact-boundary")
+        self.assertNotIn(artifact_id, {entry.id for entry in result.artifacts})
+        self.assertGreaterEqual(result.withheld_artifacts, 1)
+        conn = sqlite3.connect(f"file:{result.db_path}?mode=ro", uri=True)
+        try:
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM artifacts WHERE id=?", (artifact_id,)).fetchone())
+            self.assertNotIn(b"/home/alice", result.db_path.read_bytes())
+        finally:
+            conn.close()
 
     @unittest.skipUnless((REPO / "state" / "gochu.db").exists(),
                          "canonical real database is not present")
@@ -1522,15 +1597,17 @@ class SnapshotTests(unittest.TestCase):
 
         real = Paths(REPO)
         build = Path(self.tmp.name) / "real"
-        result = build_snapshot(
-            real, artifact_roots=(real.lab_artifacts,),
-            status_stale_seconds=900, build_dir=build)
+        # Count before the backup: the live harness may insert a session while
+        # the snapshot is being built, which can only increase the snapshot.
         conn = sqlite3.connect("file:" + str(REPO / "state" / "gochu.db")
                                + "?mode=ro", uri=True)
         try:
             expected = int(conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
         finally:
             conn.close()
+        result = build_snapshot(
+            real, artifact_roots=(real.lab_artifacts,),
+            status_stale_seconds=900, build_dir=build)
         self.assertGreaterEqual(result.counts["sessions"], expected)
         conn = sqlite3.connect(f"file:{result.db_path}?mode=ro", uri=True)
         try:
@@ -1568,8 +1645,9 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(manifest["validation"],
                          {"integrity": "ok", "foreign_keys": "ok",
                           "foreign_key_tables": list(FOREIGN_KEY_TABLES)})
-        expected_artifacts = 4 if self.ids["symlink"] else 3
-        self.assertEqual(manifest["counts"]["artifacts"], expected_artifacts)
+        # Only the eligible fixture with present bytes is published.  The
+        # missing, outside-root and symlink rows are withheld.
+        self.assertEqual(manifest["counts"]["artifacts"], 1)
         self.assertIn(util.sha256_bytes(ARTIFACT_BYTES),
                       {entry["sha256"] for entry in manifest["artifacts"]})
         self.assertIsNone(load_pending(self.paths))
@@ -1613,10 +1691,32 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(row["path"], "lab/artifacts/auto/notes.txt")
         self.assertEqual(row["hash"], digest)
         self.assertEqual(row["size"], len(payload))
-        outcome = Publisher(self.paths, settings).publish()
-        self.assertTrue(outcome.ok, msg=json.dumps(outcome.as_dict()))
+        # Registration preserved the exact bytes internally.
+        self.assertTrue(
+            ArtifactStore(self.paths.artifact_store).verify_blob(
+                digest, len(payload)))
+        # ...but an unreviewed artifact is not published.
+        first = Publisher(self.paths, settings).publish()
+        self.assertTrue(first.ok, msg=json.dumps(first.as_dict()))
         manifest = json.loads((self.fake.generation_dir(
-            outcome.generation_id) / "manifest.json").read_text())
+            first.generation_id) / "manifest.json").read_text())
+        entries = {entry["recorded_path"]: entry
+                   for entry in manifest["artifacts"]}
+        self.assertNotIn("lab/artifacts/auto/notes.txt", entries)
+        self.assertFalse((self.fake.root / "artifacts" / digest).exists())
+        self.assertIn("artifact_recovery", first.detail)
+
+        # A reviewer approves the exact hash, and only then is it released.
+        CurationStore(
+            self.paths.artifact_curation,
+            self.paths.locks / "artifact-curation.lock").set_decision(
+                written["artifact_id"], digest, len(payload),
+                recommendation="eligible",
+                reason="auto-registered artifact curation fixture")
+        second = Publisher(self.paths, settings).publish()
+        self.assertTrue(second.ok, msg=json.dumps(second.as_dict()))
+        manifest = json.loads((self.fake.generation_dir(
+            second.generation_id) / "manifest.json").read_text())
         entries = {entry["recorded_path"]: entry
                    for entry in manifest["artifacts"]}
         self.assertIn("lab/artifacts/auto/notes.txt", entries)

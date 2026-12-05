@@ -7,7 +7,7 @@ CLI / Observatory (LAN, token)     bin/gochu-api (read-only, own process)
         │                                  │
         │                                  ├── SQLite mode=ro, query_only=ON
         │                                  ├── state/status.json (sanitized)
-        │                                  └── permitted artifact roots
+        │                                  └── protected artifact store (by hash)
         ▼
 GOCHU HARNESS (trusted, src/gochu/)
   config · sessions · SQLite memory · prediction scoring
@@ -28,9 +28,36 @@ mounts only `lab/`; experiments run from a frozen copy under `state/`, with
 
 `bin/gochu-api` is a separate read-only process with its own lifecycle. It opens
 `state/gochu.db` with `mode=ro`/`query_only=ON`, reads status exports and
-permitted artifact roots, and never starts, stops or signals the harness or
-model server. It therefore remains available while Gochu is idle or stopped. See
-`docs/API.md`.
+hash-addressed blobs from the protected artifact store, and never starts, stops
+or signals the harness or model server. It therefore remains available while
+Gochu is idle or stopped. See `docs/API.md`.
+
+## Protected artifacts and public curation
+
+Registration copies the exact bytes into
+`state/artifact-store/blobs/<sha256>` before the artifact row is written. The
+store is content-addressed and append-only; editing or deleting a working file
+never changes what was registered. Recovery from an original is allowed only
+when its hash and size still match the registration.
+
+Preservation is unconditional within resource limits; public availability is
+not. Between research sessions the harness asks the already-running local model
+to assess new or changed artifacts in an isolated, tool-free context with a
+bounded token budget. The deterministic `publication_policy` admits only
+passive material (source, text, Markdown, numeric data and safe raster images)
+under a 2 MiB cap; the curator may narrow but never widen that decision.
+Uncertain, malformed, unavailable or failed checks withhold. Decisions are
+hash-bound and stored in `state/artifact-curation.json`, outside the research
+database and invisible to Gochu's memory and tools. Withheld artifacts stay
+local. `cmd/gochu-ingest` and the replica continue to serve only the last
+successfully validated generation.
+
+Model-authored journal entries and other published prose receive the same
+deterministic treatment: path/secret scrubbing, the publication denylist over
+every text value, and inert rendering (raw HTML is escaped, scripts are never
+executed, and links are nofollow). The curator's additional content screen is
+specific to artifact bodies, where the Observatory's previews and downloads
+would otherwise expose the whole file.
 
 ## One session
 
@@ -41,7 +68,10 @@ model server. It therefore remains available while Gochu is idle or stopped. See
    non-held-out observations and artifacts. Mock plumbing runs are excluded.
 3. Loop while budgets allow: model call -> tool calls -> harness records. A
    text-only turn forces the next call to use a tool (thinking disabled for that
-   recovery call); a second text-only turn ends the session.
+   recovery call); a second text-only turn jumps to the reserved final turn.
+   The last model call inside `max_model_turns` is reserved for finalization:
+   only `checkpoint` and `finish` are accepted, so meaningful work cannot
+   consume the capacity needed to record a checkpoint.
 4. Check pause/stop flags, wall time, model/tool/step/token budgets between calls.
 5. On exit, require a checkpoint episode or write an honest harness-generated one.
 6. Export status atomically; stop only a server this harness started.

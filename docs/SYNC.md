@@ -170,14 +170,29 @@ must use `counts_scope.research`; `counts_scope.excludes` lists the exact
 predicates so the subtraction is auditable. Both blocks are additive v1
 fields; a v1 receiver that only verifies `counts` remains compatible.
 
-`artifacts` lists only registered `artifacts` rows whose recorded path resolves
-to a regular file inside Gochu's allowed roots, with no symlink component. A
-registered artifact whose file is missing is listed with `"missing": true` and
-is not uploaded; the API then reports it as not retrievable. A path containing
-`..` or `~`, a Windows drive path, or control characters is forbidden: the
-snapshot rewrites that row's `path` to its basename (never the traversal string)
-and omits the row from `artifacts`, so a rejected path cannot leak back into the
-published database.
+`artifacts` lists only registered `artifacts` rows that are eligible for public
+publication. Registration copies the exact bytes into
+`state/artifact-store/blobs/<sha256>`; publication reads that immutable blob,
+never the mutable recorded path. The recorded `id`, `hash`, `size` and `name`
+are preserved exactly. A path containing `..` or `~`, a Windows drive path, or
+control characters is rewritten to a safe repo-relative/basename form in the
+published copy; content never depends on that path.
+
+Eligibility has two layers. `publication_policy` deterministically admits only
+ordinary source code, plain text, Markdown, numeric data and safe raster images
+under the size limit, and withholds active documents, executables, archives,
+malformed text, denylist hits and oversized files. The autonomous curator (the
+existing local model in an isolated context) may further withhold material but
+cannot override the policy. Decisions are bound to the content hash and stored
+outside the research database. Absent, uncertain, malformed or failed
+classifications withhold. Uncertified rows are omitted from the published
+database entirely; their bytes remain local. `counts_scope.withheld_artifacts`
+reports only the count, never the withheld identities.
+
+A released artifact whose protected blob is missing or corrupt is withheld at
+publication and reported in the publisher's local `artifact_recovery` detail.
+Verified recovery copies an original only when it still matches the recorded
+SHA-256 and size; a modified original is reported, never substituted.
 
 Schema v2 adds provenance and lifecycle data to the snapshot: observation
 columns `requested_url`, `final_url`, `retrieved_at`, `http_status`,
@@ -546,10 +561,12 @@ The publisher exports only research data:
   equivalent live flags) select the research scope used by the derived
   fallback only; when a readable status export exists it is served as written,
   so those flags do not rewrite already-recorded export counts.
-- Only registered artifacts inside the allowed roots are included, as regular
-  files with no symlink component. Logs, `state/server/`, tokens, journal files,
-  config, input drop-boxes and unpublished files are never exported. A
-  forbidden artifact path is replaced by its basename in the snapshot rather
+- Only deliberately registered artifacts that pass the deterministic policy
+  and the hash-bound curator decision are included. Bytes come from the
+  protected content-addressed store; the mutable working file is never read for
+  publication. Logs, `state/server/`, tokens, journal files, config, input
+  drop-boxes, unregistered files and withheld artifacts are never exported.
+  A forbidden artifact path is replaced by its basename in the snapshot rather
   than written back verbatim.
 - Before upload, the publisher scans every text value in the sanitized
   database (including observation content, step `detail_json`, URLs,
@@ -669,18 +686,15 @@ format.
   session and research-scoped counts/evidence, with `counts_scope.excluded`
   recording what was hidden. The replica API applies the existing status
   sanitizer again at serve time.
-- Artifacts are re-hashed and scanned at snapshot time from a single
-  descriptor opened with `O_NOFOLLOW|O_NONBLOCK` and `fstat`-checked as a
-  regular file, so a symlink, FIFO or content swap between path validation and
-  the read is rejected rather than followed. Hashing and denylist scanning are
-  streamed in bounded chunks (with an overlap so a pattern crossing a chunk
-  boundary is still seen); the 100 MiB per-artifact and 1 GiB aggregate budgets
-  are enforced while streaming, so the payload is never held in memory at once.
-  The snapshot database's `artifacts.hash`/`size` are updated to the actual
-  content so replica resolution by hash works. Missing allowed-root files are
-  listed with `"missing": true`; forbidden/outside/symlink paths are omitted and
-  their recorded path is replaced by a safe basename. Both budgets match the
-  receiver's declared upload limits.
+- Artifact bytes are hashed and scanned at snapshot time from the immutable
+  protected blob, opened with `O_NOFOLLOW` and `fstat`-checked as a regular
+  file. The public policy is re-evaluated at publication time, so a stale or
+  tampered curator decision cannot widen it. Public artifacts are capped at
+  2 MiB; the publisher's 100 MiB per-artifact and 1 GiB aggregate wire budgets
+  remain as backstops. Hashing and denylist scanning are streamed in bounded
+  chunks with overlap. The recorded `artifacts.hash`/`size` are never rewritten
+  from a working file. Missing/corrupt blobs are withheld and reported locally;
+  verified recovery is the only path from an original file into the store.
 - Harness-owned exports are written with symlink-safe helpers: every path
   component is lstat-ed and opened with `O_NOFOLLOW`, new files use
   `O_CREAT|O_EXCL`, and atomic renames never follow a planted link. Reads also

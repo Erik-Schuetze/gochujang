@@ -16,7 +16,9 @@
 ./bin/gochu research questions
 ./bin/gochu research theories
 ./bin/gochu research experiments
-./bin/gochu artifacts
+./bin/gochu artifacts                 # preservation + publication decisions
+./bin/gochu artifacts verify --recover # verify blobs; recover matching originals
+./bin/gochu artifacts curate          # bounded curation (usually automatic)
 ./bin/gochu memory "query"
 ./bin/gochu pause | resume | stop
 ./bin/gochu watch
@@ -146,6 +148,14 @@ Important local state:
 | `state/publish/pending/<id>/` | staged sanitized snapshot/status |
 | `state/publish/uploaded.json` | uploaded artifact-hash cache |
 | `state/publish/abandoned/` | generations set aside after a conflict |
+| `state/artifact-store/blobs/<sha256>` | immutable registered artifact bytes (0700 tree) |
+| `state/artifact-curation.json` | hash-bound eligibility/exhibition decisions (0600) |
+
+Curation is automatic between sessions in `gochu run`. It uses the existing
+model server, is bounded by `[curation]` in `config/gochu.toml`, and cannot
+override the deterministic publication policy. If the model is unavailable or a
+decision is uncertain/malformed, the artifact is withheld for that publication
+and its bytes stay in `state/artifact-store/`; no operator action is required.
 
 A 409 `stale_generation` or `sequence_conflict` reconciles the local sequence and
 abandons the pending generation; the next run starts higher. A 409

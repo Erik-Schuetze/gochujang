@@ -267,17 +267,73 @@ class TextOnlyTests(unittest.TestCase):
         self.assertLessEqual(backend.calls[1]["max_tokens"], 1024)
         self.assertEqual(result["text_only_turns"], 0)
 
-    def test_two_text_only_turns_end_the_session(self):
-        runner, _ = self._runner([
+    def test_two_text_only_turns_trigger_forced_finalization(self):
+        runner, backend = self._runner([
             {"content": "first analysis"},
             {"content": "second analysis"},
         ])
         result = runner.run()
-        self.assertEqual(result["state"], "text_only")
+        # Prose no longer consumes the reserved turn.  The harness makes one
+        # forced, administrative final call; without a checkpoint the session
+        # still ends honestly as budget_exhausted.
+        self.assertEqual(result["state"], "budget_exhausted")
         self.assertEqual(result["text_only_turns"], 2)
+        self.assertEqual(len(backend.calls), 3)
+        self.assertEqual(backend.calls[-1]["tool_choice"], "required")
+        self.assertFalse(backend.calls[-1]["thinking"])
         episode = self.store.recent_episodes(1)[0]
         self.assertIn("Model text", episode["summary"])
         self.assertIn("second analysis", episode["summary"])
+
+    def test_final_model_turn_is_reserved_for_checkpoint(self) -> None:
+        self.cfg.data.setdefault("session", {})["max_model_turns"] = 3
+        runner, backend = self._runner([
+            {"tool_calls": [{"name": "research_note",
+                             "arguments": {"text": "work one"}}]},
+            {"tool_calls": [{"name": "research_note",
+                             "arguments": {"text": "work two"}}]},
+            {"tool_calls": [
+                {"name": "checkpoint",
+                 "arguments": {"title": "reserved", "summary": "recorded"}},
+                {"name": "finish", "arguments": {"reason": "done"}},
+            ]},
+        ])
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+        # The total model-call budget is unchanged: two working turns plus the
+        # reserved final turn.
+        self.assertEqual(result["model_calls"], 3)
+        self.assertEqual(len(backend.calls), 3)
+        self.assertEqual(backend.calls[-1]["tool_choice"], "required")
+        self.assertFalse(backend.calls[-1]["thinking"])
+        final_text = " ".join(
+            str(message.get("content") or "")
+            for message in backend.calls[-1]["messages"]
+            if message.get("role") == "user")
+        self.assertIn("Final reserved model turn", final_text)
+        self.assertEqual(self.store.recent_episodes(1)[0]["title"], "reserved")
+
+    def test_final_turn_refuses_ordinary_work(self) -> None:
+        self.cfg.data.setdefault("session", {})["max_model_turns"] = 3
+        runner, backend = self._runner([
+            {"tool_calls": [{"name": "research_note",
+                             "arguments": {"text": "work one"}}]},
+            {"tool_calls": [{"name": "research_note",
+                             "arguments": {"text": "work two"}}]},
+            {"tool_calls": [{"name": "research_note",
+                             "arguments": {"text": "not on the final turn"}}]},
+        ])
+        result = runner.run()
+        self.assertEqual(result["state"], "budget_exhausted", result)
+        # A refused ordinary call is not followed by another model turn.
+        self.assertEqual(len(backend.calls), 3)
+        self.assertEqual(result["model_calls"], 3)
+        refused = self.store.all(
+            "SELECT detail_json FROM steps WHERE kind='research_note' "
+            "ORDER BY n DESC LIMIT 1")
+        self.assertTrue(refused)
+        detail = json.loads(refused[0]["detail_json"])
+        self.assertIn("final reserved turn", detail["result"])
 
     def test_unrecorded_model_text_is_preserved_in_fallback_episode(self):
         runner, _ = self._runner([

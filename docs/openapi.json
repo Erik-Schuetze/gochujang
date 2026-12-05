@@ -2275,7 +2275,7 @@
     "/v1/artifacts/{id}/content": {
       "get": {
         "summary": "Download artifact content",
-        "description": "Streams the file only if its recorded path resolves inside a permitted artifact root, is a regular non-symlink file, and passes a post-open descriptor check. HTML/SVG/JS/XML are served as application/octet-stream attachments. No Range support.",
+        "description": "Streams the immutable protected blob selected by the artifact's recorded SHA-256. The recorded path is metadata only. The blob must be a regular non-symlink file inside the protected store and passes a post-open descriptor check. Only artifacts eligible under the publication policy and a hash-bound curator decision appear in a published replica. HTML/XHTML/SVG/JS/XML/WASM and unknown types are forced to application/octet-stream attachments. No Range support.",
         "operationId": "download_artifact_content",
         "tags": [
           "artifacts"
@@ -4118,6 +4118,10 @@
               },
               "retrievable": {
                 "type": "boolean"
+              },
+              "status": {
+                "type": "string",
+                "description": "ok, missing, corrupt, unsafe, unreadable or unavailable."
               },
               "reason": {
                 "type": "string"

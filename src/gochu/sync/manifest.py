@@ -56,6 +56,9 @@ def build_manifest(result: SnapshotResult, *, source_id: str, sequence: int,
                 "sessions.mode=synthetic",
                 "observations.world=synthetic",
             ],
+            # Count only: withheld artifact identities stay local.  This makes
+            # the absence visible without publishing ineligible metadata.
+            "withheld_artifacts": int(result.withheld_artifacts),
         },
         "validation": {
             "integrity": "ok",
