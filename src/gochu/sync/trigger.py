@@ -37,8 +37,22 @@ def _configured() -> bool:
                ("GOCHU_PUBLISH_TOKEN", "GOCHU_INGEST_TOKEN", "GOCHU_PUBLISH_URL"))
 
 
+def _log_handle(paths: Paths):
+    """Open the publisher log for append, or return None if unavailable.
+
+    Detached publication must never be a silent black box: a denylist abort or
+    an unexpected traceback has to leave a trace the operator can find.
+    """
+    try:
+        paths.logs.mkdir(parents=True, exist_ok=True)
+        return open(paths.logs / "publish.log", "ab", buffering=0)
+    except OSError:
+        return None
+
+
 def launch(paths: Paths, trigger: str = "session") -> subprocess.Popen | None:
     """Start the publisher in a detached process.  Never blocks or raises."""
+    log = None
     try:
         if not _configured():
             return None
@@ -49,11 +63,16 @@ def launch(paths: Paths, trigger: str = "session") -> subprocess.Popen | None:
         else:
             command = [sys.executable, "-I", str(Path(__file__).with_name("cli.py")),
                        "--root", str(paths.root), "--trigger", trigger]
+        log = _log_handle(paths)
+        output = log if log is not None else subprocess.DEVNULL
         return subprocess.Popen(
-            command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+            command, stdin=subprocess.DEVNULL, stdout=output,
+            stderr=output, close_fds=True, start_new_session=True)
     except Exception:  # noqa: BLE001 - the research loop must never be affected
         return None
+    finally:
+        if log is not None:
+            log.close()
 
 
 def launch_after_session(paths: Paths) -> None:

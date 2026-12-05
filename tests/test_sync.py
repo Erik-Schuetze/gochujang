@@ -755,7 +755,7 @@ class SnapshotTests(unittest.TestCase):
         "/etc//passwd", "/etc/./passwd", "/etc/foo/../passwd",
         "/home//alice", "/home/./alice", "/home/x/../alice",
         "/Users//alice", "/Users/./alice", "/Users/x/../alice",
-        "/root//.ssh/id_rsa", "/proc//cpuinfo",
+        "/root//.ssh/id_rsa", "/proc//self/cmdline",
         "/run//secrets/token", "/var/lib//gochu/state.db",
         "/var/log//auth.log",
         # Unicode usernames.
@@ -763,7 +763,8 @@ class SnapshotTests(unittest.TestCase):
         # Broadened sensitive surfaces.
         "/etc/passwd-", "/etc/shadow-", "/etc/group-", "/etc/gshadow-",
         "/etc/sudoers", "/etc/ssh/sshd_config", "/etc/hosts",
-        "/proc/cpuinfo", "/proc/self", "/var/log/auth.log",
+        "/proc/self", "/proc/self/cmdline", "/proc/self/environ",
+        "/proc/1234/status", "/var/log/auth.log",
         # Trailing-dash backup spellings combined with normalization.
         "/etc//passwd-", "/etc/./shadow-",
     )
@@ -832,6 +833,39 @@ class SnapshotTests(unittest.TestCase):
         store.close()
         result = self._build("round7-fp")
         self.assertEqual(result.integrity, "ok")
+
+    # Standard read-only kernel interfaces are ordinary research text.  Naming
+    # one must never abort publication; the model routinely cites these while
+    # investigating the local machine.
+    _BENIGN_PROC_REFERENCES = (
+        "/proc/cpuinfo", "/proc/meminfo", "/proc/loadavg", "/proc/stat",
+        "/proc/self/smaps", "/proc/self/smaps_rollup", "/proc/self/status",
+        "/proc//cpuinfo", "/proc/foo/../cpuinfo",
+        "(see /proc/cpuinfo)", "check /proc/self/smaps for THP",
+        "https://example.com/proc/cpuinfo",
+    )
+
+    def test_benign_proc_introspection_files_publish(self) -> None:
+        for value in self._BENIGN_PROC_REFERENCES:
+            with self.subTest(value=value):
+                self.assertFalse(scan_manifest({"value": value}),
+                                 msg=f"false positive: {value}")
+        store = Store(self.paths)
+        store.migrate()
+        store.add_note(
+            session_id=self.ids["session"],
+            text=("The box reports cache sizes in /proc/cpuinfo; check "
+                  "/proc/self/smaps for huge-page correlation."))
+        store.close()
+        result = self._build("benign-proc")
+        self.assertEqual(result.integrity, "ok")
+
+    def test_process_state_proc_entries_still_abort(self) -> None:
+        for value in ("/proc/1234/status", "/proc/self/cmdline",
+                      "/proc/self/environ", "/proc/self/fd/3"):
+            with self.subTest(value=value):
+                self.assertTrue(scan_manifest({"value": value}),
+                                msg=f"not detected: {value}")
 
     # Default-ignorable code points that are not Cf/Cc/Zs/Zl/Zp (or that are
     # invisible modifiers in visible categories).  Each must terminate a URL
@@ -2005,6 +2039,13 @@ class PublisherTests(unittest.TestCase):
                         msg=json.dumps(outcome.hits))
         self.assertEqual(self.fake.begin_calls, 0)
         self.assertIsNone(load_pending(self.paths))
+        # A detached abort must leave a visible local trace rather than
+        # freezing state.json at the previous successful generation.
+        attempt = load_state(self.paths)["last_attempt"]
+        self.assertFalse(attempt["ok"])
+        self.assertEqual(attempt["state"], "denylist_abort")
+        self.assertEqual(attempt["code"], "denylist_hit")
+        self.assertGreater(attempt["denylist_hits"], 0)
         dry = Publisher(self.paths, settings).publish(dry_run=True)
         self.assertFalse(dry.ok)
         self.assertEqual(dry.code, "denylist_hit")

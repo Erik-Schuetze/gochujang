@@ -555,6 +555,18 @@ The publisher exports only research data:
   least three ordinary filename bytes), so serialized JSON text such as
   `d:\n`, `a:\u1234` and `t:\"` and LaTeX-like prose such as `x:\y` are kept
   as ordinary research text rather than being mistaken for a host path.
+  Standard read-only `/proc` introspection files that carry no host/path
+  identity (`cpuinfo`, `meminfo`, `loadavg`, `stat`, `uptime`, `version`,
+  `mounts`, `mountinfo`, `vmstat`, `diskstats`, `filesystems`, `cgroups`,
+  `partitions`, `devices`, `swaps`, and the `self/` equivalents `smaps`,
+  `smaps_rollup`, `status`, `stat`, `statm`, `maps`, `mountinfo`, `mounts`,
+  `limits`, `io`, `oom_score`, `oom_score_adj`, `comm`, `wchan`, `sched` and
+  `schedstat`) are likewise ordinary research text: a note may cite
+  `/proc/cpuinfo` or `/proc/self/smaps` without aborting publication.
+  Numeric pids and process-state entries that expose arguments, environment or
+  file descriptors (`/proc/1234/status`, `/proc/self/cmdline`,
+  `/proc/self/environ`, `/proc/self/fd`, `/proc/self/root`, `/proc/self/cwd`,
+  `/proc/self/exe`) remain high-confidence hits.
   Relative paths containing `..` or `~` are reduced to their basename. Model
   reasoning and ordinary research text are preserved.
 - `status.json` drops process ids, host paths, model binary/model/template
@@ -616,8 +628,9 @@ The publisher exports only research data:
   `/etc/hosts`; `/home/<user>` and `/Users/<user>` (any non-slash,
   non-whitespace user segment, including Unicode usernames; a user segment is
   required, so `?next=/home` and `https://example.com/home/` still publish);
-  `/root/`; `/proc/<anything>` (including `cpuinfo`, `self` and numeric pids);
-  `/run/`; `/var/lib/`; and `/var/log/`. The user segment must contain at least
+  `/root/`; `/proc/<pid>` (numeric pids and process-state entries; the benign
+  introspection files listed in section 9 are exempt); `/run/`; `/var/lib/`;
+  and `/var/log/`. The user segment must contain at least
   one non-delimiter character, so bare directory references and URL
   punctuation do not match. This deliberately flags an ambiguous URL such as
   `https://example.com/home/alice`; ordinary search results (Wikipedia

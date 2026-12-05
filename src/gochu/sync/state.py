@@ -66,6 +66,7 @@ def load_state(paths: Paths) -> dict[str, Any]:
             "sequence": 0,
             "last_generation_id": None,
             "last_result": None,
+            "last_attempt": None,
             "updated_at": rfc3339_now(),
         }
         _write_json(path, data)

@@ -143,7 +143,8 @@ Important local state:
 
 | Path | Meaning |
 |---|---|
-| `state/publish/state.json` | `source_id`, sequence, last result (0600) |
+| `state/publish/state.json` | `source_id`, sequence, last success and last attempt (0600) |
+| `state/logs/publish.log` | detached publisher output, including abort details |
 | `state/publish/pending.json` | in-flight generation for safe resume |
 | `state/publish/pending/<id>/` | staged sanitized snapshot/status |
 | `state/publish/uploaded.json` | uploaded artifact-hash cache |
@@ -163,7 +164,11 @@ published snapshot.
 A 409 `stale_generation` or `sequence_conflict` reconciles the local sequence and
 abandons the pending generation; the next run starts higher. A 409
 `source_mismatch` requires human resolution and keeps the pending generation.
-Sanitization or denylist failures abort publication and never upload.
+Sanitization or denylist failures abort publication and never upload. The
+detached trigger appends the publisher's JSON output to
+`state/logs/publish.log`, and `state.json` records `last_attempt` separately
+from the last successful `last_result`, so a stalled publisher is visible
+without rerunning a dry run. `./bin/gochu-publish --status` prints both.
 
 Triggers: manual (above), after a completed or interrupted `gochu run` (detached
 best-effort launch), and the systemd timer. Install the timer template:

@@ -94,9 +94,33 @@ class Publisher:
             return self._dry_run(trigger=trigger)
         try:
             with publisher_lock(self.paths):
-                return self._publish_locked(force=force, trigger=trigger)
+                outcome = self._publish_locked(force=force, trigger=trigger)
         except PublishLocked as exc:
             return PublishOutcome(ok=True, state="busy", detail={"reason": str(exc)})
+        self._record_attempt(outcome, trigger)
+        return outcome
+
+    def _record_attempt(self, outcome: PublishOutcome, trigger: str) -> None:
+        """Persist the latest attempt so a detached failure is not invisible.
+
+        ``last_result`` records the last *successful* generation.  Without this
+        separate field a denylist or snapshot abort left ``state.json`` frozen
+        at the last success, which looked like publication had simply stopped.
+        """
+        try:
+            state = load_state(self.paths)
+            state["last_attempt"] = {
+                "at": rfc3339_now(),
+                "ok": outcome.ok,
+                "state": outcome.state,
+                "code": outcome.code,
+                "trigger": trigger,
+                "error": (outcome.error or "")[:500] or None,
+                "denylist_hits": len(outcome.hits),
+            }
+            save_state(self.paths, state)
+        except Exception:  # noqa: BLE001 - diagnostics must not mask the result
+            pass
 
     def _publish_locked(self, *, force: bool, trigger: str) -> PublishOutcome:
         state = load_state(self.paths)
@@ -479,6 +503,7 @@ def local_status(paths: Paths) -> dict[str, Any]:
         "sequence": int(state.get("sequence") or 0),
         "last_generation_id": state.get("last_generation_id"),
         "last_result": state.get("last_result"),
+        "last_attempt": state.get("last_attempt"),
         "pending": pending_view,
         "uploaded_cache_entries": len(cache),
         "publisher_running": lock_is_held(paths),

@@ -133,8 +133,12 @@ _DENY_PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
     ("high-confidence-user-path", re.compile(
         rb"/Users/[^/\x00-\x20\x7f\"'<>`\\()\[\]{},;|?#&=]+")),
     ("high-confidence-root-path", re.compile(rb"/root/")),
-    # ``/proc/<anything>``: pseudo-files such as ``cpuinfo`` and ``self`` as
-    # well as numeric pids.
+    # ``/proc/<anything>``: numeric pids, process-state entries and arbitrary
+    # pseudo-files.  A small allowlist of standard read-only introspection
+    # files (``cpuinfo``, ``meminfo``, ``self/smaps``, ...) is exempted by
+    # ``_safe_proc_reference`` below: naming one of those kernel interfaces in
+    # a research note is not a host-path leak.  Sensitive ``self`` entries
+    # (``cmdline``, ``environ``, ``fd``, ...) and every numeric pid still abort.
     ("high-confidence-proc-path", re.compile(
         rb"/proc/[^/\x00-\x20\x7f\"'<>`\\()\[\]{},;|?#&=]+")),
     ("high-confidence-run-path", re.compile(rb"/run/")),
@@ -1740,6 +1744,48 @@ def _host_path_start(match: re.Match[bytes], name: str) -> int:
     return match.start() + (slash if slash >= 0 else 0)
 
 
+# Standard read-only kernel pseudo-files.  Their names are part of the Linux
+# ABI and identify no host path, user or process: a note that says "check
+# /proc/self/smaps" is ordinary research prose.  Anything not listed here
+# (notably numeric pids, ``self/cmdline``, ``self/environ``, ``self/fd``,
+# ``self/root``, ``self/cwd`` and ``self/exe``) remains a high-confidence hit.
+_SAFE_PROC_FILES = (
+    b"cpuinfo", b"meminfo", b"loadavg", b"stat", b"uptime", b"version",
+    b"mounts", b"mountinfo", b"vmstat", b"diskstats", b"filesystems",
+    b"cgroups", b"partitions", b"devices", b"swaps",
+)
+_SAFE_PROC_SELF_FILES = (
+    b"smaps", b"smaps_rollup", b"status", b"stat", b"statm", b"maps",
+    b"mountinfo", b"mounts", b"limits", b"io", b"oom_score",
+    b"oom_score_adj", b"comm", b"wchan", b"sched", b"schedstat",
+)
+_SAFE_PROC_RE = re.compile(
+    rb"/proc/(?:"
+    + b"|".join(_SAFE_PROC_FILES)
+    + rb"|self/(?:"
+    + b"|".join(_SAFE_PROC_SELF_FILES)
+    + rb"))(?![A-Za-z0-9_/])")
+# Read the whole /proc token so ``self/smaps`` can be distinguished from
+# ``self``.  The delimiter set matches ``high-confidence-proc-path`` so prose
+# punctuation after the file name does not defeat the check.
+_PROC_TOKEN_RE = re.compile(
+    rb"/proc/[^\x00-\x20\x7f\"'<>`\\()\[\]{},;|?#&=]*")
+
+
+def _safe_proc_reference(data: bytes, start: int) -> bool:
+    """Whether the ``/proc`` path at ``start`` is a benign introspection file.
+
+    The token is POSIX-normalized first, so equivalent spellings such as
+    ``/proc//cpuinfo`` and ``/proc/foo/../cpuinfo`` resolve to the allowed
+    form just as the high-confidence scan normalizes them.
+    """
+    match = _PROC_TOKEN_RE.match(data, start)
+    if match is None:
+        return False
+    token = _normalize_path_token(match.group(0))
+    return _SAFE_PROC_RE.fullmatch(token) is not None
+
+
 def _pattern_hits(data: bytes, *,
                   limit: int | None = None) -> list[tuple[str, bytes, int]]:
     hits: list[tuple[str, bytes, int]] = []
@@ -1761,6 +1807,10 @@ def _pattern_hits(data: bytes, *,
                     # stops at its backslash.
                     if _inside_spans(_host_path_start(match, name), spans):
                         continue
+                if name in ("absolute-host-path", "high-confidence-proc-path"):
+                    if _safe_proc_reference(candidate,
+                                            _host_path_start(match, name)):
+                        continue
                 hits.append((name, candidate, match.start()))
                 if limit is not None and len(hits) >= limit:
                     return hits
@@ -1772,6 +1822,12 @@ def _pattern_hits(data: bytes, *,
                 if name not in _HIGH_CONFIDENCE_PATTERNS:
                     continue
                 for match in pattern.finditer(normalized):
+                    if name in ("absolute-host-path",
+                                "high-confidence-proc-path"):
+                        if _safe_proc_reference(
+                                normalized,
+                                _host_path_start(match, name)):
+                            continue
                     hits.append((name, normalized, match.start()))
                     if limit is not None and len(hits) >= limit:
                         return hits
