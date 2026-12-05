@@ -1209,6 +1209,7 @@ def _collect_artifacts(conn: sqlite3.Connection, root: Path,
         "ORDER BY created_at, id").fetchall()
     entries: list[ArtifactEntry] = []
     total_bytes = 0
+    seen_digests: set[str] = set()
     recovered_by_id = recovery.by_id()
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -1233,6 +1234,13 @@ def _collect_artifacts(conn: sqlite3.Connection, root: Path,
                     missing=True, status="unverified",
                     reason="registration recorded no usable SHA-256"))
                 continue
+            # The wire manifest requires unique SHA-256 entries.  Distinct
+            # registrations may legitimately share identical bytes; keep every
+            # database row (and therefore every artifact id) but upload and
+            # list the content-addressed blob once.
+            if digest in seen_digests:
+                continue
+            seen_digests.add(digest)
             recorded_size: int | None
             try:
                 recorded_size = int(row[5]) if row[5] is not None else None

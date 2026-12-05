@@ -306,6 +306,9 @@ class TextOnlyTests(unittest.TestCase):
         self.assertEqual(len(backend.calls), 3)
         self.assertEqual(backend.calls[-1]["tool_choice"], "required")
         self.assertFalse(backend.calls[-1]["thinking"])
+        self.assertEqual(
+            [tool["function"]["name"] for tool in backend.calls[-1]["tools"]],
+            ["checkpoint"])
         final_text = " ".join(
             str(message.get("content") or "")
             for message in backend.calls[-1]["messages"]
@@ -334,6 +337,9 @@ class TextOnlyTests(unittest.TestCase):
         self.assertEqual(len(backend.calls), 2)
         self.assertEqual(backend.calls[1]["tool_choice"], "required")
         self.assertFalse(backend.calls[1]["thinking"])
+        self.assertEqual(
+            [tool["function"]["name"] for tool in backend.calls[1]["tools"]],
+            ["checkpoint"])
         self.assertGreaterEqual(backend.calls[1]["max_tokens"], 400)
         self.assertEqual(self.store.recent_episodes(1)[0]["title"],
                          "token reserve")

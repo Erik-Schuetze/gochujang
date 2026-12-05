@@ -111,10 +111,10 @@ CONSOLIDATION_TOOLS = {"checkpoint", "finish", "research_note", "memory_remember
 
 FINALIZATION_PROMPT = """Final reserved model turn. Do not start new work.
 Call checkpoint now with a title and an accurate summary of the work and the
-evidence, and call finish in the same response if you are done. Only checkpoint
-and finish are accepted on this turn; other tool calls are refused."""
+evidence. The harness closes the session after an accepted checkpoint; finish
+is not required. Only the checkpoint tool is offered on this turn."""
 FINISH_PROMPT = """Final reserved model turn. The checkpoint is already
-recorded. Call finish if you are done; other tool calls are refused."""
+recorded. Call finish if you are done; only the finish tool is offered."""
 
 # Ordinary-brief observation compaction.  Context is a scarce resource: one
 # high-volume world or source must not crowd out everything else.  Selection is
@@ -1159,8 +1159,19 @@ class SessionRunner:
                         self._final_prompt_sent = True
                     chat_kwargs["tool_choice"] = "required"
                     chat_kwargs["thinking"] = False
+                turn_schemas = schemas
+                if final_turn:
+                    # Offer exactly the administrative action that can close
+                    # the session.  A forced choice among all tools still let
+                    # the model pick research_note and lose the checkpoint.
+                    wanted = "finish" if self.tools.checkpointed else "checkpoint"
+                    turn_schemas = [
+                        schema for schema in schemas
+                        if str(schema.get("function", {}).get("name", ""))
+                        == wanted]
                 try:
-                    result = self.backend.chat(messages, schemas, **chat_kwargs)
+                    result = self.backend.chat(messages, turn_schemas,
+                                               **chat_kwargs)
                 except BackendError as exc:
                     error_text = str(exc)
                     store.next_step(sid, "model", "chat_error", "failed",

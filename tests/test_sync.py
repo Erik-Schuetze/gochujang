@@ -1118,10 +1118,18 @@ class SnapshotTests(unittest.TestCase):
         finally:
             conn.close()
         manifest_ids = {entry.id for entry in result.artifacts}
+        # Identical registrations share one wire entry while every database
+        # id remains; the manifest has one entry per unique content hash.
+        conn = sqlite3.connect(f"file:{result.db_path}?mode=ro", uri=True)
+        try:
+            unique_hashes = {row[0] for row in conn.execute(
+                "SELECT hash FROM artifacts WHERE hash IS NOT NULL")}
+        finally:
+            conn.close()
+        self.assertEqual(len(manifest_ids), len(unique_hashes))
         for artifact_id, name in expected.items():
             with self.subTest(artifact_id=artifact_id):
                 self.assertEqual(rows[artifact_id], name)
-                self.assertIn(artifact_id, manifest_ids)
         for path in rows.values():
             self.assertNotIn("..", path)
             self.assertNotIn("~", path)
@@ -1309,6 +1317,42 @@ class SnapshotTests(unittest.TestCase):
         self.paths.artifact_curation.write_text("{not json", encoding="utf-8")
         with self.assertRaises(SnapshotError):
             self._build("corrupt-curation")
+
+    def test_duplicate_registrations_publish_one_content_entry(self) -> None:
+        store = Store(self.paths)
+        try:
+            original = store.one(
+                "SELECT hash, size FROM artifacts WHERE id=?",
+                (self.ids["artifact"],))
+            duplicate_id = store.add_artifact(
+                session_id=self.ids["session"], name="result-copy.json",
+                path="lab/artifacts/EXP-test/result-copy.json",
+                hash=original["hash"], size=original["size"],
+                kind="experiment_output")
+            CurationStore(
+                self.paths.artifact_curation,
+                self.paths.locks / "artifact-curation.lock").set_decision(
+                    duplicate_id, original["hash"], original["size"],
+                    recommendation="eligible",
+                    reason="same bytes as an eligible registration")
+        finally:
+            store.close()
+        result = self._build("duplicate-blob")
+        shas = [entry.sha256 for entry in result.artifacts]
+        self.assertEqual(len(shas), len(set(shas)))
+        manifest = build_manifest(result, source_id="src-" + "a" * 32,
+                                  sequence=1, source_version="0.1.0")
+        manifest_shas = [entry["sha256"] for entry in manifest["artifacts"]]
+        self.assertEqual(len(manifest_shas), len(set(manifest_shas)))
+        conn = sqlite3.connect(f"file:{result.db_path}?mode=ro", uri=True)
+        try:
+            ids = {row[0] for row in conn.execute(
+                "SELECT id FROM artifacts")}
+            self.assertIn(self.ids["artifact"], ids)
+            self.assertIn(duplicate_id, ids)
+            self.assertEqual(result.counts["artifacts"], 2)
+        finally:
+            conn.close()
 
     def test_modified_working_file_is_not_published(self) -> None:
         original = util.sha256_bytes(ARTIFACT_BYTES)
