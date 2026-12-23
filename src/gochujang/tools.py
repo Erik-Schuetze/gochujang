@@ -1406,6 +1406,10 @@ class SessionTools:
             try:
                 info = os.lstat(target)
             except FileNotFoundError:
+                # Do not introduce topic cues after the first command in a
+                # bare root. Existing entries still get the full safety scan.
+                if not self.paths.scaffold:
+                    continue
                 try:
                     os.mkdir(target, 0o755)
                 except OSError:
@@ -1900,6 +1904,15 @@ class SessionTools:
 
     def _t_list_memories(self, args: dict) -> dict:
         limit = max(1, min(200, int(args.get("limit", 50) or 50)))
+        if args.get("kind") == "questions":
+            rows = self.store.all(
+                "SELECT q.id AS question_id, q.text, q.created_at FROM questions q "
+                "JOIN sessions s ON q.session_id=s.id WHERE s.mode='free' "
+                "AND q.status='open' ORDER BY q.created_at DESC, q.rowid DESC LIMIT ?",
+                (limit,))
+            for row in rows:
+                row["text"] = util.truncate(row["text"], 4000)
+            return {"questions": rows, "count": len(rows)}
         rows = self.store.list_notes(session_mode="free", limit=limit)
         memories = []
         for row in rows:

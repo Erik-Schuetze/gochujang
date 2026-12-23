@@ -705,7 +705,8 @@ class Store:
         for sid in stale:
             with self.tx() as c:
                 c.execute(
-                    "UPDATE sessions SET status='interrupted', ended_at=? WHERE id=?",
+                    "UPDATE sessions SET status='interrupted', "
+                    "ended_at=COALESCE(ended_at, ?) WHERE id=?",
                     (_now(), sid),
                 )
         return stale

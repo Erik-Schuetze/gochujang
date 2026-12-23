@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,12 @@ from .worlds import SyntheticWorld, build_registry
 def _ctx(args):
     paths = get_paths(getattr(args, "root", None))
     cfg = config_mod.load(paths)
+    if getattr(args, "free_context", None):
+        cfg.data.setdefault("free", {})["context"] = args.free_context
+    minimal = (cfg.get("free.context") == "minimal"
+               and getattr(args, "mode", "free") == "free")
+    if cfg.get("workspace.scaffold", not minimal) is False:
+        paths = replace(paths, scaffold=False)
     if getattr(args, "max_turns", None):
         cfg.data.setdefault("session", {})["max_model_turns"] = int(args.max_turns)
     return paths, cfg
@@ -164,6 +171,8 @@ def cmd_resume(args) -> int:
 
 
 def cmd_run(args) -> int:
+    if getattr(args, "free_context", None) and args.mode != "free":
+        raise ValueError("--free-context requires --mode free")
     paths, cfg = _ctx(args)
     paths.ensure()
     store = Store(paths)
@@ -209,6 +218,7 @@ def cmd_run(args) -> int:
         # by mode=synthetic in the session record.
         trigger = "mock" if args.mock else "cli"
         session = 0
+        window_id = util.new_id("W")
         while True:
             if session and (paths.stop_flag.exists() or paths.pause_flag.exists()):
                 print("run: stop or pause flag present; no further sessions",
@@ -231,7 +241,8 @@ def cmd_run(args) -> int:
                 print(f"run: session {where}", file=sys.stderr)
             runner = SessionRunner(paths=paths, cfg=cfg, store=store,
                                    backend=backend, registry=registry,
-                                   mode=args.mode, trigger=trigger)
+                                   mode=args.mode, trigger=trigger,
+                                   window_id=window_id, window_index=session)
             result = runner.run()
             _print_json(result)
             states.append(str(result.get("state")))
@@ -270,7 +281,7 @@ def cmd_run(args) -> int:
         if started and not args.keep_server:
             manager.stop()
         store.close()
-        if not states:
+        if interrupted or not states:
             _publish(paths)
     if interrupted:
         return 130
@@ -630,6 +641,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "free (minimal prompt, generic tools, no restored brief; "
                          "stop by replying without a tool call)")
     sp.add_argument("--attach", action="store_true", help="use an already-running server")
+    sp.add_argument("--free-context", choices=["standard", "minimal"],
+                    help="free mode only: minimal omits the activity list, clock, "
+                         "model and budget reminders, with no new topic directories")
     sp.add_argument("--keep-server", action="store_true")
     sp.add_argument("--max-turns", type=int, default=None)
     batch = sp.add_mutually_exclusive_group()

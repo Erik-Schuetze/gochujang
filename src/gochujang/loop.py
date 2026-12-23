@@ -127,6 +127,37 @@ FREE_USER_TEMPLATE = """Environment: {now}. Model: {model}.
 Budget: {model_calls_hard} model turns, {tool_calls_hard} tool calls, {wall_min} minutes. You may stop at any time by replying without a tool call.
 """
 
+MINIMAL_FREE_PROMPT = """There is no task or required output. Tools are optional.
+Workspace files persist between sessions. A reply without a tool call ends this session.
+"""
+
+LOCAL_FREE_TOOLS = frozenset({
+    "fs_list", "fs_read", "fs_write", "python_run", "shell_run", "finish",
+})
+FREE_PROFILES = {
+    "generic": FREE_TOOL_NAMES,
+    "local": LOCAL_FREE_TOOLS,
+    "local_memory": LOCAL_FREE_TOOLS | {
+        "remember", "list_memories", "edit_memory", "forget_memory", "wonder",
+    },
+}
+FREE_REPAIR = "The tool arguments could not be parsed. Calls require valid JSON."
+
+
+def _free_response(result: ChatResult) -> str:
+    """Classify a completed request without inferring the model's intent."""
+    if result.finish_reason == "length":
+        return "truncated"
+    if result.finish_reason not in ("stop", "tool_calls"):
+        return "unknown_end"
+    if result.tool_calls:
+        return "tool_request"
+    if result.finish_reason == "tool_calls":
+        return "missing_tool"
+    if result.content.strip():
+        return "text_stop"
+    return "reasoning_only" if result.reasoning.strip() else "empty_stop"
+
 
 CONSOLIDATION_TOOLS = {"checkpoint", "finish", "research_note", "memory_remember",
                        "experiment_conclude"}
@@ -571,7 +602,8 @@ def record_free_session(store, paths, session_id: str, state: str, *,
 
 class SessionRunner:
     def __init__(self, *, paths, cfg, store, backend, registry, mode: str = "open",
-                 trigger: str = "manual"):
+                 trigger: str = "manual", window_id: str | None = None,
+                 window_index: int | None = None):
         self.paths = paths
         self.cfg = cfg
         self.store = store
@@ -579,7 +611,20 @@ class SessionRunner:
         self.registry = registry
         self.mode = mode
         self.trigger = trigger
-        self.allowed_tools = FREE_TOOL_NAMES if mode == "free" else None
+        self.window_id = window_id
+        self.window_index = window_index
+        self.allowed_tools = None
+        if mode == "free":
+            self.free_profile = cfg.get("free.tools", "generic")
+            self.free_context = cfg.get("free.context", "standard")
+            if self.free_context not in ("standard", "minimal"):
+                raise ValueError("free.context must be standard or minimal")
+            self.free_header = cfg.get("free.header", self.free_context)
+            if self.free_profile not in FREE_PROFILES:
+                raise ValueError("free.tools must be generic, local or local_memory")
+            if self.free_header not in ("standard", "minimal"):
+                raise ValueError("free.header must be standard or minimal")
+            self.allowed_tools = FREE_PROFILES[self.free_profile]
         self.session_id: str | None = None
         self.tools: SessionTools | None = None
         self.noise_salt: str | None = None
@@ -631,7 +676,13 @@ class SessionRunner:
             return {"kind": "free_bare", "prior_agenda": False,
                     "initial_prompt": False,
                     "observation_export": False, "retrieval_tools": False,
-                    "tool_profile": "generic",
+                    "tool_profile": self.free_profile,
+                    "framing": self.free_context,
+                    "header": self.free_header,
+                    "window_id": self.window_id, "window_index": self.window_index,
+                    "scaffold": self.paths.scaffold,
+                    "schema_sha256": util.sha256_text(util.dumps(self._schemas())),
+                    "effort": self.cfg.get("server.reasoning_effort", "high"),
                     "synthetic_visible": self._include_synthetic,
                     "host_diagnostics_visible": host_surface}
         if self.mode == "wander":
@@ -763,8 +814,11 @@ class SessionRunner:
     def _system_prompt(self) -> str:
         if self._system_prompt_text is None:
             if self.mode == "free":
-                base = _read_optional(self.paths.config / "prompts" / "free.md",
-                                      FREE_SYSTEM_TEMPLATE)
+                prompts = self.paths.config / "prompts"
+                if self.free_context == "minimal":
+                    base = _read_optional(prompts / "free-minimal.md", MINIMAL_FREE_PROMPT)
+                else:
+                    base = _read_optional(prompts / "free.md", FREE_SYSTEM_TEMPLATE)
             else:
                 base = _read_optional(self.paths.config / "prompts" / "system.md",
                                       SYSTEM_TEMPLATE)
@@ -1054,6 +1108,24 @@ class SessionRunner:
                                                 ensure_ascii=False), mode=0o644)
         return "/in/observations.json"
 
+    def _schemas(self) -> list[dict[str, Any]]:
+        schemas = tool_schemas(self.allowed_tools)
+        if self.mode == "free" and (self.free_context == "minimal"
+                                    or self.free_profile != "generic"):
+            for schema in schemas:
+                fn = schema["function"]
+                if fn["name"] == "fs_list":
+                    fn["parameters"]["properties"].pop("include_mock", None)
+                elif fn["name"] == "list_memories":
+                    fn["description"] = "Read saved notes, or questions saved with wonder."
+                    fn["parameters"]["properties"]["kind"] = {
+                        "type": "string", "enum": ["notes", "questions"],
+                        "description": "Defaults to notes."}
+                elif fn["name"] == "finish":
+                    fn["description"] = "End the session."
+                    fn["parameters"]["required"] = []
+        return schemas
+
     def _messages(self) -> list[dict[str, Any]]:
         model = self.backend.describe().get("model", "local")
         budgets = self.cfg.get("budgets", {})
@@ -1065,6 +1137,8 @@ class SessionRunner:
                 tool_calls_hard=int(budgets.get("tool_calls_hard", 24)),
                 wall_min=round(float(
                     budgets.get("session_wall_hard_s", 1800)) / 60.0, 1))
+            if self.free_header == "minimal":
+                user = "Session started."
             return [{"role": "system", "content": self._system_prompt()},
                     {"role": "user", "content": user}]
         initial = str(self.cfg.get("session.initial_prompt", ""))
@@ -1172,13 +1246,18 @@ class SessionRunner:
         if self.mode not in ("wander", "free"):
             self._write_observation_export()
         messages = self._messages()
-        schemas = tool_schemas(self.allowed_tools)
+        schemas = self._schemas()
         started = time.monotonic()
         completion_tokens = 0
         prompt_tokens = 0
         model_calls = 0
         repair_attempts = 0
         parse_repairs = 0
+        response_kind = None
+        model_seconds = 0.0
+        estimated_tokens = False
+        action_counts: dict[str, int] = {}
+        tool_errors = 0
         state = "running"
         error: str | None = None
         score_line = "session start"
@@ -1236,6 +1315,8 @@ class SessionRunner:
                         break
                 call_max = min(int(self.cfg.get("model.max_tokens", 4096)),
                                max(256, remaining_tokens))
+                if self.mode == "free":
+                    call_max = min(call_max, remaining_tokens)
                 chat_kwargs: dict[str, Any] = {
                     "effort": str(self.cfg.get("server.reasoning_effort", "high")
                                   or "high"),
@@ -1286,7 +1367,8 @@ class SessionRunner:
                         f"{util.truncate(error_text, 160)}")
                     if repair_attempts < 2 and _repairable_model_error(error_text):
                         repair_attempts += 1
-                        messages.append({"role": "user", "content": REPAIR_PROMPT})
+                        repair = FREE_REPAIR if self.mode == "free" else REPAIR_PROMPT
+                        messages.append({"role": "user", "content": repair})
                         self._export(state="repairing",
                                      extra={"budgets": self._budget_view(
                                          model_calls, completion_tokens,
@@ -1296,10 +1378,12 @@ class SessionRunner:
                     error = error_text
                     break
                 model_calls += 1
+                model_seconds += result.latency
                 usage = result.usage or {}
                 completion_tokens += int(usage.get("completion_tokens", 0) or 0)
                 prompt_tokens += int(usage.get("prompt_tokens", 0) or 0)
                 if not usage.get("completion_tokens"):
+                    estimated_tokens = True
                     completion_tokens += max(
                         1, (len(result.content) + len(result.reasoning)) // 4)
                 if result.tool_calls:
@@ -1308,7 +1392,11 @@ class SessionRunner:
                     # erase the prose-only turns that made it necessary.
                     if not (final_turn and self._finalize_now):
                         self._text_only_turns = 0
+                response_kind = _free_response(result) if self.mode == "free" else None
                 step_n = store.next_step(sid, "model", "chat", "completed", {
+                    "backend_finish_reason": result.finish_reason,
+                    "request_max_tokens": call_max,
+                    **({"response_kind": response_kind} if response_kind else {}),
                     "turn": model_calls, "tool_calls": [t.name for t in result.tool_calls],
                     "content": util.truncate(result.content, 8000),
                     "reasoning_excerpt": util.truncate(result.reasoning, 2000),
@@ -1317,6 +1405,15 @@ class SessionRunner:
                     "usage": usage, "latency": round(result.latency, 3),
                 })
                 self._maybe_crash(step_n)
+                # Never dispatch a partial batch or prompt for a continuation.
+                if response_kind == "truncated":
+                    state = "token_budget"
+                    self.tools.finish_reason = "backend length limit"
+                    break
+                if response_kind in ("unknown_end", "missing_tool"):
+                    state = "model_error"
+                    error = f"Incomplete model response ({response_kind})"
+                    break
                 assistant = {"role": "assistant", "content": result.content or ""}
                 if result.tool_calls:
                     assistant["tool_calls"] = [{
@@ -1327,16 +1424,19 @@ class SessionRunner:
                 messages.append(assistant)
 
                 if not result.tool_calls:
-                    self._text_only_turns += 1
-                    score_line = "text-only turn"
                     if self.mode == "free":
-                        # In free mode a reply without a tool call is a normal
-                        # stop, not a failure to use a tool.  The text is already
-                        # in the step record and the model may simply do nothing.
+                        if response_kind == "text_stop":
+                            self._text_only_turns += 1
                         self.tools.finished = True
-                        self.tools.finish_reason = "no tool call"
+                        self.tools.finish_reason = {
+                            "text_stop": "no tool call",
+                            "empty_stop": "empty response",
+                            "reasoning_only": "reasoning only",
+                        }[response_kind]
                         state = "finished"
                         break
+                    self._text_only_turns += 1
+                    score_line = "text-only turn"
                     # A text-only turn spends budget and leaves no record.  Allow
                     # one, then force the next response to use a tool; a second
                     # text-only turn ends the session instead of burning prose.
@@ -1365,6 +1465,10 @@ class SessionRunner:
 
                 for tc in result.tool_calls:
                     over_budget = self.tools.counters["tool_calls"] >= max_tool
+                    if self.mode == "free" and over_budget:
+                        # The complete request is in the model step. Do not
+                        # execute surplus calls or inject research-mode advice.
+                        break
                     if final_turn and not tc.parse_error:
                         if tc.name not in ("checkpoint", "finish"):
                             tool_result = {
@@ -1379,6 +1483,10 @@ class SessionRunner:
                         else:
                             self.tools.counters["tool_calls"] += 1
                             tool_result = self.tools.dispatch(tc.name, tc.parsed)
+                    elif tc.parse_error and self.mode == "free":
+                        self.tools.counters["tool_calls"] += 1
+                        parse_repairs += 1
+                        tool_result = {"error": FREE_REPAIR}
                     elif tc.parse_error:
                         self.tools.counters["tool_calls"] += 1
                         parse_repairs += 1
@@ -1406,7 +1514,22 @@ class SessionRunner:
                             self.tools.counters["tool_calls"] += 1
                             tool_result = self.tools.dispatch(tc.name, tc.parsed)
                             self._account_web_result(tc.name, tc.parsed, tool_result)
+                    if self.mode == "free" and (self.free_context == "minimal"
+                                                or self.free_profile != "generic"):
+                        if tc.name == "fs_list":
+                            tool_result.pop("include_mock", None)
+                        if "lab_dirs_repaired" in tool_result:
+                            tool_result["directories_repaired"] = tool_result.pop("lab_dirs_repaired")
+                    tool_failed = ("error" in tool_result or tool_result.get("timed_out")
+                                   or tool_result.get("exit_code", 0) != 0)
+                    if self.mode == "free":
+                        # Only fixed categories leave the tool trace. Never copy a
+                        # model-supplied argument, name or path into metadata.
+                        name = tc.name if tc.name in self.allowed_tools else "other"
+                        action_counts[name] = action_counts.get(name, 0) + 1
+                        tool_errors += int(bool(tool_failed))
                     step_n = store.next_step(sid, "action", tc.name, "completed", {
+                        "tool_failed": bool(tool_failed),
                         "args": util.truncate(util.dumps(tc.parsed), 4000),
                         "result": util.truncate(util.dumps(tool_result), 4000),
                     })
@@ -1467,6 +1590,10 @@ class SessionRunner:
                 elif (model_calls >= max_turns or self.tools.counters["tool_calls"] >= max_tool
                       or store.get_session(sid)["last_step"] >= max_steps):
                     state = "budget_exhausted"
+        except KeyboardInterrupt:
+            # The CLI still owns shutdown. Persist a terminal state first.
+            state = "interrupted"
+            raise
         except BackendError as exc:
             state = "model_error"
             error = str(exc)
@@ -1498,7 +1625,27 @@ class SessionRunner:
                        f"obs={counts['observations']} q={counts['questions']} "
                        f"experiments={counts['experiments']} artifacts={counts['artifacts']}"
                        + (f"; error={error}" if error else ""))
-            store.update_session(sid, ended_at=ended, status=state, summary=summary)
+            extra_fields = {}
+            if self.mode == "free":
+                end = state
+                if state == "finished":
+                    end = "finish" if response_kind == "tool_request" else response_kind
+                elif state == "token_budget" and response_kind == "truncated":
+                    end = "truncated"
+                elif state == "budget_exhausted":
+                    end = ("tool_limit" if self.tools.counters["tool_calls"] >= max_tool
+                           else "turn_limit" if model_calls >= max_turns else "step_budget")
+                config = util.loads(store.get_session(sid)["config_json"], {})
+                config["free_record"] = {
+                    "version": 1, "end": end, "actions": action_counts,
+                    "tool_errors": tool_errors, "model_calls": model_calls,
+                    "model_seconds": round(model_seconds, 3),
+                    "completion_tokens": completion_tokens,
+                    "completion_estimated": estimated_tokens,
+                }
+                extra_fields["config_json"] = util.dumps(config)
+            store.update_session(sid, ended_at=ended, status=state, summary=summary,
+                                 **extra_fields)
             self._export(state=state, extra={"budgets": self._budget_view(
                 model_calls, completion_tokens, self.tools.counters["tool_calls"]),
                 "last_tool": {"name": score_line.split(":")[0] if score_line else None}})

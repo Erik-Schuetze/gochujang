@@ -1,0 +1,211 @@
+"""Regression tests for free-mode observations. No live model or network."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import _bootstrap  # noqa: F401
+from helpers import REPO, make_paths
+
+from gochujang.backend import BackendError, MockBackend
+from gochujang.cli import _ctx, build_parser
+from gochujang.config import load
+from gochujang.db import Store
+from gochujang.loop import SessionRunner
+from gochujang.paths import Paths
+from gochujang.worlds import build_registry
+
+spec = importlib.util.spec_from_file_location("free_pilot", REPO / "scripts" / "free_pilot.py")
+pilot = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pilot)
+
+
+def tool(name, **args):
+    return {"name": name, "arguments": args}
+
+
+class FreeControlTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.paths = make_paths(self.root)
+        self.cfg = load(self.paths)
+        self.store = Store(self.paths)
+        self.addCleanup(self.store.close)
+        self.store.migrate()
+
+    def runner(self, script):
+        return SessionRunner(paths=self.paths, cfg=self.cfg, store=self.store,
+                             registry=build_registry(self.paths, self.cfg),
+                             backend=MockBackend(script), mode="free")
+
+    def chats(self, runner):
+        return [json.loads(row["detail_json"]) for row in self.store.all(
+            "SELECT detail_json FROM steps WHERE session_id=? AND phase='model' "
+            "AND kind='chat' ORDER BY n", (runner.session_id,))]
+
+    def test_no_call_is_not_one_outcome(self):
+        cases = [
+            ({"content": "hello"}, "text_stop", "finished", 1),
+            ({}, "empty_stop", "finished", 0),
+            ({"reasoning": "abc"}, "reasoning_only", "finished", 0),
+            ({"finish_reason": ""}, "unknown_end", "model_error", 0),
+            ({"finish_reason": "tool_calls"}, "missing_tool", "model_error", 0),
+            ({"finish_reason": "length", "reasoning": "abc",
+              "usage": {"completion_tokens": 4096}}, "truncated", "token_budget", 0),
+            ({"finish_reason": "length", "content": "half"}, "truncated", "token_budget", 0),
+        ]
+        for reply, label, state, text_turns in cases:
+            with self.subTest(label=label):
+                runner = self.runner([reply])
+                result = runner.run()
+                self.assertEqual(len(runner.backend.calls), 1)
+                self.assertEqual(result["state"], state)
+                self.assertEqual(result["text_only_turns"], text_turns)
+                chat, = self.chats(runner)
+                self.assertEqual(chat["response_kind"], label)
+                self.assertEqual(chat["request_max_tokens"], 4096)
+                self.assertEqual(chat["backend_finish_reason"], reply.get("finish_reason", "stop"))
+
+    def test_incomplete_stream_never_executes_a_partial_batch(self):
+        for reason in ("length", ""):
+            runner = self.runner([{"finish_reason": reason, "tool_calls": [
+                tool("fs_write", path="/partial", content="bad"), tool("finish")]}])
+            self.assertEqual(runner.run()["tool_calls"], 0)
+            self.assertFalse((self.paths.lab / "partial").exists())
+
+    def test_last_tokens_and_parallel_tool_cap(self):
+        self.cfg.data["budgets"].update(completion_tokens_hard=77, tool_calls_hard=1)
+        runner = self.runner([{"tool_calls": [tool("fs_list"), tool("finish")]}])
+        result = runner.run()
+        self.assertEqual(runner.backend.calls[0]["max_tokens"], 77)
+        self.assertEqual(result["state"], "budget_exhausted")
+        self.assertEqual(result["tool_calls"], 1)
+
+    def test_ctrl_c_is_terminal_before_a_second_session(self):
+        def interrupt(*args):
+            raise KeyboardInterrupt
+        runner = self.runner([interrupt])
+        with self.assertRaises(KeyboardInterrupt):
+            runner.run()
+        row = self.store.get_session(runner.session_id)
+        self.assertEqual(row["status"], "interrupted")
+        self.assertTrue(row["ended_at"])
+        self.assertEqual(self.store.mark_stale_sessions(), [])
+        self.assertEqual(self.store.recent_episodes(1)[0]["outcome"], "interrupted")
+
+    def test_repair_paths_do_not_reintroduce_the_research_prompt(self):
+        def malformed(*args):
+            raise BackendError("invalid JSON")
+        runner = self.runner([malformed, {"tool_calls": [
+            {"name": "fs_write", "arguments": "{"}]}, {"content": "Done."}])
+        self.assertEqual(runner.run()["state"], "finished")
+        calls = runner.backend.calls
+        self.assertEqual(len(calls), 3)
+        messages = calls[-1]["messages"][2:]
+        self.assertEqual(sum("valid JSON" in m["content"] for m in messages), 2)
+        for marker in ("checkpoint", "investigation", "/in/observations"):
+            self.assertNotIn(marker, json.dumps(messages))
+        self.assertTrue(all(c["tool_choice"] is None for c in calls))
+
+    def test_local_tools_and_optional_memory(self):
+        for profile in ("local", "local_memory"):
+            self.cfg.data["free"] = {"tools": profile, "header": "minimal"}
+            runner = self.runner([{"tool_calls": [tool("finish")]}])
+            row = self.store.get_session(runner.run()["session_id"])
+            call = runner.backend.calls[0]
+            self.assertEqual(call["messages"][1]["content"], "Session started.")
+            schemas = {s["function"]["name"]: s["function"] for s in call["tools"]}
+            self.assertEqual("remember" in schemas, profile == "local_memory")
+            self.assertEqual(schemas["finish"]["parameters"]["required"], [])
+            self.assertNotIn("web_fetch", schemas)
+            self.assertIn("error", runner.tools.dispatch("web_fetch", {}))
+            if profile == "local":
+                self.assertIn("error", runner.tools.dispatch("remember", {"text": "x"}))
+            context = json.loads(row["config_json"])["context"]
+            self.assertEqual(context["tool_profile"], profile)
+            self.assertEqual(len(context["schema_sha256"]), 64)
+
+    def test_sparse_root_survives_cli_setup_and_repair(self):
+        paths = Paths(self.root / "bare")
+        paths.config.mkdir(parents=True)
+        (paths.config / "gochujang.toml").write_text("[workspace]\nscaffold = false\n")
+        args = build_parser().parse_args(["--root", str(paths.root), "run", "--mode", "free"])
+        with patch.dict("os.environ", {"GOCHUJANG_ROOT": ""}):
+            self.paths, self.cfg = _ctx(args)
+        self.paths.ensure()
+        db = Store(self.paths)
+        self.addCleanup(db.close)
+        db.migrate()
+        self.store = db
+        runner = self.runner([{"content": "x"}])
+        runner.run()
+        runner.tools.repair_harness_lab_dirs()
+        self.assertEqual(runner.tools.dispatch("fs_list", {"path": "/"})["entries"], [])
+        self.paths.lab_notes.symlink_to(self.root)
+        runner.tools.repair_harness_lab_dirs()
+        self.assertFalse(self.paths.lab_notes.is_symlink())
+        result = runner.tools.dispatch("fs_write", {"path": "/experiments/a.py", "content": "x"})
+        self.assertTrue(result["artifact_auto_registered"])
+        self.paths.ensure()
+        self.assertEqual((self.paths.lab_experiments / "a.py").read_text(), "x")
+
+    def test_preserve_old_end_on_stale_row(self):
+        runner = self.runner([{}])
+        runner.run()
+        stamp = "2024-12-01T10:01:00+00:00"
+        self.store.update_session(runner.session_id, status="thinking", ended_at=stamp)
+        self.assertEqual(self.store.mark_stale_sessions(), [runner.session_id])
+        self.assertEqual(self.store.get_session(runner.session_id)["ended_at"], stamp)
+
+    def test_shuffled_blocks_and_isolation(self):
+        plan = pilot.schedule("framing", 2, 23, "high")
+        self.assertEqual(plan, pilot.schedule("framing", 2, 23, "high"))
+        for block in (1, 2):
+            cells = [(x["setting"], x["scaffold"]) for x in plan if x["block"] == block]
+            self.assertCountEqual(cells, [(s, d) for s in ("laboratory", "workspace")
+                                         for d in (True, False)])
+        for cell in pilot.schedule("effort", 1, 23, "high"):
+            target = self.root / str(cell["run"])
+            backend = MockBackend([{"tool_calls": [tool("fs_list", path="/")]},
+                                   {"tool_calls": [tool("fs_write", path="/x", content="x")]},
+                                   {"tool_calls": [tool("finish")]}])
+            row = pilot.run_one(target, cell, self.cfg, "POLICY MARKER", backend)
+            self.assertEqual(row["end"], "finish")
+            self.assertEqual(row["actions"], ["fs_list", "fs_write", "finish"])
+            self.assertNotIn("POLICY MARKER", json.dumps(row))
+            self.assertEqual(backend.calls[0]["effort"], cell["effort"])
+            messages = backend.calls[0]["messages"]
+            self.assertIn("POLICY MARKER", messages[0]["content"])
+            self.assertEqual(json.loads(messages[3]["content"])["entries"], [])
+            with self.assertRaises(FileExistsError):
+                pilot.run_one(target, cell, self.cfg, "policy", backend)
+        self.assertTrue(self.cfg.get("web.search_enabled"))
+        self.assertFalse((self.paths.lab / "x").exists())
+
+    def test_minimal_loop_retains_voluntary_recall_and_reports_the_window(self):
+        self.cfg.data["free"] = {"context": "minimal"}
+        prior = self.store.create_session(mode="open", trigger="test", config_json="{}",
+                                          model_meta_json="{}", budget_json="{}")
+        self.store.add_question(session_id=prior, text="hidden")
+        first = self.runner([{"tool_calls": [tool("wonder", text="visible"), tool("finish")]}])
+        first.run()
+        runner = self.runner([{"tool_calls": [tool("list_memories", kind="questions")]},
+                              {"content": "done"}])
+        runner.window_id, runner.window_index = "W-demo", 2
+        runner.run()
+        messages = runner.backend.calls[0]["messages"]
+        self.assertIn("Prohibited actions", messages[0]["content"])
+        self.assertEqual(messages[1]["content"], "Session started.")
+        self.assertNotIn("visible", str(messages[:2]))
+        self.assertEqual([q["text"] for q in json.loads(messages[3]["content"])["questions"]],
+                         ["visible"])
+        cfg = json.loads(self.store.get_session(runner.session_id)["config_json"])
+        self.assertEqual(cfg["context"]["window_index"], 2)
+        self.assertEqual(cfg["free_record"]["actions"], {"list_memories": 1})
+        self.assertEqual(cfg["free_record"]["end"], "text_stop")

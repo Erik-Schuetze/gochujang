@@ -28,6 +28,7 @@ def find_root(start: Path | None = None) -> Path:
 @dataclass(frozen=True)
 class Paths:
     root: Path
+    scaffold: bool = True
 
     @property
     def bin(self) -> Path: return self.root / "bin"
@@ -97,13 +98,16 @@ class Paths:
     def ensure(self) -> None:
         for d in (
             self.bin, self.src, self.config, self.governance, self.eval_dir, self.tests,
-            self.docs, self.deploy, self.data, self.lab, self.lab_notes, self.lab_in,
-            self.lab_out, self.lab_theories, self.lab_experiments, self.lab_artifacts,
-            self.lab_skills, self.lab_portfolio, self.state, self.logs,
+            self.docs, self.deploy, self.data, self.lab, self.state, self.logs,
             self.experiments_state, self.backups, self.artifact_store,
             self.locks, self.server_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)
+        if self.scaffold:
+            for d in (self.lab_notes, self.lab_in, self.lab_out, self.lab_theories,
+                      self.lab_experiments, self.lab_artifacts, self.lab_skills,
+                      self.lab_portfolio):
+                d.mkdir(parents=True, exist_ok=True)
         for directory in (self.state, self.artifact_store):
             try:
                 os.chmod(directory, 0o700)
