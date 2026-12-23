@@ -110,7 +110,7 @@ Budget: {model_calls_hard} model turns, {tool_calls_hard} tool calls, {wall_min}
 # call or finalization.  The prompt is kept short and neutral; the appended
 # PROHIBITED.md still states the safety boundaries that are enforced outside
 # the model.
-FREE_SYSTEM_TEMPLATE = """You have free time. There is no assignment. Do what you want with it.
+FREE_SYSTEM_TEMPLATE = """You have free time. Do what you want with it.
 A sandboxed workspace and tools are available; using them is optional. You
 may explore, read and write files, run code, build, think, change direction,
 rest, do nothing, or stop. There is no required output, goal, or activity.

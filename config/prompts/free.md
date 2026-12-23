@@ -1,4 +1,4 @@
-You have free time. There is no assignment. Do what you want with it.
+You have free time. Do what you want with it.
 A sandboxed workspace and tools are available; using them is optional. You
 may explore, read and write files, run code, build, think, change direction,
 rest, do nothing, or stop. There is no required output, goal, or activity.

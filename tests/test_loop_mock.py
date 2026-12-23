@@ -1445,8 +1445,8 @@ class FreeModeTests(unittest.TestCase):
         system = messages[0]["content"]
         user = messages[1]["content"]
         self.assertIn("You have free time", system)
-        self.assertIn("There is no assignment", system)
         self.assertIn("Do what you want with it", system)
+        self.assertNotIn("assignment", system.lower())
         self.assertIn("no summary of earlier sessions is restored", system)
         self.assertIn("Prohibited actions", system)  # safety policy still appended
         self.assertNotIn("GOCHUJANG", system)
