@@ -11,6 +11,20 @@ threads/graph tables, skill execution, independent evaluation, the scheduler,
 and the web dashboard are later milestones. The Observatory itself is a separate
 repository.
 
+## Free mode on a personal workstation
+
+Run when the machine is available. The optional minimal context removes the
+activity menu, time and budget cues while retaining the generic tools, safety
+policy and persistent workspace. Existing files are left in place.
+
+```sh
+./bin/gochujang run --loop --mode free --free-context minimal
+```
+
+[Research, recommended setup and experiments](docs/FREE_MODE_RESEARCH.md)
+covers the incident reports, environmental cues, voluntary memory, session
+endings, two optional offline comparisons and the matching Observatory changes.
+
 ## What is here
 
 | Path | Purpose |
@@ -100,8 +114,9 @@ python3 -I -m unittest discover -s tests -v
   ends the session. Recent observations are written to
   `/in/observations.json` so analysis does not require transcribing a table
   into a large tool argument. `--mode free` is the deliberate exception: no
-  tool is forced and a reply without a tool call ends the session normally.
-- **Free mode is a separate minimal context.** `--mode free` uses a short
+  tool is forced. A completed reply without a tool call ends the session normally.
+  A length cutoff or incomplete stream is recorded separately.
+- **Free mode is a separate context.** Standard `--mode free` uses a short
   neutral prompt (`config/prompts/free.md`), offers only generic tools (files,
   code, web, discover, finish) plus optional neutral `remember`,
   `list_memories`, `edit_memory`, `forget_memory`, and `wonder` helpers,
