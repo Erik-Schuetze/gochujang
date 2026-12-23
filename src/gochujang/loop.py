@@ -603,7 +603,7 @@ def record_free_session(store, paths, session_id: str, state: str, *,
 class SessionRunner:
     def __init__(self, *, paths, cfg, store, backend, registry, mode: str = "open",
                  trigger: str = "manual", window_id: str | None = None,
-                 window_index: int | None = None):
+                 window_index: int | None = None, habitat: str | None = None):
         self.paths = paths
         self.cfg = cfg
         self.store = store
@@ -614,12 +614,19 @@ class SessionRunner:
         self.window_id = window_id
         self.window_index = window_index
         self.allowed_tools = None
+        self.habitat = habitat
+        self.environment = None
+        if habitat and mode != "free":
+            raise ValueError("habitats require free mode")
         if mode == "free":
             self.free_profile = cfg.get("free.tools", "generic")
             self.free_context = cfg.get("free.context", "standard")
             if self.free_context not in ("standard", "minimal"):
                 raise ValueError("free.context must be standard or minimal")
             self.free_header = cfg.get("free.header", self.free_context)
+            if habitat:
+                self.free_profile = "local"
+                self.free_context = self.free_header = "minimal"
             if self.free_profile not in FREE_PROFILES:
                 raise ValueError("free.tools must be generic, local or local_memory")
             if self.free_header not in ("standard", "minimal"):
@@ -681,6 +688,7 @@ class SessionRunner:
                     "header": self.free_header,
                     "window_id": self.window_id, "window_index": self.window_index,
                     "scaffold": self.paths.scaffold,
+                    "habitat": self.habitat,
                     "schema_sha256": util.sha256_text(util.dumps(self._schemas())),
                     "effort": self.cfg.get("server.reasoning_effort", "high"),
                     "synthetic_visible": self._include_synthetic,
@@ -1170,6 +1178,9 @@ class SessionRunner:
     def run(self) -> dict[str, Any]:
         self.paths.ensure()
         with session_lock(self.paths):
+            if self.habitat:
+                from .habitat import prepare
+                self.paths, self.environment = prepare(self.paths, self.habitat)
             return self._run_locked()
 
     def _run_locked(self) -> dict[str, Any]:
@@ -1528,6 +1539,9 @@ class SessionRunner:
                         name = tc.name if tc.name in self.allowed_tools else "other"
                         action_counts[name] = action_counts.get(name, 0) + 1
                         tool_errors += int(bool(tool_failed))
+                        if self.environment and not tool_failed:
+                            from .habitat import observe
+                            observe(self.environment, name, tool_result)
                     step_n = store.next_step(sid, "action", tc.name, "completed", {
                         "tool_failed": bool(tool_failed),
                         "args": util.truncate(util.dumps(tc.parsed), 4000),
@@ -1643,6 +1657,8 @@ class SessionRunner:
                     "completion_tokens": completion_tokens,
                     "completion_estimated": estimated_tokens,
                 }
+                if self.environment:
+                    config["free_record"]["habitat"] = self.environment
                 extra_fields["config_json"] = util.dumps(config)
             store.update_session(sid, ended_at=ended, status=state, summary=summary,
                                  **extra_fields)

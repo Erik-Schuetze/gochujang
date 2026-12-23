@@ -49,6 +49,32 @@ class FreeControlTests(unittest.TestCase):
             "SELECT detail_json FROM steps WHERE session_id=? AND phase='model' "
             "AND kind='chat' ORDER BY n", (runner.session_id,))]
 
+    def extension(self, script, **options):
+        runner = SessionRunner(paths=self.paths, cfg=self.cfg, store=self.store,
+                               registry=build_registry(self.paths, self.cfg),
+                               backend=MockBackend(script), mode="free", **options)
+        runner.run()
+        return runner, json.loads(self.store.get_session(runner.session_id)["config_json"])["free_record"]
+
+    def test_habitat_isolation_and_persistence(self):
+        empty, _ = self.extension([{"content": "ok"}], habitat="empty")
+        shelf, rec = self.extension([{"tool_calls": [
+            tool("fs_list"), tool("fs_read", path="/shelf/quay.txt"), tool("finish")]}],
+            habitat="shelf")
+        self.assertEqual(empty._messages(), shelf._messages())
+        self.assertEqual(empty._schemas(), shelf._schemas())
+        self.assertEqual(rec["habitat"]["seed_reads"], 1)
+        self.assertTrue(rec["habitat"]["listed"])
+        self.assertFalse((empty.paths.lab / "shelf").exists())
+        self.assertFalse((self.paths.lab / "shelf").exists())
+        (shelf.paths.lab / "shelf/quay.txt").unlink()
+        later, rec = self.extension([{"content": "fine"}], habitat="shelf")
+        self.assertFalse(rec["habitat"]["first_session"])
+        self.assertFalse((later.paths.lab / "shelf/quay.txt").exists())
+        field, _ = self.extension([{"content": "ok"}], habitat="field")
+        self.assertEqual(field._schemas(), empty._schemas())
+        compile((field.paths.lab / "field.py").read_text(), "field.py", "exec")
+
     def test_no_call_is_not_one_outcome(self):
         cases = [
             ({"content": "hello"}, "text_stop", "finished", 1),

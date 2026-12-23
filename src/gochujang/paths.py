@@ -29,6 +29,7 @@ def find_root(start: Path | None = None) -> Path:
 class Paths:
     root: Path
     scaffold: bool = True
+    workspace: Path | None = None
 
     @property
     def bin(self) -> Path: return self.root / "bin"
@@ -49,7 +50,7 @@ class Paths:
     @property
     def data(self) -> Path: return self.root / "data"
     @property
-    def lab(self) -> Path: return self.root / "lab"
+    def lab(self) -> Path: return self.workspace or self.root / "lab"
     @property
     def lab_notes(self) -> Path: return self.lab / "notes"
     @property

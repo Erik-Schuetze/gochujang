@@ -90,7 +90,7 @@ The project's [earlier paper review](PAPER_REVIEW.md) covers a stricter [definit
 
 ## What I would change next
 
-These are proposed experiments. Only the minimal loop, the two small comparison designs and the recording changes below are implemented on this branch.
+The sections below set out the experimental rationale. See the [operator guide](FREE_EXTENSIONS.md) for what is available on this branch and how to run it.
 
 ### 1. Give the empty machine one other thing to encounter
 

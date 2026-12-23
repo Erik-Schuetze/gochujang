@@ -171,6 +171,10 @@ def cmd_resume(args) -> int:
 
 
 def cmd_run(args) -> int:
+    if getattr(args, "habitat", None):
+        if args.mode != "free" or args.free_context == "standard" or args.mock:
+            raise ValueError("--habitat requires non-mock free mode and minimal framing")
+        args.free_context = "minimal"
     if getattr(args, "free_context", None) and args.mode != "free":
         raise ValueError("--free-context requires --mode free")
     paths, cfg = _ctx(args)
@@ -242,6 +246,7 @@ def cmd_run(args) -> int:
             runner = SessionRunner(paths=paths, cfg=cfg, store=store,
                                    backend=backend, registry=registry,
                                    mode=args.mode, trigger=trigger,
+                                   habitat=getattr(args, "habitat", None),
                                    window_id=window_id, window_index=session)
             result = runner.run()
             _print_json(result)
@@ -641,6 +646,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "free (minimal prompt, generic tools, no restored brief; "
                          "stop by replying without a tool call)")
     sp.add_argument("--attach", action="store_true", help="use an already-running server")
+    sp.add_argument("--habitat", choices=["empty", "shelf", "field"],
+                    help="separate persistent workspace, minimal framing and local tools")
     sp.add_argument("--free-context", choices=["standard", "minimal"],
                     help="free mode only: minimal omits the activity list, clock, "
                          "model and budget reminders, with no new topic directories")
