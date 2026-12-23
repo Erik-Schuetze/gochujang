@@ -171,6 +171,8 @@ def cmd_resume(args) -> int:
 
 
 def cmd_run(args) -> int:
+    if getattr(args, "history", False) and (args.mode != "free" or args.mock):
+        raise ValueError("--history requires non-mock free mode")
     if getattr(args, "habitat", None):
         if args.mode != "free" or args.free_context == "standard" or args.mock:
             raise ValueError("--habitat requires non-mock free mode and minimal framing")
@@ -246,6 +248,7 @@ def cmd_run(args) -> int:
             runner = SessionRunner(paths=paths, cfg=cfg, store=store,
                                    backend=backend, registry=registry,
                                    mode=args.mode, trigger=trigger,
+                                   history=getattr(args, "history", False),
                                    habitat=getattr(args, "habitat", None),
                                    window_id=window_id, window_index=session)
             result = runner.run()
@@ -646,6 +649,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "free (minimal prompt, generic tools, no restored brief; "
                          "stop by replying without a tool call)")
     sp.add_argument("--attach", action="store_true", help="use an already-running server")
+    sp.add_argument("--history", action="store_true",
+                    help="observe file reuse privately, without restoring model context")
     sp.add_argument("--habitat", choices=["empty", "shelf", "field"],
                     help="separate persistent workspace, minimal framing and local tools")
     sp.add_argument("--free-context", choices=["standard", "minimal"],

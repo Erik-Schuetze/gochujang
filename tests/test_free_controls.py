@@ -75,6 +75,36 @@ class FreeControlTests(unittest.TestCase):
         self.assertEqual(field._schemas(), empty._schemas())
         compile((field.paths.lab / "field.py").read_text(), "field.py", "exec")
 
+    def test_history_checks_content_and_order(self):
+        opts = {"habitat": "empty", "history": True}
+        first, rec = self.extension([{"tool_calls": [
+            tool("fs_write", path="/piece", content="one"), tool("finish")]}], **opts)
+        self.assertEqual(rec["history"]["created"], 1)
+        second, rec = self.extension([{"tool_calls": [
+            tool("fs_list"), tool("fs_read", path="/piece"),
+            tool("fs_write", path="/piece", content="two"), tool("finish")]}], **opts)
+        h = rec["history"]
+        self.assertEqual((h["listed"], h["encountered"], h["revised"]), (1, 1, 1))
+        self.assertEqual(h["links"][0]["previous"], first.session_id)
+        self.assertNotIn("piece", json.dumps(h))
+        self.assertNotIn("piece", (second.paths.lab.parent / "continuity.json").read_text())
+        self.assertEqual(first._messages(), second._messages())
+        (second.paths.lab / "piece").write_text("outside change")
+        _, rec = self.extension([{"tool_calls": [
+            tool("fs_read", path="/piece"), tool("finish")]}], **opts)
+        self.assertIsNone(rec["history"]["links"][0]["previous"])
+        _, rec = self.extension([{"tool_calls": [
+            tool("fs_write", path="/piece", content="three"),
+            tool("fs_read", path="/piece"), tool("finish")]}], **opts)
+        self.assertEqual(rec["history"]["encountered"], 0)
+
+    def test_incomplete_history_is_not_a_deletion(self):
+        (self.paths.lab / "piece").write_text("hello")
+        (self.paths.lab / "link").symlink_to(self.paths.db)
+        with patch("gochujang.continuity.MAX_ONE", 1):
+            _, rec = self.extension([{"content": "ok"}], history=True)
+        self.assertEqual(rec["history"], {"complete": False})
+
     def test_no_call_is_not_one_outcome(self):
         cases = [
             ({"content": "hello"}, "text_stop", "finished", 1),

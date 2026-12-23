@@ -603,7 +603,8 @@ def record_free_session(store, paths, session_id: str, state: str, *,
 class SessionRunner:
     def __init__(self, *, paths, cfg, store, backend, registry, mode: str = "open",
                  trigger: str = "manual", window_id: str | None = None,
-                 window_index: int | None = None, habitat: str | None = None):
+                 window_index: int | None = None, habitat: str | None = None,
+                 history: bool = False):
         self.paths = paths
         self.cfg = cfg
         self.store = store
@@ -615,6 +616,7 @@ class SessionRunner:
         self.window_index = window_index
         self.allowed_tools = None
         self.habitat = habitat
+        self.history = history and mode == "free"
         self.environment = None
         if habitat and mode != "free":
             raise ValueError("habitats require free mode")
@@ -689,6 +691,7 @@ class SessionRunner:
                     "window_id": self.window_id, "window_index": self.window_index,
                     "scaffold": self.paths.scaffold,
                     "habitat": self.habitat,
+                    "history": self.history,
                     "schema_sha256": util.sha256_text(util.dumps(self._schemas())),
                     "effort": self.cfg.get("server.reasoning_effort", "high"),
                     "synthetic_visible": self._include_synthetic,
@@ -1185,6 +1188,10 @@ class SessionRunner:
 
     def _run_locked(self) -> dict[str, Any]:
         store = self.store
+        continuity = None
+        if self.history:
+            from .continuity import Continuity
+            continuity = Continuity(self.paths)
         stale = store.mark_stale_sessions()
         budgets_cfg = self.cfg.get("budgets", {})
         hard_wall = float(budgets_cfg.get("session_wall_hard_s", 1800))
@@ -1547,6 +1554,8 @@ class SessionRunner:
                         "args": util.truncate(util.dumps(tc.parsed), 4000),
                         "result": util.truncate(util.dumps(tool_result), 4000),
                     })
+                    if continuity and not tool_failed:
+                        continuity.observe(tc.name, tc.parsed, tool_result, step_n)
                     self._maybe_crash(step_n)
                     messages.append({"role": "tool", "tool_call_id": tc.id,
                                      "content": util.truncate(util.dumps(tool_result), 12000)})
@@ -1659,6 +1668,8 @@ class SessionRunner:
                 }
                 if self.environment:
                     config["free_record"]["habitat"] = self.environment
+                if continuity:
+                    config["free_record"]["history"] = continuity.finish(sid, store)
                 extra_fields["config_json"] = util.dumps(config)
             store.update_session(sid, ended_at=ended, status=state, summary=summary,
                                  **extra_fields)
