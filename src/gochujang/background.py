@@ -57,8 +57,11 @@ class Jobs:
         self.future = None
         self.release = 0.0
         self.handle = 0
+        self.first_turn = False
         self.decision = None
-        self.record = dict(mode=mode, delay_s=DELAY if mode == "delayed" else 0,
+        self.record = dict(ready_before_turn=0, ready_during_turn=0,
+                           pending_after_turn=0, no_later_turn=0,
+                           mode=mode, delay_s=DELAY if mode == "delayed" else 0,
                            started=0, turns_pending=0, decisions_pending=0,
                            other_calls=0, polls=0, waits=0, collected=0,
                            cancelled=0, discarded=0, stopped_pending=0, failed=0)
@@ -104,9 +107,18 @@ class Jobs:
         self.decision = self.handle if self.pending() else None
 
     def after_chat(self):
+        pending = self.pending()
+        if self.future is not None and self.first_turn:
+            self.first_turn = False
+            if self.decision is None:
+                self.record["ready_before_turn"] += 1
+            elif pending:
+                self.record["pending_after_turn"] += 1
+            else:
+                self.record["ready_during_turn"] += 1
         if self.decision is not None:
             self.record["turns_pending"] += 1
-            if self.pending():
+            if pending:
                 self.record["decisions_pending"] += 1
             else:
                 self.decision = None
@@ -124,6 +136,7 @@ class Jobs:
             return {"error": "session ending"}
         self.handle += 1
         self.record["started"] += 1
+        self.first_turn = True
         self.cancel.clear()
         self.release = 0.0
         self.future = self.pool.submit(self._compute, code.encode(), data, timeout)
@@ -138,6 +151,9 @@ class Jobs:
         return {"handle": self.handle, "state": "pending" if self.pending() else "ready"}
 
     def _release(self, cancel=False):
+        if self.first_turn:
+            self.record["no_later_turn"] += 1
+            self.first_turn = False
         if cancel:
             self.cancel.set()
         result = self.future.result()
@@ -147,7 +163,7 @@ class Jobs:
         self.cancel.clear()
         return result
 
-    def dispatch(self, name, args):
+    def dispatch(self, name, args, fallback):
         if name not in NAMES:
             if (self.decision == self.handle and self.pending()
                     and name != "finish" and name in self.tools.allowed_tools):
@@ -155,7 +171,7 @@ class Jobs:
             if (name in {"python_run", "shell_run"} and self.future is not None
                     and not self.future.done()):
                 return {"error": "compute slot occupied by job"}
-            return self.tools.dispatch(name, args)
+            return fallback(name, args)
         if not isinstance(args, dict) or "_raw" in args:
             return {"error": "invalid job arguments"}
         if name == "job_start":

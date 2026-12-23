@@ -30,7 +30,7 @@ def _ctx(args):
         cfg.data.setdefault("free", {})["context"] = args.free_context
     minimal = (cfg.get("free.context") == "minimal"
                and getattr(args, "mode", "free") == "free")
-    if cfg.get("workspace.scaffold", not minimal) is False:
+    if getattr(args, "habitat", None) or cfg.get("workspace.scaffold", not minimal) is False:
         paths = replace(paths, scaffold=False)
     if getattr(args, "max_turns", None):
         cfg.data.setdefault("session", {})["max_model_turns"] = int(args.max_turns)
@@ -170,11 +170,20 @@ def cmd_resume(args) -> int:
     return 0
 
 
+def cmd_free_report(args) -> int:
+    from .free_report import report
+    paths = get_paths(getattr(args, "root", None))
+    _print_json(report(paths.db, by_window=args.by_window))
+    return 0
+
+
 def cmd_run(args) -> int:
     if getattr(args, "background", None) and (args.mode != "free" or args.mock):
         raise ValueError("--background requires non-mock free mode")
     if getattr(args, "history", False) and (args.mode != "free" or args.mock):
         raise ValueError("--history requires non-mock free mode")
+    if getattr(args, "social", None):
+        args.habitat = args.habitat or "empty"
     if getattr(args, "habitat", None):
         if args.mode != "free" or args.free_context == "standard" or args.mock:
             raise ValueError("--habitat requires non-mock free mode and minimal framing")
@@ -251,6 +260,7 @@ def cmd_run(args) -> int:
                                    backend=backend, registry=registry,
                                    mode=args.mode, trigger=trigger,
                                    background=getattr(args, "background", None),
+                                   social=getattr(args, "social", None),
                                    history=getattr(args, "history", False),
                                    habitat=getattr(args, "habitat", None),
                                    window_id=window_id, window_index=session)
@@ -652,6 +662,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "free (minimal prompt, generic tools, no restored brief; "
                          "stop by replying without a tool call)")
     sp.add_argument("--attach", action="store_true", help="use an already-running server")
+    sp.add_argument("--social", choices=["private", "shared", "replay"],
+                    help="alternate two isolated histories on one server with a local text board")
     sp.add_argument("--background", choices=["live", "immediate", "delayed"],
                     nargs="?", const="live",
                     help="optional isolated job tools or matched result-release controls")
@@ -727,6 +739,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--limit", type=int, default=None,
                     help="max sessions to title in this run")
     sp.set_defaults(func=cmd_titles)
+
+    sp = sub.add_parser("free-report", help="read-only counts by free-mode condition")
+    sp.add_argument("--by-window", action="store_true", help="split by run invocation")
+    sp.set_defaults(func=cmd_free_report)
 
     sp = sub.add_parser("config", help="print effective configuration")
     sp.set_defaults(func=cmd_config)

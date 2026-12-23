@@ -97,12 +97,12 @@ if sys.argv[1:] == ["--save"]:
 MATERIALS = {"empty": {}, "shelf": SHELF, "field": FIELD}
 
 
-def prepare(paths, kind: str):
+def prepare(paths, kind: str, *, board=None):
     """Call under the normal session lock. Only the lab subdirectory is mounted."""
     initial = MATERIALS[kind]
-    parent = paths.state / "habitats"
+    parent = board.home if board else paths.state / "habitats"
     parent.mkdir(mode=0o700, exist_ok=True)
-    home = parent / kind
+    home = parent / (board.seat if board else kind)
     manifest = {"kind": kind, "version": 1, "initial_files": len(initial),
                 "sha256": util.sha256_text(util.dumps(initial))}
     fresh = not os.path.lexists(home)

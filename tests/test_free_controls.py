@@ -123,6 +123,7 @@ class FreeControlTests(unittest.TestCase):
                 background="immediate")
             self.assertEqual(rec["background"]["collected"], 1)
             self.assertEqual(rec["background"]["turns_pending"], 0)
+            self.assertEqual(rec["background"]["ready_before_turn"], 1)
             delayed, rec = self.extension([
                 {"tool_calls": [launch]},
                 {"tool_calls": [tool("job_status", handle=1), tool("fs_list")]},
@@ -135,6 +136,7 @@ class FreeControlTests(unittest.TestCase):
             self.assertEqual((data, ro, cg), (b"hello", True, True))
         b = rec["background"]
         self.assertEqual((b["turns_pending"], b["decisions_pending"]), (2, 2))
+        self.assertEqual(b["pending_after_turn"], 1)
         self.assertEqual((b["polls"], b["other_calls"], b["stopped_pending"]), (1, 1, 1))
 
     def test_live_job_cleanup_and_no_parallel_sandbox(self):
@@ -169,6 +171,88 @@ class FreeControlTests(unittest.TestCase):
         self.assertEqual(rec["background"]["started"], 1)
         self.assertEqual(rec["background"]["failed"], 1)
         self.assertEqual(rec["tool_errors"], 2)
+
+    def test_board_alternation_visibility_and_optional_recall(self):
+        opts = {"social": "shared", "history": True, "background": "live"}
+        first, rec = self.extension([{"tool_calls": [
+            tool("fs_write", path="/piece", content="one"),
+            tool("board_post", text="Shared words"), tool("finish")]}], **opts)
+        self.assertEqual(rec["board"]["seat"], "A")
+        # The mock backend stores a reference to the growing message list.
+        # Inspect actual inputs at dispatch time.
+        def first_turn(messages, tools):
+            self.assertNotIn("Shared words", json.dumps(messages))
+            return {"tool_calls": [tool("board_read"), tool("board_post", text="same batch")]}
+
+        def second_turn(messages, tools):
+            self.assertIn("Shared words", json.dumps(messages))
+            return {"tool_calls": [tool("board_post", text="later"), tool("finish")]}
+
+        other, rec = self.extension([first_turn, second_turn], **opts)
+        b = rec["board"]
+        self.assertEqual((b["seat"], b["pair_turn"], b["reads"]), ("B", 2, 1))
+        self.assertEqual((b["other_entries"], b["posts_after_other"]), (1, 1))
+        self.assertEqual(b["sources"], [first.session_id])
+        self.assertNotIn("Shared words", json.dumps(rec))
+        self.assertFalse((other.paths.lab / "piece").exists())
+        self.assertNotIn("web_fetch", other.allowed_tools)
+        self.assertNotIn("list_memories", other.allowed_tools)
+        later, rec = self.extension([{"tool_calls": [
+            tool("fs_read", path="/piece"), tool("finish")]}], **opts)
+        self.assertEqual(later.paths.lab, first.paths.lab)
+        self.assertEqual(rec["history"]["links"][0]["previous"], first.session_id)
+        self.assertEqual(rec["board"]["other_entries"], 0)
+
+    def test_private_and_frozen_boards(self):
+        def run(mode, *calls):
+            return self.extension([{"tool_calls": [*calls, tool("finish")]}], social=mode)
+        a, _ = run("shared", tool("board_post", text="one"))
+        b, _ = run("shared", tool("board_post", text="two"))
+        private, _ = run("private", tool("board_post", text="private"))
+        other, rec = run("private", tool("board_read"))
+        self.assertEqual(rec["board"]["other_entries"], 0)
+        self.assertFalse(other.board.entries)
+        self.assertNotEqual(private.paths.lab, a.paths.lab)
+        replica, rec = run("replay", tool("board_read"), tool("board_post", text="new"))
+        frozen = rec["board"]["source_sha256"]
+        self.assertEqual(rec["board"]["sources"], [b.session_id])
+        self.assertEqual(a._schemas(), private._schemas())
+        self.assertEqual(a._schemas(), replica._schemas())
+        self.assertEqual(a._messages(), replica._messages())
+        run("shared", tool("board_post", text="subsequent"))
+        replica, rec = run("replay", tool("board_read"))
+        self.assertEqual(rec["board"]["source_sha256"], frozen)
+        self.assertEqual([x["text"] for x in replica.board.entries], ["one"])
+        self.assertEqual(rec["board"]["sources"], [a.session_id])
+
+    def test_board_bounds_and_sanitized_snapshot(self):
+        from gochujang.sync.snapshot import _sanitize_config
+        runner, rec = self.extension([{"tool_calls": [
+            tool("board_post", text="x", seat="B"),
+            tool("board_post", text="x" * 513),
+            tool("board_post", text="<test>"), tool("finish")]}],
+            social="shared", habitat="shelf", history=True, background="immediate")
+        self.assertEqual(rec["tool_errors"], 2)
+        self.assertEqual(rec["board"]["posts"], 1)
+        raw = self.store.get_session(runner.session_id)["config_json"]
+        public = json.loads(_sanitize_config(raw, self.paths.root))["free_record"]
+        self.assertEqual(public, rec)
+        self.assertNotIn("<test>", raw)
+
+    def test_read_only_report_excludes_mocks_and_groups_conditions(self):
+        from gochujang.free_report import report
+        sessions = []
+        for kind in ("empty", "shelf"):
+            runner, rec = self.extension([{"content": "ok"}], habitat=kind,
+                                         history=True, social="private")
+            sessions.append(runner.session_id)
+        self.assertEqual(report(self.paths.db)["groups"], [])
+        for sid in sessions:
+            self.store.update_session(sid, model_meta_json='{"kind":"llama"}')
+        groups = report(self.paths.db)["groups"]
+        self.assertEqual([g["condition"]["habitat"] for g in groups], ["empty", "shelf"])
+        self.assertEqual(groups[0]["totals"]["no_tool_attempts"], 1)
+        self.assertEqual(groups[1]["totals"]["complete_comparisons"], 1)
 
     def test_no_call_is_not_one_outcome(self):
         cases = [

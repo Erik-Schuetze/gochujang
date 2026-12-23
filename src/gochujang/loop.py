@@ -604,7 +604,8 @@ class SessionRunner:
     def __init__(self, *, paths, cfg, store, backend, registry, mode: str = "open",
                  trigger: str = "manual", window_id: str | None = None,
                  window_index: int | None = None, habitat: str | None = None,
-                 history: bool = False, background: str | None = None):
+                 history: bool = False, background: str | None = None,
+                 social: str | None = None):
         self.paths = paths
         self.cfg = cfg
         self.store = store
@@ -615,6 +616,10 @@ class SessionRunner:
         self.window_id = window_id
         self.window_index = window_index
         self.allowed_tools = None
+        self.social = social
+        self.board = None
+        if social:
+            habitat = habitat or "empty"
         self.habitat = habitat
         self.history = history and mode == "free"
         self.background = background if mode == "free" else None
@@ -640,6 +645,11 @@ class SessionRunner:
                 if self.background not in MODES:
                     raise ValueError("invalid background mode")
                 self.allowed_tools = self.allowed_tools | NAMES
+            if self.social:
+                from .social import MODES as board_modes, NAMES as board_names
+                if self.social not in board_modes:
+                    raise ValueError("invalid social mode")
+                self.allowed_tools = self.allowed_tools | board_names
         self.session_id: str | None = None
         self.tools: SessionTools | None = None
         self.noise_salt: str | None = None
@@ -699,6 +709,7 @@ class SessionRunner:
                     "habitat": self.habitat,
                     "history": self.history,
                     "background": self.background,
+                    **(self.board.context if self.board else {}),
                     "schema_sha256": util.sha256_text(util.dumps(self._schemas())),
                     "effort": self.cfg.get("server.reasoning_effort", "high"),
                     "synthetic_visible": self._include_synthetic,
@@ -1131,6 +1142,9 @@ class SessionRunner:
         if self.background:
             from .background import schemas as job_schemas
             schemas.extend(job_schemas())
+        if self.social:
+            from .social import schemas as board_schemas
+            schemas.extend(board_schemas())
         if self.mode == "free" and (self.free_context == "minimal"
                                     or self.free_profile != "generic"):
             for schema in schemas:
@@ -1193,8 +1207,17 @@ class SessionRunner:
         with session_lock(self.paths):
             if self.habitat:
                 from .habitat import prepare
-                self.paths, self.environment = prepare(self.paths, self.habitat)
+                if self.social:
+                    from .social import Board
+                    self.board = Board(self.paths, self.store, self.habitat, self.social)
+                self.paths, self.environment = prepare(
+                    self.paths, self.habitat, board=self.board)
             return self._run_locked()
+
+    def _dispatch(self, name, args):
+        if self.board and name in ("board_read", "board_post"):
+            return self.board.dispatch(name, args, self.session_id)
+        return self.tools.dispatch(name, args)
 
     def _run_locked(self) -> dict[str, Any]:
         store = self.store
@@ -1387,6 +1410,9 @@ class SessionRunner:
                         if str(schema.get("function", {}).get("name", ""))
                         == wanted]
                 try:
+                    if self.board:
+                        # Calls in a batch were chosen before any of its results.
+                        self.board.in_context = bool(self.board.seen)
                     if jobs:
                         jobs.before_chat()
                     result = self.backend.chat(messages, turn_schemas,
@@ -1551,8 +1577,10 @@ class SessionRunner:
                             tool_result = {"error": refusal}
                         else:
                             self.tools.counters["tool_calls"] += 1
-                            dispatch = jobs.dispatch if jobs else self.tools.dispatch
-                            tool_result = dispatch(tc.name, tc.parsed)
+                            if jobs:
+                                tool_result = jobs.dispatch(tc.name, tc.parsed, self._dispatch)
+                            else:
+                                tool_result = self._dispatch(tc.name, tc.parsed)
                             self._account_web_result(tc.name, tc.parsed, tool_result)
                     if self.mode == "free" and (self.free_context == "minimal"
                                                 or self.free_profile != "generic"):
@@ -1696,6 +1724,8 @@ class SessionRunner:
                     config["free_record"]["history"] = continuity.finish(sid, store)
                 if jobs:
                     config["free_record"]["background"] = jobs.record
+                if self.board:
+                    config["free_record"]["board"] = self.board.record
                 extra_fields["config_json"] = util.dumps(config)
             store.update_session(sid, ended_at=ended, status=state, summary=summary,
                                  **extra_fields)
