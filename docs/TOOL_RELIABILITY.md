@@ -21,7 +21,7 @@ Fixes applied (not yet re-measured in a clean run):
    in 15 completion tokens.
 2. The fallback episode preserves the model's last few content/reasoning
    excerpts and now skips `chat_error` rows when selecting them.
-3. The harness writes `/lab/in/observations.json` (non-held-out, non-mock rows)
+3. The harness writes `/in/observations.json` (non-held-out, non-mock rows)
    at session start, so the model does not need to transcribe a data table into
    a tool argument.
 4. The repair prompt, parse-error result and `_raw` rejection now name that file,

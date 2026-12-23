@@ -255,9 +255,9 @@ class SandboxTests(unittest.TestCase):
         host.write_text("HOST-SECRET")
         script = (
             "import os\n"
-            "try: os.unlink('/lab/captured.txt')\n"
+            "try: os.unlink('/captured.txt')\n"
             "except OSError: pass\n"
-            "os.symlink('/proc/self/environ', '/lab/captured.txt')\n"
+            "os.symlink('/proc/self/environ', '/captured.txt')\n"
             "print('child-output')\n")
         with mock.patch.dict(os.environ, {"GOCHUJANG_SECRET_SENTINEL": "do-not-leak"}):
             started = time.monotonic()
@@ -275,9 +275,9 @@ class SandboxTests(unittest.TestCase):
         out_path = self.paths.lab / "captured.txt"
         script = (
             "import os\n"
-            "try: os.unlink('/lab/captured.txt')\n"
+            "try: os.unlink('/captured.txt')\n"
             "except OSError: pass\n"
-            "os.mkfifo('/lab/captured.txt')\n"
+            "os.mkfifo('/captured.txt')\n"
             "print('child-output')\n")
         started = time.monotonic()
         result = sandbox.run(
@@ -295,18 +295,18 @@ class SandboxTests(unittest.TestCase):
         script = exp / "run.py"
         script.write_text(
             "import json\n"
-            "data = open('/lab/input/data.txt').read()\n"
+            "data = open('/input/data.txt').read()\n"
             "try:\n"
-            "    open('/lab/input/escape.txt','w').write('x')\n"
+            "    open('/input/escape.txt','w').write('x')\n"
             "    ro = False\n"
             "except OSError:\n"
             "    ro = True\n"
             "json.dump({'data': data, 'input_readonly': ro}, open('result.json','w'))\n"
             "print('done')\n"
         )
-        result = sandbox.run([PY, "-I", "/lab/run.py"],
+        result = sandbox.run([PY, "-I", "/run.py"],
                              lab=exp, cfg=self.cfg, timeout_s=20,
-                             extra_ro_binds=[(lab, "/lab/input")])
+                             extra_ro_binds=[(lab, "/input")])
         self.assertEqual(result.exit_code, 0, result.stderr)
         payload = (exp / "result.json").read_text()
         self.assertIn("hello-lab", payload)
@@ -475,7 +475,7 @@ class SandboxTests(unittest.TestCase):
     def test_disk_growth_budget_is_enforced(self):
         cfg = dict(self.cfg, dir_mib=1)
         script = (
-            "open('/lab/grow.bin', 'wb').write(b'x' * (2 * 1024 * 1024))\n"
+            "open('/grow.bin', 'wb').write(b'x' * (2 * 1024 * 1024))\n"
             "import time; time.sleep(5)\n"
         )
         result = sandbox.run([PY, "-I", "-c", script], lab=self.paths.lab,
@@ -487,7 +487,7 @@ class SandboxTests(unittest.TestCase):
         # The writer exits between 0.5 s samples; only the post-exit check can
         # see the overshoot.  Outputs must be left in place (never deleted).
         cfg = dict(self.cfg, dir_mib=1)
-        script = "open('/lab/quick.bin', 'wb').write(b'x' * (2 * 1024 * 1024))"
+        script = "open('/quick.bin', 'wb').write(b'x' * (2 * 1024 * 1024))"
         result = sandbox.run([PY, "-I", "-c", script], lab=self.paths.lab,
                              cfg=cfg, timeout_s=15)
         self.assertEqual(result.limit_hit, "disk", result)
@@ -502,7 +502,7 @@ class SandboxTests(unittest.TestCase):
         script = (
             "import time\n"
             "for i in range(500):\n"
-            "    open(f'/lab/empty{i}', 'w').close()\n"
+            "    open(f'/empty{i}', 'w').close()\n"
             "    time.sleep(0.01)\n"
         )
         result = sandbox.run([PY, "-I", "-c", script], lab=self.paths.lab,
@@ -518,7 +518,7 @@ class SandboxTests(unittest.TestCase):
         # A writer that finishes between polls is still detected post-exit.
         cfg = dict(self.cfg, max_files=5)
         baseline = sandbox.disk_usage(self.paths.lab)[1]
-        script = "for i in range(20): open(f'/lab/q{i}', 'w').close()"
+        script = "for i in range(20): open(f'/q{i}', 'w').close()"
         result = sandbox.run([PY, "-I", "-c", script], lab=self.paths.lab,
                              cfg=cfg, timeout_s=15)
         self.assertEqual(result.limit_hit, "disk", result)
@@ -531,7 +531,7 @@ class SandboxTests(unittest.TestCase):
         script = (
             "import time\n"
             "for i in range(200):\n"
-            "    open(f'/lab/dyn{i}', 'w').close()\n"
+            "    open(f'/dyn{i}', 'w').close()\n"
             "    time.sleep(0.02)\n"
         )
         with sandbox.growth_cap(None, 4):
@@ -552,7 +552,7 @@ class SandboxTests(unittest.TestCase):
         script = (
             "import os, time\n"
             "for i in range(500):\n"
-            "    os.mkdir(f'/lab/d{i}')\n"
+            "    os.mkdir(f'/d{i}')\n"
             "    time.sleep(0.01)\n"
         )
         result = sandbox.run([PY, "-I", "-c", script], lab=self.paths.lab,
@@ -571,7 +571,7 @@ class SandboxTests(unittest.TestCase):
         script = (
             "import os, time\n"
             "for i in range(500):\n"
-            "    os.symlink('/tmp/target', f'/lab/l{i}')\n"
+            "    os.symlink('/tmp/target', f'/l{i}')\n"
             "    time.sleep(0.01)\n"
         )
         result = sandbox.run([PY, "-I", "-c", script], lab=self.paths.lab,
@@ -593,7 +593,7 @@ class SandboxTests(unittest.TestCase):
         script = (
             "import os, time\n"
             "for i in range(50000):\n"
-            "    os.mkdir(f'/lab/scale{i}')\n"
+            "    os.mkdir(f'/scale{i}')\n"
             "    if i % 250 == 0:\n"
             "        time.sleep(0.005)\n"
         )
@@ -611,7 +611,7 @@ class SandboxTests(unittest.TestCase):
         script = (
             "import os, time\n"
             "for i in range(50000):\n"
-            "    os.symlink('/tmp/target', f'/lab/scale{i}')\n"
+            "    os.symlink('/tmp/target', f'/scale{i}')\n"
             "    if i % 250 == 0:\n"
             "        time.sleep(0.005)\n"
         )
@@ -629,7 +629,7 @@ class SandboxTests(unittest.TestCase):
         # dynamic cap instead of letting it reach the static one.
         cfg = dict(self.cfg, dir_mib=200)
         script = (
-            "f = open('/lab/grow.bin', 'wb')\n"
+            "f = open('/grow.bin', 'wb')\n"
             "import time\n"
             "for _ in range(1000):\n"
             "    f.write(b'x' * (64 * 1024)); f.flush(); time.sleep(0.1)\n"
@@ -683,9 +683,9 @@ class SandboxTests(unittest.TestCase):
         cfg = dict(self.cfg, dir_mib=200)
         script = (
             "import os, time\n"
-            "os.mkdir('/lab/hidden')\n"
-            "open('/lab/hidden/blob.bin', 'wb').write(b'x' * (2 * 1024 * 1024))\n"
-            "os.chmod('/lab/hidden', 0o000)\n"
+            "os.mkdir('/hidden')\n"
+            "open('/hidden/blob.bin', 'wb').write(b'x' * (2 * 1024 * 1024))\n"
+            "os.chmod('/hidden', 0o000)\n"
             "time.sleep(10)\n"
         )
         hidden = self.paths.lab / "hidden"
@@ -717,7 +717,7 @@ class SandboxTests(unittest.TestCase):
         script = (
             "import time\n"
             "for i in range(3):\n"
-            "    f = open(f'/lab/f{i}.bin', 'wb')\n"
+            "    f = open(f'/f{i}.bin', 'wb')\n"
             "    for _ in range(%d):\n"
             "        f.write(b'x' * (1024 * 1024)); f.flush(); time.sleep(0.002)\n"
             "    f.close()\n" % file_mib

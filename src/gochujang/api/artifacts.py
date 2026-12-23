@@ -77,7 +77,13 @@ def content_type(name: str) -> tuple[str, bool]:
     if media in DANGEROUS_TYPES:
         return "application/octet-stream", False
     inline = media in INLINE_TYPES or media.startswith("text/")
-    if inline and "charset" not in media:
+    # Images and PDFs are binary payloads even when they are safe to display
+    # inline; only text-like media carry a charset parameter.
+    text_like = media.startswith("text/") or media in {
+        "application/json", "application/x-ndjson",
+        "application/toml", "application/yaml",
+    }
+    if inline and text_like and "charset" not in media:
         media = f"{media}; charset=utf-8"
     return media, inline
 

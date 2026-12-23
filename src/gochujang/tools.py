@@ -21,16 +21,17 @@ from typing import Any, Iterator
 from . import util
 from .artifact_store import (ArtifactMismatch, ArtifactStore,
                              ArtifactStoreError)
-from .sandbox import (DiskAuditError, SandboxError,
+from .sandbox import (WORKSPACE_SYSTEM_DIRS, DiskAuditError, SandboxError,
                       growth_cap as sandbox_growth_cap,
                       resolve_timeout as sandbox_resolve_timeout,
                       run as sandbox_run)
 from .worlds import Observation, WorldError, WorldRegistry
 
 
-# Directories under /lab whose files are durable research output.  Writes here
-# are auto-registered as artifacts so useful work survives a session without a
-# remembered admin call.  Scratch space (/lab/out, /lab/in, ...) is excluded.
+# Directories under the workspace whose files are durable research output.
+# Writes here are auto-registered as artifacts so useful work survives a
+# session without a remembered admin call.  Scratch space (/out, /in, ...) is
+# excluded.
 DURABLE_ARTIFACT_DIRS: tuple[str, ...] = ("artifacts",)
 
 # Backward-compatible per-session cap on bytes created through tools.  Older
@@ -103,17 +104,43 @@ def _as_list(value: Any) -> list[Any]:
     return []
 
 
+def _logical_path(rel: str | Path) -> str:
+    """Return the workspace-root path shown to the agent."""
+    text = Path(rel).as_posix()
+    if text in ("", "."):
+        return "/"
+    return "/" + text.lstrip("/")
+
+
+def _logical_from_db(path: str) -> str:
+    """Map an internal ``lab/...`` record path to its workspace-root display."""
+    if path == "lab":
+        return "/"
+    if path.startswith("lab/"):
+        return "/" + path[4:]
+    return path
+
+
 def _lab_rel(raw: Any) -> str:
-    """Accept the logical /lab namespace the agent is told to use."""
+    """Accept paths rooted at the workspace's logical / namespace.
+
+    ``/lab/...`` and ``lab/...`` remain accepted as a quiet compatibility
+    alias for old records/tests; new prompts only advertise ``/...``.
+    """
     text = str(raw or "").strip()
-    if text in ("", ".", "/lab", "lab", "/lab/", "lab/"):
+    if text in ("", ".", "/", "lab", "lab/", "/lab", "/lab/"):
         return "."
     if text.startswith("/lab/"):
-        return text[5:]
-    if text.startswith("lab/"):
-        return text[4:]
-    if text.startswith("/"):
-        raise ToolError("absolute paths are not allowed; use /lab/<path>")
+        text = text[5:]
+    elif text.startswith("lab/"):
+        text = text[4:]
+    elif text.startswith("/"):
+        text = text[1:]
+    if not text:
+        return "."
+    parts = Path(text).parts
+    if parts and parts[0] in WORKSPACE_SYSTEM_DIRS:
+        raise ToolError("reserved system path")
     return text
 
 
@@ -596,8 +623,8 @@ def tool_schemas(allowed: frozenset[str] | set[str] | None = None) -> list[dict[
               ["text"]),
         _tool("experiment_propose",
               "Freeze an experiment before running it. The code is copied outside the "
-              "mutable lab, hashed, and run from that frozen copy. Pass code_path to "
-              "use a file already written in /lab (safer for long code). "
+              "workspace, hashed, and run from that frozen copy. Pass code_path to "
+              "use a file already written under / (safer for long code). "
               "mode=confirmatory atomically creates the experiment and its "
               "pre-registered prediction; pass prediction={target:{kind:'experiment',"
               "metric:'mae'},expected:{kind:'numeric',value:...},tolerance:...} and do "
@@ -605,7 +632,7 @@ def tool_schemas(allowed: frozenset[str] | set[str] | None = None) -> list[dict[
               "prediction.",
               {"title": {"type": "string"},
                "code": {"type": "string", "description": "Python source (or shell if entrypoint ends .sh)"},
-               "code_path": {"type": "string", "description": "lab path to source code"},
+               "code_path": {"type": "string", "description": "workspace path to source code"},
                "entrypoint": {"type": "string"},
                "protocol": {"type": "string"},
                "criteria": {"type": "array", "items": {"type": "object"}},
@@ -646,10 +673,11 @@ def tool_schemas(allowed: frozenset[str] | set[str] | None = None) -> list[dict[
                "note": {"type": "string"}},
               ["prediction_id"]),
         _tool("artifact_register",
-              "Register a file in the lab as an inspectable artifact. Optional "
+              "Register a file in the workspace as an inspectable artifact. Optional "
               "title/description/purpose are stored in the artifact manifest. "
-              "Files written under /lab/artifacts are already auto-registered by "
-              "fs_write; use this for explicit explanation or other durable files.",
+              "Files written under /artifacts are already auto-registered by "
+              "fs_write, python_run and shell_run; use this for explicit "
+              "explanation or other durable files.",
               {"path": {"type": "string"},
                "name": {"type": "string"},
                "kind": {"type": "string"},
@@ -659,24 +687,24 @@ def tool_schemas(allowed: frozenset[str] | set[str] | None = None) -> list[dict[
                "content_type": {"type": "string"}},
               ["path"]),
         _tool("artifact_inventory",
-              "List files in durable /lab/artifacts directories: unregistered files "
-              "with size/type/mtime and already-registered lab paths, so a later "
+              "List files in the durable /artifacts directory: unregistered files "
+              "with size/type/mtime and already-registered paths, so a later "
               "session can discover earlier scripts. Inventory is not publication "
-              "and only inspects the lab artifact tree. Mock-session artifacts are "
+              "and only inspects the artifact tree. Mock-session artifacts are "
               "hidden unless include_mock=true.",
               {"limit": {"type": "integer"},
                "include_mock": {"type": "boolean",
                                 "description": "include mock-session files; default false"}},
               []),
-        _tool("fs_read", "Read a UTF-8 file under /lab.",
+        _tool("fs_read", "Read a UTF-8 file under /.",
               {"path": {"type": "string"}, "max_bytes": {"type": "integer"}},
               ["path"]),
-        _tool("fs_write", "Write a UTF-8 file under /lab. Use append=true to add "
+        _tool("fs_write", "Write a UTF-8 file under /. Use append=true to add "
               "chunks to an existing file; this is the safer way to write long code.",
               {"path": {"type": "string"}, "content": {"type": "string"},
                "append": {"type": "boolean"}},
               ["path", "content"]),
-        _tool("fs_list", "List a directory under /lab.",
+        _tool("fs_list", "List a directory under /.",
               {"path": {"type": "string"},
                "include_mock": {"type": "boolean",
                                 "description": "include mock-session files; default false"}}),
@@ -1374,7 +1402,7 @@ class SessionTools:
                 + ("Write long code with fs_write(append=true) in small chunks, "
                    "then run it with python_run(path=...)."
                    if self.allowed_tools is not None else
-                   "Observation data is at /lab/in/observations.json; read it "
+                   "Observation data is at /in/observations.json; read it "
                    "instead of embedding it. Write long code with "
                    "fs_write(append=true) in small chunks, then run it with "
                    "python_run(path=...) or use experiment_propose(code_path=...)."))}
@@ -1691,11 +1719,12 @@ class SessionTools:
                 _written, over = self._charge_lab_delta(before, label="theory")
                 if over:
                     raise self._quota_exceeded_error()
-                model_path = f"lab/theories/{tid}/model.py"
+                stored_model_path = f"lab/theories/{tid}/model.py"
+                model_path = _logical_path(f"theories/{tid}/model.py")
                 model_hash = util.sha256_text(str(code))
                 with self.store.tx() as c:
                     c.execute("UPDATE theories SET model_kind='executable',model_path=?,model_hash=? WHERE id=?",
-                              (model_path, model_hash, tid))
+                              (stored_model_path, model_hash, tid))
             except BaseException:
                 # The row was inserted before the model file existed.  Remove
                 # it on any failure after that point so it cannot masquerade as
@@ -1937,7 +1966,7 @@ class SessionTools:
                 "prediction_id": prediction_id,
                 "prediction_created_atomically": prediction_atomic,
                 "frozen_dir": f"state/experiments/{eid}",
-                "lab_copy": f"lab/experiments/{eid}"}
+                "workspace_copy": _logical_path(f"experiments/{eid}")}
 
     def _t_experiment_run(self, args: dict) -> dict:
         self._reject_if_quota_exceeded()
@@ -1978,9 +2007,9 @@ class SessionTools:
         )
         entry = exp["entrypoint"]
         if entry.endswith(".sh"):
-            command = ["/bin/sh", f"/lab/{entry}"]
+            command = ["/bin/sh", f"/{entry}"]
         else:
-            command = ["/usr/bin/python3", "-I", f"/lab/{entry}"]
+            command = ["/usr/bin/python3", "-I", f"/{entry}"]
         requested = args.get("timeout_s")
         if requested is None:
             requested = manifest.get("timeout_s", 120)
@@ -2004,7 +2033,7 @@ class SessionTools:
                 result = sandbox_run(
                     command, lab=frozen, cfg=self.cfg.get("sandbox", {}),
                     timeout_s=timeout,
-                    extra_ro_binds=[(self.paths.lab, "/lab/input")],
+                    extra_ro_binds=[(self.paths.lab, "/input")],
                 )
         except BaseException as exc:
             error = exc
@@ -2167,7 +2196,7 @@ class SessionTools:
             )
             self.last_artifact_id = aid
             out.append({"artifact_id": aid,
-                        "path": f"lab/artifacts/{eid}/{rel.as_posix()}",
+                        "path": _logical_path(f"artifacts/{eid}/{rel.as_posix()}"),
                         "hash": stored.sha256, "size": stored.size})
         return out
 
@@ -2295,6 +2324,75 @@ class SessionTools:
         self.last_artifact_id = aid
         return aid
 
+    def _register_durable_changes(
+            self, before: dict[str, tuple[int, int, int]], *,
+            written_by: str, max_files: int = 100,
+            ) -> tuple[list[dict[str, Any]], list[str], int]:
+        """Preserve new or changed files under /lab/artifacts after a tool run.
+
+        Free-mode sessions have no artifact_register tool, and scripts commonly
+        emit plots and data files directly from python_run or shell_run.  Those
+        durable files are part of the record too, so compare against the
+        pre-run snapshot and register each changed regular file with the same
+        content-addressed store used by fs_write.  Failures are returned to the
+        caller instead of masking the script's own exit/output.
+        """
+        root = self.paths.lab.resolve()
+        artifacts_root = self.paths.lab_artifacts
+        try:
+            candidates = sorted(
+                _iter_regular_files(artifacts_root, strict=False),
+                key=lambda path: path.as_posix())
+        except OSError:
+            return [], [], 0
+        changed: list[tuple[Path, str]] = []
+        mock_paths = self._mock_artifact_paths()
+        for path in candidates:
+            try:
+                info = os.lstat(path)
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                    continue
+                signature = (info.st_ino, info.st_size, info.st_mtime_ns)
+            except OSError:
+                continue
+            if before.get(str(path)) == signature:
+                continue
+            try:
+                rel = path.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            db_logical = f"lab/{rel}"
+            if db_logical in mock_paths:
+                continue
+            changed.append((path, db_logical))
+        truncated = max(0, len(changed) - max_files)
+        registered: list[dict[str, Any]] = []
+        errors: list[str] = []
+        for path, db_logical in changed[:max_files]:
+            display_path = _logical_from_db(db_logical)
+            content_type = _content_type(path)
+            try:
+                stored = self.artifact_store.put(path)
+                aid = self.store.add_artifact(
+                    session_id=self.session_id, name=path.name, path=db_logical,
+                    hash=stored.sha256, size=stored.size, kind="file",
+                    manifest={"written_by": written_by},
+                    content_type=content_type,
+                    step_id=self._current_step_id(), source=written_by,
+                )
+            except (ArtifactStoreError, OSError, ValueError) as exc:
+                errors.append(f"{display_path}: {exc}")
+                continue
+            self.last_artifact_id = aid
+            registered.append({
+                "artifact_id": aid,
+                "path": display_path,
+                "hash": stored.sha256,
+                "size": stored.size,
+                "content_type": content_type,
+            })
+        return registered, errors, truncated
+
     def _t_artifact_register(self, args: dict) -> dict:
         self._reject_if_quota_exceeded()
         rel = _lab_rel(args.get("path"))
@@ -2327,9 +2425,9 @@ class SessionTools:
             step_id=self._current_step_id(), source="artifact_register",
         )
         self.last_artifact_id = aid
-        return {"artifact_id": aid, "path": logical, "hash": stored.sha256,
-                "size": stored.size, "content_type": content_type,
-                "manifest": manifest}
+        return {"artifact_id": aid, "path": _logical_from_db(logical),
+                "hash": stored.sha256, "size": stored.size,
+                "content_type": content_type, "manifest": manifest}
 
     def _t_artifact_inventory(self, args: dict) -> dict:
         limit = max(1, min(500, int(args.get("limit", 200) or 200)))
@@ -2340,7 +2438,7 @@ class SessionTools:
         unregistered: list[dict[str, Any]] = []
         durable_dirs: list[str] = []
         for dirname in DURABLE_ARTIFACT_DIRS:
-            durable_dirs.append(f"lab/{dirname}")
+            durable_dirs.append(_logical_path(dirname))
             try:
                 base = _checked_path(self.paths.lab, dirname, label="artifact root")
             except ToolError:
@@ -2363,15 +2461,15 @@ class SessionTools:
                     break
                 try:
                     info = os.lstat(path)
-                    logical = (f"lab/{path.relative_to(self.paths.lab.resolve()).as_posix()}")
+                    db_logical = (f"lab/{path.relative_to(self.paths.lab.resolve()).as_posix()}")
                 except OSError:
                     continue
                 if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
                     continue
-                if logical in registered or logical in mock_paths:
+                if db_logical in registered or db_logical in mock_paths:
                     continue
                 unregistered.append({
-                    "path": logical,
+                    "path": _logical_from_db(db_logical),
                     "size": info.st_size,
                     "content_type": _content_type(path),
                     "mtime": datetime.fromtimestamp(
@@ -2380,7 +2478,7 @@ class SessionTools:
                 })
         prefixes = tuple(f"lab/{d}" for d in DURABLE_ARTIFACT_DIRS)
         registered_paths = sorted(
-            p for p in registered
+            _logical_from_db(p) for p in registered
             if isinstance(p, str) and (p in prefixes
                                        or p.startswith(tuple(x + "/" for x in prefixes))))
         return {
@@ -2390,7 +2488,7 @@ class SessionTools:
             "registered": registered_paths[:limit],
             "registered_count": len(registered_paths),
             "include_mock": include_mock,
-            "note": ("Inventory is not publication. Paths are lab-relative; "
+            "note": ("Inventory is not publication. Paths are rooted at /; "
                      "arbitrary sandbox or host files are never scanned. "
                      "Mock-session files are excluded unless include_mock=true."),
         }
@@ -2401,7 +2499,7 @@ class SessionTools:
         path = _existing_regular_file(self.paths.lab, rel, label="file")
         cap = max(1, min(200_000, int(args.get("max_bytes", 100_000))))
         text = _read_text_nofollow(path, limit=cap + 1, label="file")
-        return {"path": f"lab/{Path(rel).as_posix()}",
+        return {"path": _logical_path(rel),
                 "content": util.truncate(text, cap), "truncated": len(text) > cap}
 
     def _t_fs_write(self, args: dict) -> dict:
@@ -2409,7 +2507,7 @@ class SessionTools:
         rel = _lab_rel(args.get("path"))
         parts = _rel_parts(rel)
         if not parts:
-            raise ToolError("cannot write to the lab root")
+            raise ToolError("cannot write to the workspace root")
         parent_rel = Path(*parts[:-1]).as_posix() if len(parts) > 1 else "."
         # Count directory components this write would create.  Entry-count
         # headroom is checked before any of them exist; symlinked or
@@ -2462,11 +2560,10 @@ class SessionTools:
             self._account_written_files(new_entries)
         total = os.lstat(path).st_size
         self._session_written_paths.add(str(path))
-        logical = f"lab/{Path(rel).as_posix()}"
         artifact_id = None
         if _durable_artifact_rel(rel):
             artifact_id = self._register_fs_write_artifact(path)
-        return {"path": logical, "bytes": len(payload), "total_bytes": total,
+        return {"path": _logical_path(rel), "bytes": len(payload), "total_bytes": total,
                 "append": bool(args.get("append")),
                 "artifact_id": artifact_id,
                 "artifact_auto_registered": artifact_id is not None,
@@ -2486,7 +2583,8 @@ class SessionTools:
         if stat.S_ISLNK(base_info.st_mode) or not stat.S_ISDIR(base_info.st_mode):
             raise ToolError("not a directory")
         mock_paths = set() if include_mock else self._mock_artifact_paths()
-        prefix = "lab" if Path(rel).as_posix() == "." else f"lab/{Path(rel).as_posix()}"
+        db_prefix = "lab" if Path(rel).as_posix() == "." else f"lab/{Path(rel).as_posix()}"
+        prefix = _logical_path(rel)
         entries = []
         try:
             scanned = sorted(os.scandir(base), key=lambda e: e.name)[:200]
@@ -2499,7 +2597,9 @@ class SessionTools:
                 continue
             if stat.S_ISLNK(info.st_mode):
                 continue  # never advertise a link and its host target
-            logical = f"{prefix}/{entry.name}"
+            if Path(rel).as_posix() == "." and entry.name in WORKSPACE_SYSTEM_DIRS:
+                continue  # harness mountpoints, not workspace content
+            logical = f"{db_prefix}/{entry.name}"
             if logical in mock_paths:
                 continue
             entries.append({
@@ -2521,8 +2621,8 @@ class SessionTools:
         # O_CREAT|O_EXCL|O_NOFOLLOW: even a raced/planted symlink at this
         # random name cannot redirect the harness' write outside the lab.
         _create_private_file(inner, code.encode("utf-8", "replace"))
-        command = (["/usr/bin/python3", "-I", f"/lab/{inner.name}"]
-                   if language == "python" else ["/bin/sh", f"/lab/{inner.name}"])
+        command = (["/usr/bin/python3", "-I", f"/{inner.name}"]
+                   if language == "python" else ["/bin/sh", f"/{inner.name}"])
         before = self._lab_snapshot()
         result = None
         error: BaseException | None = None
@@ -2561,14 +2661,23 @@ class SessionTools:
         if error is not None:
             raise error
         assert result is not None
-        return {"exit_code": result.exit_code, "timed_out": result.timed_out,
-                "wall_time": round(result.wall_time, 3),
-                "stdout": util.truncate(result.stdout, 8000),
-                "stderr": util.truncate(result.stderr, 3000),
-                "timeout_s": timeout,
-                "session_written_bytes": self.counters["written_bytes"],
-                "written_bytes": written,
-                "lab_dirs_repaired": repaired}
+        artifacts, artifact_errors, artifacts_truncated = (
+            self._register_durable_changes(before,
+                                           written_by=f"{language}_run"))
+        out = {"exit_code": result.exit_code, "timed_out": result.timed_out,
+               "wall_time": round(result.wall_time, 3),
+               "stdout": util.truncate(result.stdout, 8000),
+               "stderr": util.truncate(result.stderr, 3000),
+               "timeout_s": timeout,
+               "session_written_bytes": self.counters["written_bytes"],
+               "written_bytes": written,
+               "lab_dirs_repaired": repaired,
+               "artifacts": artifacts}
+        if artifact_errors:
+            out["artifact_errors"] = artifact_errors
+        if artifacts_truncated:
+            out["artifacts_truncated"] = artifacts_truncated
+        return out
 
     def _run_sandbox_file(self, language: str, rel: str,
                           timeout_s: float | None) -> dict:
@@ -2580,9 +2689,9 @@ class SessionTools:
         timeout = self.clamp_timeout(timeout_s)
         inner_rel = Path(rel).as_posix()
         if language == "python":
-            command = ["/usr/bin/python3", "-I", f"/lab/{inner_rel}"]
+            command = ["/usr/bin/python3", "-I", f"/{inner_rel}"]
         else:
-            command = ["/bin/sh", f"/lab/{inner_rel}"]
+            command = ["/bin/sh", f"/{inner_rel}"]
         before = self._lab_snapshot()
         result = None
         error: BaseException | None = None
@@ -2608,14 +2717,23 @@ class SessionTools:
         if error is not None:
             raise error
         assert result is not None
-        return {"exit_code": result.exit_code, "timed_out": result.timed_out,
-                "wall_time": round(result.wall_time, 3),
-                "stdout": util.truncate(result.stdout, 8000),
-                "stderr": util.truncate(result.stderr, 3000),
-                "path": f"lab/{inner_rel}", "timeout_s": timeout,
-                "session_written_bytes": self.counters["written_bytes"],
-                "written_bytes": written,
-                "lab_dirs_repaired": repaired}
+        artifacts, artifact_errors, artifacts_truncated = (
+            self._register_durable_changes(before,
+                                           written_by=f"{language}_run"))
+        out = {"exit_code": result.exit_code, "timed_out": result.timed_out,
+               "wall_time": round(result.wall_time, 3),
+               "stdout": util.truncate(result.stdout, 8000),
+               "stderr": util.truncate(result.stderr, 3000),
+               "path": _logical_path(inner_rel), "timeout_s": timeout,
+               "session_written_bytes": self.counters["written_bytes"],
+               "written_bytes": written,
+               "lab_dirs_repaired": repaired,
+               "artifacts": artifacts}
+        if artifact_errors:
+            out["artifact_errors"] = artifact_errors
+        if artifacts_truncated:
+            out["artifacts_truncated"] = artifacts_truncated
+        return out
 
     def _t_python_run(self, args: dict) -> dict:
         if args.get("path"):

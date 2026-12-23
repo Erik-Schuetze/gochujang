@@ -382,6 +382,7 @@ def curate_pending_artifacts(paths, cfg: Any, *, backend: Any = None,
         timeout_s = max(5.0, min(300.0, float(cfg.get(
             "curation.timeout_s", 60))))
         updates: dict[str, dict[str, Any]] = {}
+        model_unavailable = False
         for row in rows:
             if report["considered"] >= limit:
                 break
@@ -431,11 +432,16 @@ def curate_pending_artifacts(paths, cfg: Any, *, backend: Any = None,
                 report["considered"] += 1
                 report["eligible"] += 1
                 continue
+            # Deterministic policy-only decisions (notably raster images) must
+            # not be blocked behind text artifacts that need the curator model.
+            if model_unavailable:
+                continue
             if backend is None:
                 backend = _default_backend(cfg)
                 if backend is None:
                     report["skipped"] = "model-unavailable"
-                    break
+                    model_unavailable = True
+                    continue
             status, verdict = _classify(
                 backend, artifact_id=artifact_id, sha256=digest, name=name,
                 category=policy.category, size=len(data),
@@ -446,8 +452,11 @@ def curate_pending_artifacts(paths, cfg: Any, *, backend: Any = None,
             if status == "unavailable":
                 # Do not persist a withhold decision: this is a transient
                 # condition, and the next run should retry the same content.
+                # Keep scanning so policy-only images in the same batch can
+                # still become eligible.
                 report["skipped"] = "model-unavailable"
-                break
+                model_unavailable = True
+                continue
             if verdict is None:
                 updates[artifact_id] = _record(
                     artifact_id, digest, len(data), recommendation="withhold",

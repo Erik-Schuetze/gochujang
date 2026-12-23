@@ -259,6 +259,10 @@ def _markdown(s: dict[str, Any]) -> str:
         out.append("")
     if s.get("last_artifact"):
         art = s["last_artifact"]
-        out.append(f"## Last artifact\n- `{art['id']}` {art['path']} ({art['size']} bytes)")
+        display_path = (str(art['path'])[4:] if str(art['path']).startswith("lab/")
+                        else str(art['path']))
+        if display_path and not display_path.startswith("/"):
+            display_path = "/" + display_path
+        out.append(f"## Last artifact\n- `{art['id']}` {display_path} ({art['size']} bytes)")
         out.append("")
     return "\n".join(out)

@@ -1,6 +1,6 @@
 """Repository layout and path policy.
 
-The agent sees only logical /lab paths.  Host paths never enter tool results.
+The agent sees its workspace as /; host paths never enter tool results.
 """
 
 from __future__ import annotations
@@ -105,6 +105,8 @@ class Paths:
                 os.chmod(directory, 0o700)
             except OSError:
                 pass
+        from .sandbox import ensure_workspace_mountpoints
+        ensure_workspace_mountpoints(self.lab)
 
 
 def get_paths(root: Path | str | None = None) -> Paths:

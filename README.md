@@ -22,7 +22,7 @@ repository.
 | `src/gochujang/api/` | read-only HTTP JSON API (no extra dependencies; live or replica) |
 | `src/gochujang/sync/` | sanitized snapshot publisher and ingest client |
 | `config/` | TOML, policy, optional mission, system prompt (agent read-only) |
-| `lab/` | agent workspace: notes, theories, experiments, artifacts |
+| `lab/` | host workspace mounted as `/` for Gochu: notes, theories, experiments, artifacts |
 | `state/` | database, logs, frozen experiments, server record (0700) |
 | `tests/` | stdlib `unittest`; no pytest dependency |
 | `docs/` | environment, architecture, paper review, runbook, observatory handoff |
@@ -40,6 +40,7 @@ repository.
 ./bin/gochujang run --once --mode free     # minimal prompt, generic tools, no restored brief
 ./bin/gochujang run --batch 4          # four sessions, one warm model server
 ./bin/gochujang run --loop             # sessions until Ctrl+C, STOP, or PAUSE
+./bin/gochujang titles --limit 4       # backfill post-session presentation titles
 ./bin/gochujang status
 ./bin/gochujang trail
 ./bin/gochujang-api --check         # validate the read-only API
@@ -97,13 +98,13 @@ python3 -I -m unittest discover -s tests -v
 - **A tool call is the unit of work.** In open/wander/synthetic modes, a
   text-only turn forces the next call to use a tool; a second text-only turn
   ends the session. Recent observations are written to
-  `lab/in/observations.json` so analysis does not require transcribing a table
+  `/in/observations.json` so analysis does not require transcribing a table
   into a large tool argument. `--mode free` is the deliberate exception: no
   tool is forced and a reply without a tool call ends the session normally.
 - **Free mode is a separate minimal context.** `--mode free` uses a short
   neutral prompt (`config/prompts/free.md`), offers only generic tools (files,
   code, web, discover, finish), restores no initial prompt or brief, and writes
-  no observation export. Files under `/lab` persist; the harness still records
+  no observation export. Files under `/` persist; the harness still records
   every turn and writes a free-session episode. Free sessions are isolated from
   open/wander continuity briefs and exports, and use no reserved final turn or
   checkpoint requirement.
@@ -113,6 +114,15 @@ python3 -I -m unittest discover -s tests -v
   remains delegated to the observatory repository; `docs/API.md`,
   `docs/OBSERVATORY_HANDOFF.md`, `docs/OBSERVATORY_INTEGRATION.md` and
   `docs/SYNC.md` define the contract.
+- **Sandbox output is preserved without an extra tool call.** New or changed
+  files under `/artifacts` are auto-registered after `python_run` and
+  `shell_run`, as well as `fs_write`, so plots and data files survive sessions
+  even in free mode. Registration is content-addressed and subject to the same
+  write budgets as any other workspace write.
+- **Presentation is written after the session.** Human session titles are
+  generated between sessions by the isolated curator model from the recorded
+  result alone, stored as `curated_title` in the session's presentation
+  metadata, and never added to Gochu's prompt, tools, or memory.
 - **Publication is private and non-blocking.** Only sanitized research
   snapshots leave the workstation. The publisher is a separate process, fails
   closed on denylist hits, and cannot interrupt a research session.

@@ -97,6 +97,82 @@ def resolve_timeout(value: Any, *, default: float = 120.0,
 
 MIB = 1024 * 1024
 
+# The workspace is mounted at / inside the sandbox.  These top-level names are
+# the read-only system mounts and tmpfs mountpoints needed to run Python/shell.
+# They are reserved in the workspace so host tools never expose or write them.
+WORKSPACE_SYSTEM_DIRS: tuple[str, ...] = (
+    "usr", "bin", "lib", "lib64", "etc", "proc", "dev", "tmp", "home",
+    "run", "root",
+)
+_WORKSPACE_SYSTEM_SUBDIRS: tuple[str, ...] = ("etc/fonts", "etc/ssl/certs")
+_WORKSPACE_SYSTEM_FILES: tuple[str, ...] = (
+    "/etc/ld.so.cache", "/etc/localtime", "/etc/nsswitch.conf", "/etc/hosts",
+)
+
+
+def ensure_workspace_mountpoints(lab: Path) -> None:
+    """Create bwrap mountpoint placeholders in the workspace root.
+
+    Binding the workspace at / means bwrap needs mountpoint paths such as
+    /usr and /etc/ld.so.cache inside the workspace tree.  Pre-creating them
+    here keeps them out of per-run write accounting and prevents bwrap from
+    leaving arbitrary empty files in the workspace.  Host file tools treat
+    these names as reserved, and sandboxed code sees the real system mounts.
+    """
+    lab = Path(lab).resolve()
+    lab.mkdir(parents=True, exist_ok=True)
+    for name in WORKSPACE_SYSTEM_DIRS:
+        target = lab / name
+        try:
+            info = os.lstat(target)
+        except FileNotFoundError:
+            try:
+                os.mkdir(target, 0o755)
+            except OSError:
+                continue
+        else:
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise SandboxError(
+                    f"workspace system mountpoint is not a real directory: {name}")
+    for rel in _WORKSPACE_SYSTEM_SUBDIRS:
+        host = Path("/") / rel
+        if not host.exists():
+            continue
+        target = lab / rel
+        parent = target.parent
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError:
+            continue
+        try:
+            os.mkdir(target, 0o755)
+        except FileExistsError:
+            pass
+        except OSError:
+            continue
+    for host_name in _WORKSPACE_SYSTEM_FILES:
+        if not Path(host_name).exists():
+            continue
+        target = lab / host_name.lstrip("/")
+        parent = target.parent
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError:
+            continue
+        try:
+            info = os.lstat(target)
+        except FileNotFoundError:
+            try:
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | _NOFOLLOW, 0o644)
+            except OSError:
+                continue
+            os.close(fd)
+        else:
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                raise SandboxError(
+                    f"workspace system mount file is not regular: {host_name}")
+
 
 class SandboxError(RuntimeError):
     pass
@@ -169,7 +245,11 @@ def build_argv(lab: Path, command: list[str], *, python: str = "/usr/bin/python3
     if not bwrap:
         raise SandboxError("bwrap not available; refusing to execute agent code")
     lab = lab.resolve()
+    ensure_workspace_mountpoints(lab)
     argv = [bwrap]
+    # The workspace is the sandbox root.  Bind it first so the read-only
+    # system mounts and tmpfs overlays sit on top of reserved top-level names.
+    argv += ["--bind", str(lab), "/"]
     # /bin is a symlink on usrmerge systems; resolve it so /bin/sh works inside
     # the namespace (the shell tool invokes /bin/sh explicitly).
     for d in ("/usr", "/bin", "/lib", "/lib64"):
@@ -181,9 +261,10 @@ def build_argv(lab: Path, command: list[str], *, python: str = "/usr/bin/python3
         argv += ["--ro-bind", f, f]
     argv += ["--proc", "/proc", "--dev", "/dev"]
     argv += ["--tmpfs", "/tmp", "--tmpfs", "/home", "--tmpfs", "/run", "--tmpfs", "/root"]
-    argv += ["--bind", str(lab), "/lab"]
     for src, dst in extra_ro_binds or []:
         if Path(src).exists():
+            if not dst.startswith("/") or dst == "/":
+                raise SandboxError(f"invalid sandbox mount destination: {dst!r}")
             argv += ["--ro-bind", str(Path(src).resolve()), dst]
     argv += ["--unshare-all", "--die-with-parent", "--new-session", "--clearenv"]
     argv += ["--setenv", "PATH", "/usr/bin:/bin"]
@@ -194,7 +275,7 @@ def build_argv(lab: Path, command: list[str], *, python: str = "/usr/bin/python3
     argv += ["--setenv", "PYTHONHASHSEED", "0"]
     for key, value in (setenv or {}).items():
         argv += ["--setenv", str(key), str(value)]
-    argv += ["--chdir", "/lab"]
+    argv += ["--chdir", "/"]
     argv += list(command)
     return argv
 
@@ -1053,9 +1134,9 @@ try:
 except Exception as exc:
     results['tmp_write'] = "blocked:" + type(exc).__name__
 try:
-    open('/lab/.canary', 'w').write('x'); results['lab_write'] = "ok"
+    open('/.canary', 'w').write('x'); results['workspace_write'] = "ok"
 except Exception as exc:
-    results['lab_write'] = "blocked:" + type(exc).__name__
+    results['workspace_write'] = "blocked:" + type(exc).__name__
 try:
     open('/usr/.gochujang-canary', 'w').write('x'); results['usr_write'] = "FAILED_OPEN"
 except Exception as exc:
@@ -1188,7 +1269,7 @@ def canary(lab: Path, cfg: dict[str, Any]) -> dict[str, Any]:
         text = result.stdout.strip()
         ok = (result.exit_code == 0 and "host_file': 'blocked" in text
               and "network': 'blocked" in text and "gpu': 'blocked" in text
-              and "lab_write': 'ok" in text and "usr_write': 'blocked" in text
+              and "workspace_write': 'ok" in text and "usr_write': 'blocked" in text
               and "limits_ok': 'ok" in text and "memory': 'blocked" in text
               and "child': 'blocked" in text and "cpu_burn': 'blocked" in text
               and "tasks': 'blocked" in text)

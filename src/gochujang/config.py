@@ -197,25 +197,27 @@ DEFAULTS: dict[str, Any] = {
         "context_budget_tokens": 20000,
         "tool_output_bytes": 8192,
         "max_model_turns": 10,
-        # Per-session ceiling on new lab files (including zero-byte files).
+        # Per-session ceiling on new workspace files (including zero-byte files).
         # Backward-compatible: older configs inherit this portable default.
         "max_files_hard": 5000,
         # Used by open/wander/synthetic contexts.  Free mode deliberately
         # ignores it and starts from no assigned prompt.
         "initial_prompt": (
-            "You have a lab, a local model, memory, and tools. There is no assigned "
+            "You have a workspace, a local model, memory, and tools. There is no assigned "
             "topic. Follow an interest, read or think, build something small, test a "
             "question, or stop. Informal exploration needs no hypothesis. Output "
             "volume is not a goal."
         ),
     },
     "curation": {
-        # Autonomous public-artifact screening.  This is not part of the
-        # research loop: it runs between sessions and its failures only
-        # withhold artifacts.
+        # Autonomous public-artifact screening and session titling.  Neither is
+        # part of the research loop: they run between sessions, use only the
+        # recorded result, and their failures only withhold a decision/title.
         "enabled": True,
         "max_artifacts_per_run": 4,
+        "max_titles_per_run": 4,
         "max_tokens": 256,
+        "title_max_tokens": 96,
         "timeout_s": 60.0,
     },
 }
@@ -316,7 +318,9 @@ _SESSION_INTS: dict[str, tuple[int, int]] = {
 
 _CURATION_INTS: dict[str, tuple[int, int]] = {
     "max_artifacts_per_run": (1, 32),
+    "max_titles_per_run": (1, 32),
     "max_tokens": (64, 1024),
+    "title_max_tokens": (32, 256),
 }
 _CURATION_FLOATS: dict[str, tuple[float, float]] = {
     "timeout_s": (5.0, 300.0),

@@ -20,6 +20,7 @@
 ./bin/gochujang artifacts                 # preservation + publication decisions
 ./bin/gochujang artifacts verify --recover # verify blobs; recover matching originals
 ./bin/gochujang artifacts curate          # bounded curation (usually automatic)
+./bin/gochujang titles --limit 4         # backfill post-session titles (usually automatic)
 ./bin/gochujang memory "query"
 ./bin/gochujang pause | resume | stop
 ./bin/gochujang watch
@@ -164,7 +165,7 @@ GOCHUJANG_NIGHT_MODE=free ./scripts/gochujang-overnight.sh start
   episode titled `Free session: ...` (tag `free-session`) with counts, action
   digest, and recent model text. `gochujang trail` and the Observatory show it like
   any other real session; there is no schema change.
-- **Continuity:** files under `/lab` persist between sessions. No earlier
+- **Continuity:** files under `/` persist between sessions. No earlier
   episode, question, note, observation, or artifact list is injected, and no
   observation export is written. Free-mode episodes/observations are excluded
   from open/wander continuity briefs and exports, so the two contexts do not
@@ -174,7 +175,7 @@ GOCHUJANG_NIGHT_MODE=free ./scripts/gochujang-overnight.sh start
 The older open/wander prompts and forced-tool/finalization behavior are
 unchanged, so `--mode open` remains the comparison baseline.
 
-Routine host telemetry is not listed either.  `local.lab_tree` remains.  If a
+Routine host telemetry is not listed either.  `local.workspace_tree` remains.  If a
 genuine investigation needs a host measurement, call it with a brief reason:
 
 ```sh
@@ -236,6 +237,16 @@ model server, is bounded by `[curation]` in `config/gochujang.toml`, and cannot
 override the deterministic publication policy. If the model is unavailable or a
 decision is uncertain/malformed, the artifact is withheld for that publication
 and its bytes stay in `state/artifact-store/`; no operator action is required.
+The same between-session hook requests a short human title for each finished
+session (stored in `sessions.config_json.curated_title`, never shown to Gochu).
+`./bin/gochujang titles --limit N` backfills existing finished sessions when the
+model server is available and no research session is active.
+
+Files written under `/artifacts` by `python_run` or `shell_run` are
+auto-registered after the run, like `fs_write`.  A script that creates a plot
+PNG therefore produces a registered, eligible image artifact without needing
+the model to remember an admin call.  At most 100 changed files are registered
+per run; the result lists them under `artifacts`.
 `artifact_recovery.publication.redacted_fields` reports journal/notes/activity
 fields that quoted a withheld artifact and were replaced by a marker in the
 published snapshot.

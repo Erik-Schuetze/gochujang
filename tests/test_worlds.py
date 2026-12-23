@@ -290,7 +290,7 @@ class RegistrySurfaceTests(unittest.TestCase):
         self.assertNotIn("synthetic", names)
         self.assertEqual(names[:1], ["local"])
         local = registry.get("local")
-        self.assertEqual([a["name"] for a in local.actions()], ["lab_tree"])
+        self.assertEqual([a["name"] for a in local.actions()], ["workspace_tree"])
         with self.assertRaises(WorldError):
             local.observe("cpu_freq")
         obs = local.observe("cpu_freq", {"reason": "checking a rendering stall"})
@@ -331,7 +331,7 @@ class LocalWorldTests(unittest.TestCase):
         self.assertGreater(obs.features["mean_ms"], 0)
         self.assertEqual(obs.features["reps"], 3)
 
-    def test_lab_tree_does_not_follow_symlinks(self):
+    def test_workspace_tree_does_not_follow_symlinks(self):
         """A model-planted lab symlink must not leak host size/existence."""
         host_file = Path(self.tmp.name) / "host_secret.bin"
         host_file.write_bytes(b"x" * 1_000_000)
@@ -340,14 +340,14 @@ class LocalWorldTests(unittest.TestCase):
         real = self.paths.lab / "real.txt"
         real.write_bytes(b"abc")
 
-        obs = self.world.observe("lab_tree", {"depth": 3})
+        obs = self.world.observe("workspace_tree", {"depth": 3})
         expected_bytes = os.lstat(link).st_size + os.lstat(real).st_size
         self.assertEqual(obs.features["bytes"], expected_bytes)
         self.assertLess(obs.features["bytes"], 1_000_000)
         self.assertEqual(obs.features["files"], 2)
 
         disk = self.world.observe("disk")
-        self.assertEqual(disk.features["lab_bytes"], expected_bytes)
+        self.assertEqual(disk.features["workspace_bytes"], expected_bytes)
 
 
 # --------------------------------------------------------------------------

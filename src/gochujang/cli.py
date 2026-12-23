@@ -236,12 +236,20 @@ def cmd_run(args) -> int:
             _print_json(result)
             states.append(str(result.get("state")))
             # Between sessions, spend a small bounded budget on public-artifact
-            # curation using the already-running model server.  Curation never
-            # touches research memory and its failure only withholds artifacts.
+            # curation and presentation titles using the already-running model
+            # server.  Neither sees a session prompt/tool surface, touches
+            # research memory, or changes research behavior; failure only
+            # withholds a decision/title.
             if not args.mock and args.mode != "synthetic":
                 try:
                     from .artifact_curation import curate_pending_artifacts
                     curate_pending_artifacts(paths, cfg, backend=backend)
+                except Exception:  # noqa: BLE001 - never affect research
+                    pass
+                try:
+                    from .session_titles import curate_pending_session_titles
+                    curate_pending_session_titles(
+                        paths, cfg, backend=backend, store=store)
                 except Exception:  # noqa: BLE001 - never affect research
                     pass
             # Best-effort, detached publication after each session.  It never
@@ -493,6 +501,16 @@ def _artifact_curate(paths, cfg, store: Store, args) -> int:
     return 0 if report.get("ok") else 1
 
 
+def cmd_titles(args) -> int:
+    paths, cfg = _ctx(args)
+    paths.ensure()
+    from .session_titles import curate_pending_session_titles
+    report = curate_pending_session_titles(
+        paths, cfg, max_sessions=args.limit)
+    _print_json(report)
+    return 0 if report.get("ok") else 1
+
+
 def cmd_artifacts(args) -> int:
     paths, cfg = _ctx(args)
     store = Store(paths)
@@ -668,6 +686,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-bytes", type=int, default=65536,
                     help="show preview limit (default 65536)")
     sp.set_defaults(func=cmd_artifacts)
+
+    sp = sub.add_parser(
+        "titles", help="generate human titles for finished sessions")
+    sp.add_argument("--limit", type=int, default=None,
+                    help="max sessions to title in this run")
+    sp.set_defaults(func=cmd_titles)
 
     sp = sub.add_parser("config", help="print effective configuration")
     sp.set_defaults(func=cmd_config)

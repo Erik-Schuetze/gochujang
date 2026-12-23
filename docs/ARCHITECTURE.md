@@ -19,12 +19,12 @@ owned, text-only                 │
                     ┌────────────┴────────────┐
                     ▼                         ▼
              bwrap sandbox              web fetch policy
-        /lab only, no net, no GPU    harness egress, read-only
+        workspace at /, no net, no GPU  harness egress, read-only
 ```
 
-The agent never receives host paths and never opens the database. The sandbox
-mounts only `lab/`; experiments run from a frozen copy under `state/`, with
-`lab/` mounted read-only at `/lab/input`.
+The agent never receives host paths and never opens the database. The host
+workspace `lab/` is mounted as the sandbox root `/`; experiments run from a
+frozen copy under `state/`, with the workspace mounted read-only at `/input`.
 
 `bin/gochujang-api` is a separate read-only process with its own lifecycle. It opens
 `state/gochujang.db` with `mode=ro`/`query_only=ON`, reads status exports and
@@ -38,7 +38,10 @@ Registration copies the exact bytes into
 `state/artifact-store/blobs/<sha256>` before the artifact row is written. The
 store is content-addressed and append-only; editing or deleting a working file
 never changes what was registered. Recovery from an original is allowed only
-when its hash and size still match the registration.
+when its hash and size still match the registration. `fs_write`, `python_run`
+and `shell_run` auto-register new or changed regular files under
+`/artifacts`, so binary outputs such as PNG plots are preserved without a
+separate registration tool call.
 
 Preservation is unconditional within resource limits; public availability is
 not. Between research sessions the harness asks the already-running local model
@@ -59,11 +62,23 @@ executed, and links are nofollow). The curator's additional content screen is
 specific to artifact bodies, where the Observatory's previews and downloads
 would otherwise expose the whole file.
 
+## Presentation titles
+
+Session headings are post-session presentation metadata, not part of Gochu's
+session. Between sessions the isolated title curator receives one bounded record
+of the finished session (notes, questions, experiments, artifacts, tool calls
+and model reasoning excerpts) and returns a short title. The title is stored in
+`sessions.config_json.curated_title` with the model name and timestamp; the
+SQLite schema and read-only API shape are unchanged. Running, paused, mock and
+synthetic sessions are skipped, and unavailable/malformed responses leave the
+session untitled for retry. The Observatory prefers that title, then a
+model-authored episode title, then a plain status label; raw ids are secondary.
+
 ## One session
 
 1. Acquire the session flock; mark stale `running` sessions interrupted.
 2. Create a `sessions` row; reseed the synthetic noise stream for this session;
-   write `/lab/in/observations.json`; assemble a compact brief from recent
+   write `/in/observations.json`; assemble a compact brief from recent
    episodes, open questions, unresolved predictions, recent theories, notes,
    non-held-out observations and artifacts. Mock plumbing runs are excluded.
 3. Loop while budgets allow: model call -> tool calls -> harness records. A

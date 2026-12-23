@@ -168,17 +168,21 @@ diagnostics_in_open = false
 context_budget_tokens = 20000
 tool_output_bytes = 8192
 max_model_turns = 10
-# Per-session ceiling on new lab files (including zero-byte files).  A byte
+# Per-session ceiling on new workspace files (including zero-byte files).  A byte
 # budget alone does not bound inode use: 20,000 empty files cost zero bytes
 # but can exhaust a filesystem and slow every accounting scan.
 max_files_hard = 2000
 
 [curation]
-# Autonomous public-artifact curation between research sessions.  The local
-# model server is reused; no external API and no second resident model.
+# Autonomous public-artifact curation and post-session title generation between
+# research sessions.  The local model server is reused; no external API and no
+# second resident model.  Both see only the recorded result, never the session
+# prompt or tool surface.
 enabled = true
 max_artifacts_per_run = 4
+max_titles_per_run = 4
 max_tokens = 256
+title_max_tokens = 96
 timeout_s = 60.0
 
 [api]

@@ -42,16 +42,17 @@ time: each would load a 50-60 GB model on the same 24 GiB card.
 
 ## Sandbox
 
-`bwrap` 0.13 works. The validated recipe binds `/usr`, `/lib`, `/lib64` and a few
-`/etc` files read-only, tmpfs over `/tmp /home /run /root`, binds the lab at
-`/lab`, and uses `--unshare-all --die-with-parent --new-session --clearenv`.
+`bwrap` 0.13 works. The validated recipe binds the host workspace at the
+sandbox root `/` first, overlays `/usr`, `/lib`, `/lib64` and a few `/etc` files
+read-only and tmpfs over `/tmp /home /run /root`, and uses `--unshare-all
+--die-with-parent --new-session --clearenv`.
 
 Verified canaries (also run by `gochujang doctor`):
 
 - host canary file is invisible;
 - network connection to SearXNG is blocked;
 - `/dev/kfd` is absent;
-- writes to `/lab` succeed;
+- writes to `/` (outside reserved system mounts) succeed;
 - writes to `/tmp` succeed;
 - writes to `/usr` fail;
 - numpy and matplotlib import and a PNG renders.

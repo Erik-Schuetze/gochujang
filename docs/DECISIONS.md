@@ -262,3 +262,54 @@ still **Gochu**.
   template still say `You are GOCHU`; prose about the pet/agent's observations,
   state, workshop, journal and behaviour keeps the name Gochu. Project,
   software, API, harness and deployment references use Gochujang.
+
+## D20: Presentation titles are post-session metadata; sandbox artifacts auto-register
+
+The Observatory needs human-readable session headings without giving Gochu a
+signal that it is being watched.  Two presentation gaps are handled in the
+harness and observatory, not in the model's context:
+
+- **Post-session titles.** Between research sessions, `session_titles` asks the
+  already-running local model (the same isolated, tool-free curator used for
+  artifacts) for one short title from a bounded, untrusted-delimited record of
+  the finished session: notes, questions, experiments, artifacts, tool calls
+  and reasoning excerpts.  Running, paused, mock and synthetic sessions are
+  skipped.  The title and model name are stored in `sessions.config_json`
+  (`curated_title`, `curated_title_at`, `curated_title_model`), leaving the
+  research record and SQLite schema unchanged.  A malformed, mismatched or
+  unavailable response leaves the session untitled for a later retry.
+  `gochujang titles` backfills finished sessions.  Nothing about this process
+  is added to Gochu's prompt, tools, memory or environment.
+- **Human Observatory headings.** The observatory prefers `curated_title`,
+  then the newest model-authored episode title, then a plain status fallback
+  such as `Free session in progress`.  Raw session ids move to secondary
+  metadata.  The home page also carries a short description of Gochujang and
+  Gochu without an em dash.
+- **Durable sandbox outputs.** Free mode deliberately lacks
+  `artifact_register`, but plots and data files are commonly written by
+  Python or shell scripts.  `python_run` and `shell_run` now compare the
+  `/lab/artifacts` tree against a pre-run snapshot and auto-register every new
+  or changed regular file with the protected content-addressed store, source
+  `python_run`/`shell_run`, and its detected media type.  The same write
+  budgets, symlink refusal and mock-session scope rules apply; at most 100
+  files are registered per run.  Image artifacts remain eligible under the
+  deterministic publication policy and render through the Observatory image
+  view; the API no longer appends a charset parameter to binary image types.
+
+## D21: Gochu's workspace is `/`, not `/lab`
+
+The model-facing workspace root is now plain `/`: prompts, tool schemas, tool
+results, briefs, `workspace_tree`, and sandbox paths all use `/notes`,
+`/artifacts`, `/experiments`, `/out`, `/in`, and so on. The host directory
+`lab/` remains the internal storage location for compatibility with existing
+artifacts, snapshots and API metadata; model-facing paths are translated at the
+tool boundary (`lab/...` in records, `/...` to the agent). `/lab/...` is still
+accepted as a quiet compatibility alias in path inputs.
+
+The sandbox binds the workspace at `/` and overlays the read-only system mounts
+and tmpfs mountpoints on reserved top-level names (`usr`, `bin`, `lib`, `lib64`,
+`etc`, `proc`, `dev`, `tmp`, `home`, `run`, `root`). Those names are hidden from
+`fs_list` and the workspace tree, rejected by host file tools, and pre-created
+by `Paths.ensure()` so they never count as model-created entries. Experiments
+mount the workspace read-only at `/input`; the private compute probe remains at
+`/gochujang-code`.

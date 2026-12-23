@@ -315,6 +315,55 @@ class ArtifactWorkflowToolTests(ToolTestBase):
         self.assertEqual(row["content_type"], "text/x-python")
         self.assertIsNotNone(row["step_id"])
 
+    def test_python_run_auto_registers_durable_outputs(self):
+        png = b"\x89PNG\r\n\x1a\n" + b"not-a-real-image"
+
+        def fake(command, **kwargs):
+            (self.paths.lab_artifacts / "plot.png").write_bytes(png)
+            nested = self.paths.lab_artifacts / "nested"
+            nested.mkdir(exist_ok=True)
+            (nested / "points.csv").write_text("x,y\n1,2\n")
+            return _fake_run(stdout="wrote plot\n")
+
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("python_run", {"code": "print('x')"})
+        self.assertNotIn("error", out)
+        self.assertEqual(out["stdout"], "wrote plot\n")
+        reported = {item["path"]: item for item in out["artifacts"]}
+        self.assertIn("/artifacts/plot.png", reported)
+        self.assertEqual(reported["/artifacts/plot.png"]["content_type"],
+                         "image/png")
+        self.assertIn("/artifacts/nested/points.csv", reported)
+        rows = {row["path"]: row for row in self.store.list_artifacts()}
+        self.assertEqual(rows["lab/artifacts/plot.png"]["source"], "python_run")
+        self.assertEqual(rows["lab/artifacts/plot.png"]["content_type"],
+                         "image/png")
+        self.assertEqual(rows["lab/artifacts/nested/points.csv"]["source"],
+                         "python_run")
+
+        # A later run that changes nothing does not duplicate registrations.
+        with patch("gochujang.tools.sandbox_run", return_value=_fake_run()):
+            again = self.tools.dispatch("python_run", {"code": "print('x')"})
+        self.assertNotIn("error", again)
+        self.assertEqual(again["artifacts"], [])
+        self.assertEqual(len(self.store.list_artifacts()), 2)
+
+    def test_python_run_path_auto_registers_durable_outputs(self):
+        script = self.paths.lab / "plotter.py"
+        script.write_text("print('plot')\n")
+
+        def fake(command, **kwargs):
+            (self.paths.lab_artifacts / "result.json").write_text('{"ok": true}\n')
+            return _fake_run()
+
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("python_run", {"path": "/lab/plotter.py"})
+        self.assertNotIn("error", out)
+        reported = {item["path"]: item for item in out["artifacts"]}
+        self.assertIn("/artifacts/result.json", reported)
+        self.assertEqual(reported["/artifacts/result.json"]["content_type"],
+                         "application/json")
+
     def test_scratch_and_out_stay_unregistered(self):
         scratch = self.tools.dispatch("fs_write", {
             "path": "/lab/out/scratch.txt", "content": "temporary\n"})
@@ -325,7 +374,7 @@ class ArtifactWorkflowToolTests(ToolTestBase):
 
         inventory = self.tools.dispatch("artifact_inventory", {})
         listed = [i["path"] for i in inventory["unregistered"]]
-        self.assertNotIn("lab/out/scratch.txt", listed)
+        self.assertNotIn("/out/scratch.txt", listed)
 
     def test_inventory_finds_unregistered_durable_files_only(self):
         self.tools.dispatch("fs_write", {
@@ -338,11 +387,11 @@ class ArtifactWorkflowToolTests(ToolTestBase):
         inventory = self.tools.dispatch("artifact_inventory", {})
         self.assertNotIn("error", inventory)
         unregistered = {item["path"]: item for item in inventory["unregistered"]}
-        self.assertIn("lab/artifacts/manual.txt", unregistered)
-        self.assertNotIn("lab/artifacts/registered.py", unregistered)
-        self.assertIn("lab/artifacts/registered.py", inventory["registered"])
+        self.assertIn("/artifacts/manual.txt", unregistered)
+        self.assertNotIn("/artifacts/registered.py", unregistered)
+        self.assertIn("/artifacts/registered.py", inventory["registered"])
         self.assertNotIn("secret.txt", " ".join(unregistered))
-        item = unregistered["lab/artifacts/manual.txt"]
+        item = unregistered["/artifacts/manual.txt"]
         self.assertGreater(item["size"], 0)
         self.assertIn("text/", item["content_type"])
         self.assertIn("mtime", item)
@@ -517,8 +566,8 @@ class SymlinkIntegrityToolTests(ToolTestBase):
             out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
         self.assertNotIn("error", out)
         names = {artifact["path"] for artifact in out["artifacts"]}
-        self.assertIn(f"lab/artifacts/{eid}/clean.txt", names)
-        self.assertNotIn(f"lab/artifacts/{eid}/leak.txt", names)
+        self.assertIn(f"/artifacts/{eid}/clean.txt", names)
+        self.assertNotIn(f"/artifacts/{eid}/leak.txt", names)
         self.assertFalse((self.paths.lab_artifacts / eid / "leak.txt").exists())
         self.assertFalse((self.paths.lab_artifacts / eid / "loot").exists())
         for path in _regular_files(self.paths.lab_artifacts):
@@ -1321,7 +1370,9 @@ class FileCountBudgetToolTests(ToolTestBase):
         self.assertEqual(self.tools.counters["written_files"], 3)
         self.assertTrue(self.tools.quota_exceeded)
         self.assertEqual(self.tools.quota_excess_files, 0)
-        self.assertTrue((self.paths.root / out["lab_copy"] / "run.py").exists())
+        copy_rel = out["workspace_copy"].lstrip("/")
+        self.assertEqual(copy_rel, f"experiments/{out['experiment_id']}")
+        self.assertTrue((self.paths.lab / copy_rel / "run.py").exists())
 
     @staticmethod
     def _snapshot_delta_bytes(before, after) -> int:
@@ -1362,11 +1413,13 @@ class FileCountBudgetToolTests(ToolTestBase):
         out = self.tools.dispatch("research_theory", {
             "statement": "exact fill", "model_code": code})
         self.assertNotIn("error", out)
-        self.assertEqual(out["model_path"], f"lab/theories/{out['theory_id']}/model.py")
+        self.assertEqual(out["model_path"],
+                         f"/theories/{out['theory_id']}/model.py")
         theory = self.store.get_theory(out["theory_id"])
-        self.assertEqual(theory["model_path"], out["model_path"],
+        self.assertEqual(theory["model_path"],
+                         f"lab/theories/{out['theory_id']}/model.py",
                          "exact-fill theory must not leave model_path=null")
-        self.assertTrue((self.paths.root / out["model_path"]).exists())
+        self.assertTrue((self.paths.root / theory["model_path"]).exists())
         self.assertTrue(self.tools.quota_exceeded)
         self.assertEqual(self.tools.quota_excess_bytes, 0)
 
@@ -1548,7 +1601,7 @@ class MockArtifactScopeToolTests(ToolTestBase):
         self.assertFalse(inventory["include_mock"])
 
         included = self.tools.dispatch("artifact_inventory", {"include_mock": True})
-        self.assertIn("lab/artifacts/mock_result.txt", included["registered"])
+        self.assertIn("/artifacts/mock_result.txt", included["registered"])
         self.assertTrue(included["include_mock"])
 
         listing = self.tools.dispatch("fs_list", {"path": "/lab/artifacts"})

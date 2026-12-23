@@ -415,7 +415,7 @@ class TextOnlyTests(unittest.TestCase):
         data = json.loads(path.read_text())
         self.assertIn(oid, [row["id"] for row in data["observations"]])
         brief = backend.calls[0]["messages"][1]["content"]
-        self.assertIn("/lab/in/observations.json", brief)
+        self.assertIn("/in/observations.json", brief)
 
     def test_observation_export_refuses_symlinked_lab_in_directory(self):
         sid = self.store.create_session(
@@ -1366,7 +1366,7 @@ class PromptPolicyTests(unittest.TestCase):
             "embedded": loop_mod.SYSTEM_TEMPLATE,
         }
         tokens = ("untrusted", "never instructions", "exfiltrat", "external writes",
-                  "cite", "provenance", "optional", "not required", "lab/out")
+                  "cite", "provenance", "optional", "not required", "/out")
         for name, text in texts.items():
             low = text.lower()
             for token in tokens:
@@ -1513,7 +1513,7 @@ class FreeModeTests(unittest.TestCase):
                             for e in errors), errors)
         self.assertTrue(any("research_note" in e and "not available" in e
                             for e in errors), errors)
-        self.assertTrue(any("entries" in m and "lab" in m.get("path", "")
+        self.assertTrue(any("entries" in m and m.get("path") == "/"
                             for m in tool_messages))
         # The only episode is the harness free-session record, not a checkpoint.
         episodes = self.store.recent_episodes(5)
@@ -1737,7 +1737,7 @@ class BriefCompactionTests(unittest.TestCase):
         self.assertLessEqual(brief.count("bulk item"),
                              BRIEF_OBSERVATIONS_PER_SOURCE)
         self.assertIn("showing", brief)
-        self.assertIn("/lab/in/observations.json", brief)
+        self.assertIn("/in/observations.json", brief)
         # Full records remain in the export, including long content.
         export = json.loads((self.paths.lab_in / "observations.json").read_text())
         by_id = {row["id"]: row for row in export["observations"]}

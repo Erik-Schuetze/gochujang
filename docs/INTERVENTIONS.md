@@ -194,3 +194,42 @@ the renamed env vars and wire fields match before updating pinned digests.
 security, curation, e2e, probe/doctor) and the Go observatory test suite pass
 with the renamed identifiers. See `docs/DECISIONS.md` D19 and the migration
 section in `docs/RUNBOOK.md`.
+
+## 2026-12-23 — observatory titles, home intro, and sandbox artifact preservation
+
+**Change.**
+
+- Added `session_titles`: a bounded, isolated post-session call to the running
+  local model generates a short human title for finished real sessions from the
+  recorded result only. Titles are stored in `sessions.config_json`
+  (`curated_title`, `curated_title_at`, `curated_title_model`), never in
+  Gochu's prompt, tools or restored memory. `gochujang titles --limit N`
+  backfills; `gochujang run` does it automatically between sessions.
+- `python_run` and `shell_run` now auto-register new or changed regular files
+  under `/lab/artifacts` after each run, using the protected content-addressed
+  store and write budgets. This closes the free-mode gap where PNG/data outputs
+  existed on disk but no artifact row reached the API/observatory. The API
+  keeps binary image content types free of a charset parameter.
+- Observatory: session pages prefer `curated_title`, then model-authored
+  episode titles, then plain status labels; raw ids move to the eyebrow/ledger.
+  Archive, journal, activity and episode links use the same human labels. The
+  home page carries a short Gochujang/Gochu description div with no em dash.
+  Image artifacts are classified as images even when an older payload omits a
+  specific media type, and the image view/template is covered by tests.
+
+**Verification.** Targeted Python tests (`test_session_titles`, `test_tools`,
+API/curation checks) and the Go observatory web tests cover file registration,
+title parsing/storage/retry/scope, home copy without em dash, human session
+headings, and PNG classification/template/proxy rendering.
+
+## 2026-12-23 — workspace root `/` and greenfield reset
+
+**Change.** Removed the model-facing `/lab` namespace and wording. Prompts,
+tool descriptions/results, briefs and `LocalWorld` (`workspace_tree`,
+`workspace_bytes`, `workspace_files`) now present the workspace as `/`. The
+bubblewrap sandbox binds the host workspace at `/` with read-only system mounts
+and tmpfs overlays on reserved top-level names; host tools reject those names,
+hide them from listings, and pre-create mountpoint placeholders so they are not
+charged as model writes. Experiments mount the workspace read-only at `/input`.
+Internal database/snapshot paths remain `lab/...` for compatibility; legacy
+`/lab/...` tool inputs are still accepted.

@@ -21,7 +21,7 @@ from . import util
 from .api.serialize import sanitize_public
 from .backend import BackendError, ChatResult
 from .db import SYNTHETIC_WORLDS, research_session_sql
-from .tools import FREE_TOOL_NAMES, SessionTools, tool_schemas
+from .tools import FREE_TOOL_NAMES, SessionTools, _logical_from_db, tool_schemas
 
 
 @contextmanager
@@ -41,7 +41,7 @@ def session_lock(paths):
             fh.close()
 
 
-SYSTEM_TEMPLATE = """You are GOCHU, an open-ended artificial naturalist with a lab.
+SYSTEM_TEMPLATE = """You are GOCHU, an open-ended artificial naturalist with a workspace.
 
 There is no assigned topic, curriculum, or task list. You may read, think,
 build, calculate, browse, follow a connection, or stop. Strange, obscure, or
@@ -71,8 +71,8 @@ Work in short cycles:
   experiment_propose and run it. Experimentation is one tool among several, not
   a requirement, and many interests need no measurement at all.
 - Write long code with fs_write(append=true) in chunks, then python_run(path=...).
-- `/lab/out` is scratch and status export, not research evidence. Put genuine
-  outputs under `/lab` and register them with artifact_register.
+- `/out` is scratch and status export, not research evidence. Put genuine
+  outputs under `/` and register them with artifact_register.
 - Use memory_search before repeating work. Cite observation ids.
 - Prefer concrete description to claims about significance. Do not inflate
   novelty, extract a lesson from every event, or write a summary because a
@@ -114,7 +114,7 @@ FREE_SYSTEM_TEMPLATE = """A sandboxed workspace and tools are available. No task
 There is no required output, goal, or activity. You may use the tools, read
 and write files, run code, use the available surfaces, or do nothing. You
 may switch direction or abandon a line of work at any time. If you stop
-calling tools, the session ends. Files under /lab persist between sessions;
+calling tools, the session ends. Files under / persist between sessions;
 no summary of earlier sessions is restored automatically.
 """
 
@@ -139,7 +139,7 @@ recorded. Call finish if you are done; only the finish tool is offered."""
 # observations (investigation, artifact, surprise) are preferred, then the most
 # recent rows, subject to per-(world,source) and per-world caps.  Held-out probes
 # remain omitted from ordinary briefs by policy.  Full rows stay in the database
-# and in /lab/in/observations.json.
+# and in /in/observations.json.
 BRIEF_OBSERVATIONS_MAX = 16
 BRIEF_OBSERVATIONS_PER_SOURCE = 4
 BRIEF_OBSERVATIONS_PER_WORLD = 8
@@ -248,7 +248,7 @@ REPAIR_PROMPT = (
     "You are still in the same session. Your previous tool argument was too large or "
     "its JSON was malformed. Do not resend it; the next tool argument must be under "
     "~2 KB. Do not paste observation tables into code: they are already in "
-    "/lab/in/observations.json. For longer code, write it with fs_write(append=true) "
+    "/in/observations.json. For longer code, write it with fs_write(append=true) "
     "in small chunks, then run python_run(path=...) (or experiment_propose with "
     "code_path=...). Keep arguments small and valid JSON. Continue the "
     "investigation, and remember to checkpoint before the budget ends.")
@@ -602,7 +602,7 @@ class SessionRunner:
         session itself: an ordinary open brief must not inherit a calibration
         transcript just because synthetic worlds are configured as visible.
         Free-mode sessions are also isolated from ordinary research briefs and
-        exports; their files still persist under /lab, and free mode itself
+        exports; their files still persist under /, and free mode itself
         starts with no restored brief.
         """
         return research_session_sql(
@@ -871,10 +871,10 @@ class SessionRunner:
                 parts.append(
                     f"  showing {len(recent_obs)} of {len(candidate_obs)} recent "
                     "observations; full records are in the database and "
-                    "`/lab/in/observations.json`")
+                    "`/in/observations.json`")
         if (self.paths.lab_in / "observations.json").exists():
             parts.append("\n## Machine-readable record")
-            parts.append("- `/lab/in/observations.json` is a harness-written copy "
+            parts.append("- `/in/observations.json` is a harness-written copy "
                          "of recent observations (held-out probes excluded). Read "
                          "it instead of transcribing values by hand.")
         artifacts = self.store.recent_artifacts(
@@ -882,7 +882,9 @@ class SessionRunner:
         if artifacts:
             parts.append("\n## Recent artifacts")
             for a in artifacts:
-                parts.append(f"- `{a['id']}` {a['kind']}: {a['path']} ({a['name']})")
+                parts.append(
+                    f"- `{a['id']}` {a['kind']}: {_logical_from_db(a['path'])} "
+                    f"({a['name']})")
         activity = [
             row for row in self.store.recent_activity(
                 3, exclude_session=self.session_id,
@@ -1003,7 +1005,7 @@ class SessionRunner:
         self.store.update_session(self.session_id, config_json=util.dumps(config))
 
     def _write_observation_export(self) -> str | None:
-        """Write a machine-readable copy of recent observations into /lab/in.
+        """Write a machine-readable copy of recent observations into /in.
 
         The model should not have to transcribe a table from the brief into code;
         that is where long, malformed tool arguments come from.  Held-out probes
@@ -1045,7 +1047,7 @@ class SessionRunner:
         util.safe_mkdir(self.paths.lab_in)
         util.safe_write_atomic(path, json.dumps(payload, indent=2, sort_keys=True,
                                                 ensure_ascii=False), mode=0o644)
-        return "lab/in/observations.json"
+        return "/in/observations.json"
 
     def _messages(self) -> list[dict[str, Any]]:
         model = self.backend.describe().get("model", "local")
@@ -1379,7 +1381,7 @@ class SessionRunner:
                             "tool arguments were not valid JSON or were too large. Do "
                             "not resend the same payload; the next argument must be "
                             "under ~2 KB. Observation data is at "
-                            "/lab/in/observations.json; read it instead of embedding "
+                            "/in/observations.json; read it instead of embedding "
                             "it. Write long code with fs_write(append=true) in small "
                             "chunks, then run python_run(path=...). If this repeats, "
                             "call checkpoint and finish.")}

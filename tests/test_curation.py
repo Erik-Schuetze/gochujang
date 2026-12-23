@@ -47,6 +47,19 @@ def _verdict(artifact_id: str, sha: str, recommendation: str = "eligible",
     })
 
 
+class ArtifactContentTypeTests(unittest.TestCase):
+    def test_images_and_text_get_appropriate_inline_headers(self) -> None:
+        from gochujang.api.artifacts import content_type
+        self.assertEqual(content_type("plot.png"), ("image/png", True))
+        self.assertEqual(content_type("photo.JPG"), ("image/jpeg", True))
+        self.assertEqual(content_type("note.md"),
+                         ("text/markdown; charset=utf-8", True))
+        self.assertEqual(content_type("data.json"),
+                         ("application/json; charset=utf-8", True))
+        self.assertEqual(content_type("page.html"),
+                         ("application/octet-stream", False))
+
+
 class PolicyTests(unittest.TestCase):
     def _eval(self, name: str, data: bytes, *, path: str | None = None):
         return evaluate_artifact(name, path or f"lab/{name}", data)
@@ -225,6 +238,17 @@ class CurationTests(unittest.TestCase):
         self.assertEqual(report["skipped"], "model-unavailable")
         self.assertEqual(self._decision(artifact_id), {})
         self.assertGreaterEqual(report["withheld"], 0)
+
+    def test_policy_only_raster_is_not_blocked_by_missing_model(self) -> None:
+        text_id, _sha, _size = self._artifact("note.txt", b"ordinary work\n")
+        png_id, _sha2, _size2 = self._artifact("plot.png", PNG)
+        self.cfg.data["server"]["port"] = 1
+        report = self._run(None)
+        self.assertEqual(report["skipped"], "model-unavailable", report)
+        self.assertEqual(report["eligible"], 1, report)
+        self.assertEqual(self._decision(png_id)["recommendation"], "eligible")
+        self.assertEqual(self._decision(png_id)["source"], "policy")
+        self.assertEqual(self._decision(text_id), {})
 
     def test_active_session_skips_curation(self) -> None:
         self._artifact("note.txt", b"ordinary work\n")

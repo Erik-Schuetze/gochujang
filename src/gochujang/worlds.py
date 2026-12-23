@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from . import net, util
-from .sandbox import (DEFAULT_WALL_S, RunResult,
+from .sandbox import (DEFAULT_WALL_S, WORKSPACE_SYSTEM_DIRS, RunResult,
                       resolve_timeout as sandbox_resolve_timeout,
                       run as sandbox_run)
 
@@ -267,11 +267,12 @@ class LocalWorld(World):
                 "GPU telemetry, process counts, disk use, entropy, and timing "
                 "probes. Values are shown; host paths are not."
             )
-        return ("Lab inventory and read-only files under /lab. Ordinary host "
+        return ("Workspace inventory and read-only files under /. Ordinary host "
                 "telemetry is not part of the default exploration surface.")
 
     def actions(self) -> list[dict[str, Any]]:
-        actions = [{"name": "lab_tree", "params": {"depth": "int 1-4 (default 3)"}}]
+        actions = [{"name": "workspace_tree",
+                    "params": {"depth": "int 1-4 (default 3)"}}]
         if self.diagnostics:
             actions += [
                 {"name": "cpu_freq", "params": {}},
@@ -289,6 +290,8 @@ class LocalWorld(World):
     def observe(self, action: str, params: dict[str, Any] | None = None,
                 *, heldout: bool = False) -> Observation:
         params = dict(params or {})
+        if action == "lab_tree":  # quiet compatibility with old records
+            action = "workspace_tree"
         handler = getattr(self, f"_observe_{action}", None)
         if handler is None:
             raise WorldError(f"local world has no action {action!r}")
@@ -408,26 +411,29 @@ class LocalWorld(World):
 
     def _observe_disk(self, params: dict) -> tuple[dict, str]:
         usage = shutil.disk_usage(self.root)
-        lab_bytes = 0
-        lab_files = 0
-        for dirpath, _dirs, files in os.walk(self.lab):
+        workspace_bytes = 0
+        workspace_files = 0
+        for dirpath, dirs, files in os.walk(self.lab):
+            if Path(dirpath) == self.lab.resolve():
+                dirs[:] = [d for d in dirs if d not in WORKSPACE_SYSTEM_DIRS]
             for name in files:
                 try:
-                    # lstat: never follow a model-planted symlink out of the lab
-                    # (existence/size leak; the symlink's own size is reported).
-                    lab_bytes += (Path(dirpath) / name).lstat().st_size
-                    lab_files += 1
+                    # lstat: never follow a model-planted symlink out of the
+                    # workspace (existence/size leak; the symlink's own size is
+                    # reported).
+                    workspace_bytes += (Path(dirpath) / name).lstat().st_size
+                    workspace_files += 1
                 except OSError:
                     pass
         features = {
             "free_gib": round(usage.free / 2**30, 2),
             "used_pct": round(100.0 * usage.used / usage.total, 2),
-            "lab_bytes": lab_bytes,
-            "lab_files": lab_files,
+            "workspace_bytes": workspace_bytes,
+            "workspace_files": workspace_files,
         }
         return features, (
             f"disk free {features['free_gib']} GiB ({features['used_pct']}% used); "
-            f"lab holds {lab_files} files, {lab_bytes} bytes"
+            f"workspace holds {workspace_files} files, {workspace_bytes} bytes"
         )
 
     def _observe_entropy(self, params: dict) -> tuple[dict, str]:
@@ -460,13 +466,15 @@ class LocalWorld(World):
             f"min {features['min_ms']}, max {features['max_ms']}, std {features['std_ms']}"
         )
 
-    def _observe_lab_tree(self, params: dict) -> tuple[dict, str]:
+    def _observe_workspace_tree(self, params: dict) -> tuple[dict, str]:
         depth = max(1, min(4, int(params.get("depth", 3))))
         base_depth = len(self.lab.parts)
         files = 0
         bytes_ = 0
         examples: list[str] = []
         for dirpath, dirs, names in os.walk(self.lab):
+            if Path(dirpath) == self.lab.resolve():
+                dirs[:] = [d for d in dirs if d not in WORKSPACE_SYSTEM_DIRS]
             rel_depth = len(Path(dirpath).parts) - base_depth
             if rel_depth >= depth:
                 dirs[:] = []
@@ -483,7 +491,7 @@ class LocalWorld(World):
                 if len(examples) < 8 and not name.startswith("."):
                     examples.append(f"{p.relative_to(self.lab)} ({size}B)")
         features = {"files": files, "bytes": bytes_, "depth": depth}
-        return features, f"lab tree: {files} files, {bytes_} bytes. Examples: {examples}"
+        return features, f"workspace tree: {files} files, {bytes_} bytes. Examples: {examples}"
 
     # convenience for the agent/tool layer
     def available_operators(self) -> list[str]:
