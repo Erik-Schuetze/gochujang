@@ -25,3 +25,6 @@ lab/.canary
 
 # Entire agent workspace is canonical locally; none of it is committed.
 lab/
+
+# Workstation-specific configuration (LAN endpoints, allowlists).
+config/local.toml

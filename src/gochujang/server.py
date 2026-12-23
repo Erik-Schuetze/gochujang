@@ -236,7 +236,7 @@ class ServerManager:
                 raise ServerError(f"mmproj not found: {mmproj}")
             argv += ["--mmproj", str(mmproj)]
         elif cfg.get("disable_mmproj_auto", True):
-            # b12977 may auto-discover a sibling projector; Gochu is text-only.
+            # llama.cpp may auto-discover a sibling projector; Gochu is text-only.
             argv.append("--no-mmproj")
         argv += ["--alias", self.alias,
                  "--host", self.host, "--port", str(self.port),

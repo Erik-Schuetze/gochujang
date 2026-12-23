@@ -78,19 +78,34 @@ source sequence. Rebuild the Gochujang API/publisher and the Observatory images
 before the cluster cutover; the wire key is now `gochujang`, the sync header is
 `X-Gochujang-Size`, and snapshot paths use `snapshot/gochujang.db`.
 
+## Local configuration (gitignored)
+
+Tracked `config/gochujang.toml` holds portable defaults only. Put host/LAN
+values in `config/local.toml`, which is ignored by git:
+
+```sh
+cp config/local.toml.example config/local.toml
+chmod 600 config/local.toml
+# edit [web].searxng, [api].allowed_networks, etc.
+```
+
+`config/local.toml` is merged after `gochujang.toml` and before validation; its
+effective values are included in the session config hash but are not published.
+The example file uses RFC 5737 documentation addresses only.
+
 ## Qwen4 model stack
 
 Gochu owns a Qwen4-35B-A3B server on `127.0.0.1:8083` for the duration of one
-session. It loads 62.3 GB of UD-Q8_K_XL weights plus a Q8_0 MTP head, so the
+session. It loads ~36.2 GB of UD-Q4_K_XL weights plus a Q8_0 MTP head, so the
 first load is slow and the card is nearly full during a session.
 
 Before the first run:
 
 ```sh
 pgrep -af 'Qwen4-35B-A3B'                 # expect nothing: no download in flight
-stat -c '%n %s' ~/scratch/miso-models/qwen4-35b-a3b-ud-q8k-xl/*.gguf
-# 40,530,169,952 and 21,760,487,616 for the two shards; 2,006,805,984 for MTP
-./bin/gochujang doctor --json                 # model/shard sizes, b12977, embedded template
+stat -c '%n %s' ~/models/qwen4-35b-a3b-ud-q4kxl/*.gguf
+# 24,719,106,144 and 11,520,258,240 for the two shards; 2,006,805,984 for MTP
+./bin/gochujang doctor --json                 # model/shard sizes, b13335, embedded template
 ```
 
 `doctor` fails on a partial download because `config/gochujang.toml` pins

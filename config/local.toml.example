@@ -1,0 +1,14 @@
+# Local workstation overrides (copy to config/local.toml; ignored by git).
+#
+# Use this file for values that are specific to one host or LAN: the real
+# SearXNG address, API allowlist CIDR, operator-specific paths, etc.  The
+# tracked config/gochujang.toml stays portable and contains only safe defaults.
+# Address examples below use RFC 5737 documentation ranges.
+
+[web]
+# Replace with your LAN SearXNG endpoint, e.g. http://<host>:8080
+searxng = "http://searxng.example:8080"
+
+[api]
+# CIDRs allowed to reach a LAN-bound read-only API.
+# allowed_networks = ["192.0.2.0/24"]

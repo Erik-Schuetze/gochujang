@@ -127,3 +127,7 @@ python3 -I -m unittest discover -s tests -v
 - Threads and the research graph are derived views over existing foreign keys;
   no thread/graph tables exist in M1.
 - Negative or inconclusive results are kept, not hidden.
+
+## License
+
+MIT — see `LICENSE`.

@@ -18,14 +18,14 @@ DEFAULTS: dict[str, Any] = {
     "server": {
         # Qwen4 needs llama.cpp b12977 or newer (qwen4exp support) and its MTP
         # head ships as a separate GGUF, so speculative decoding requires -md.
-        "binary": "~/.local/opt/llama.cpp/llama-b12977/llama-server",
-        # Unsloth dynamic Q8_K_XL, split over two shards.  llama.cpp follows
+        "binary": "~/.local/opt/llama.cpp/llama-b13335/llama-server",
+        # Unsloth dynamic Q4_K_XL, split over two shards.  llama.cpp follows
         # the -00001-of-00002 name pattern and loads the second shard itself.
-        "model": "~/scratch/miso-models/qwen4-35b-a3b-ud-q8k-xl/"
-                 "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+        "model": "~/models/qwen4-35b-a3b-ud-q4kxl/"
+                 "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
         # An int or one entry per shard; 0/[] disables the size check.
-        "model_size_bytes": [40530169952, 21760487616],
-        "draft_model": "~/scratch/miso-models/qwen4-35b-a3b-ud-q8k-xl/"
+        "model_size_bytes": [24719106144, 11520258240],
+        "draft_model": "~/models/qwen4-35b-a3b-ud-q4kxl/"
                        "mtp-Qwen4-35B-A3B-Q8_0.gguf",
         "draft_model_size_bytes": 2006805984,
         # Blank mmproj/template mean text-only and the GGUF's embedded chat
@@ -131,7 +131,7 @@ DEFAULTS: dict[str, Any] = {
         "python": "/usr/bin/python3",
     },
     "web": {
-        "searxng": "http://192.0.2.22:8080",
+        "searxng": "http://127.0.0.1:8080",
         "search_enabled": True,
         "fetch_enabled": True,
         "timeout_s": 15,
@@ -472,11 +472,19 @@ class Config:
 
 
 def load(paths: Paths) -> Config:
+    """Load defaults, the tracked config, and an optional gitignored local file.
+
+    ``config/gochujang.toml`` is portable and committed.  Workstation-specific
+    values (LAN search endpoint, allowed networks, etc.) belong in
+    ``config/local.toml``, which is gitignored and merged last.  Local values
+    are part of the effective configuration hash but are never published.
+    """
     cfg_path = paths.config / "gochujang.toml"
     data = copy.deepcopy(DEFAULTS)
-    if cfg_path.exists():
-        with open(cfg_path, "rb") as fh:
-            user = tomllib.load(fh)
-        data = _deep_merge(data, user)
+    for path in (cfg_path, paths.config / "local.toml"):
+        if path.exists():
+            with open(path, "rb") as fh:
+                user = tomllib.load(fh)
+            data = _deep_merge(data, user)
     _apply_clamps(data)
     return Config(data, cfg_path if cfg_path.exists() else None)

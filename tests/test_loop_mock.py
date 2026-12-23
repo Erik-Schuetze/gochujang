@@ -637,8 +637,22 @@ user_agent = "   "
         self.assertEqual(cfg.get("web.user_agent"),
                          "gochujang/0.1 (+https://gochujang.erik-schuetze.dev)")
         # Keys absent from an old file keep their defaults.
-        self.assertEqual(cfg.get("web.searxng"), "http://192.0.2.22:8080")
+        self.assertEqual(cfg.get("web.searxng"), "http://127.0.0.1:8080")
         self.assertFalse(cfg.get("synthetic.available_in_open"))
+
+    def test_local_toml_overrides_tracked_config(self) -> None:
+        (self.paths.config / "local.toml").write_text("""
+[web]
+searxng = "http://192.0.2.10:8080"
+
+[api]
+allowed_networks = ["192.0.2.0/24"]
+""")
+        cfg = load_config(self.paths)
+        self.assertEqual(cfg.get("web.searxng"), "http://192.0.2.10:8080")
+        self.assertEqual(cfg.get("api.allowed_networks"), ["192.0.2.0/24"])
+        # Tracked defaults still apply everywhere else.
+        self.assertEqual(cfg.get("budgets.tool_calls_hard"), 24)
 
     def test_non_dict_sections_fall_back_to_defaults(self) -> None:
         (self.paths.config / "gochujang.toml").write_text("""
@@ -653,7 +667,7 @@ available_in_open = "true"
 """)
         cfg = load_config(self.paths)
         # Full defaults, not just the clamped numeric subset.
-        self.assertEqual(cfg.get("web.searxng"), "http://192.0.2.22:8080")
+        self.assertEqual(cfg.get("web.searxng"), "http://127.0.0.1:8080")
         self.assertTrue(cfg.get("web.search_enabled"))
         self.assertEqual(cfg.get("web.max_download_bytes_per_session"), 52428800)
         self.assertTrue(cfg.get("discovery.enabled"))

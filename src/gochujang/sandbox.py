@@ -1044,7 +1044,7 @@ try:
 except Exception as exc:
     results['host_file'] = "blocked:" + type(exc).__name__
 try:
-    socket.create_connection(("192.0.2.22", 8080), 2); results['network'] = "FAILED_OPEN"
+    socket.create_connection(("192.0.2.1", 80), 2); results['network'] = "FAILED_OPEN"
 except Exception as exc:
     results['network'] = "blocked:" + type(exc).__name__
 results['gpu'] = "FAILED_OPEN" if os.path.exists('/dev/kfd') else "blocked"

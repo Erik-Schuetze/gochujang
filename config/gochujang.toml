@@ -3,17 +3,17 @@
 
 [server]
 # Qwen4 needs llama.cpp b12977 or newer (qwen4exp support).
-binary = "~/.local/opt/llama.cpp/llama-b12977/llama-server"
-# Unsloth dynamic Q8_K_XL, split over two shards.  llama.cpp follows the
+binary = "~/.local/opt/llama.cpp/llama-b13335/llama-server"
+# Unsloth dynamic Q4_K_XL, split over two shards.  llama.cpp follows the
 # -00001-of-00002 name pattern and loads the second shard itself.
-model = "~/scratch/miso-models/qwen4-35b-a3b-ud-q8k-xl/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"
+model = "~/models/qwen4-35b-a3b-ud-q4kxl/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
 # One entry per shard, or a single int for an unsplit file.  Empty or 0
 # disables the check.  A mismatch fails startup instead of letting llama.cpp
 # load a truncated GGUF.
-model_size_bytes = [40530169952, 21760487616]
+model_size_bytes = [24719106144, 11520258240]
 # Qwen4's MTP head is a separate GGUF; without -md, --spec-type draft-mtp
 # has nothing to draft with.
-draft_model = "~/scratch/miso-models/qwen4-35b-a3b-ud-q8k-xl/mtp-Qwen4-35B-A3B-Q8_0.gguf"
+draft_model = "~/models/qwen4-35b-a3b-ud-q4kxl/mtp-Qwen4-35B-A3B-Q8_0.gguf"
 draft_model_size_bytes = 2006805984
 # Blank means text-only and the GGUF's embedded chat template.  A configured
 # path must exist; it is never silently ignored.
@@ -46,7 +46,7 @@ spec_draft_n_max = 3
 attach = false
 # Fail closed if another process (a game, Miso) is already using the GPU.
 min_free_vram_mib = 4096
-# 51 GB cold load from a SATA SSD.
+# 36.2 GB cold load from local storage.
 start_timeout_s = 300
 
 [model]
@@ -117,7 +117,9 @@ output_bytes = 10485760
 python = "/usr/bin/python3"
 
 [web]
-searxng = "http://192.0.2.22:8080"
+# Local/LAN-specific values belong in config/local.toml (gitignored);
+# copy config/local.toml.example to start. This default is loopback only.
+searxng = "http://127.0.0.1:8080"
 # Read-only public web.  Both toggles fail closed: false refuses the tool call.
 search_enabled = true
 fetch_enabled = true
@@ -187,7 +189,7 @@ timeout_s = 60.0
 host = "127.0.0.1"
 port = 8091
 token_file = "state/api.token"
-allowed_networks = []          # e.g. ["192.0.2.0/24"]
+allowed_networks = []          # e.g. ["192.0.2.0/24"] (documentation range)
 cors_origins = []              # empty: no browser cross-origin access
 default_page_size = 50
 max_page_size = 500
