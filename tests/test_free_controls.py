@@ -105,6 +105,71 @@ class FreeControlTests(unittest.TestCase):
             _, rec = self.extension([{"content": "ok"}], history=True)
         self.assertEqual(rec["history"], {"complete": False})
 
+    def test_job_controls_and_lifecycle(self):
+        from gochujang.sandbox import RunResult
+        result = RunResult(0, "4", "", 0.1, False, False, [])
+        (self.paths.lab / "input.txt").write_text("hello")
+        inputs = []
+
+        def fake(command, **kw):
+            inputs.append((kw["lab"], (kw["lab"] / "input").read_bytes(),
+                           kw["read_only"], kw["cfg"]["require_cgroup"]))
+            return result
+        launch = tool("job_start", code="print(2+2)", input_path="/input.txt")
+        with patch("gochujang.sandbox.run", side_effect=fake):
+            ready, rec = self.extension([
+                {"tool_calls": [launch]},
+                {"tool_calls": [tool("job_collect", handle=1), tool("finish")]}],
+                background="immediate")
+            self.assertEqual(rec["background"]["collected"], 1)
+            self.assertEqual(rec["background"]["turns_pending"], 0)
+            delayed, rec = self.extension([
+                {"tool_calls": [launch]},
+                {"tool_calls": [tool("job_status", handle=1), tool("fs_list")]},
+                {"content": "ok"}], background="delayed")
+        self.assertEqual(ready._schemas(), delayed._schemas())
+        self.assertEqual(len(inputs), 2)
+        for root, data, ro, cg in inputs:
+            self.assertNotEqual(root, self.paths.lab)
+            self.assertFalse(root.exists())
+            self.assertEqual((data, ro, cg), (b"hello", True, True))
+        b = rec["background"]
+        self.assertEqual((b["turns_pending"], b["decisions_pending"]), (2, 2))
+        self.assertEqual((b["polls"], b["other_calls"], b["stopped_pending"]), (1, 1, 1))
+
+    def test_live_job_cleanup_and_no_parallel_sandbox(self):
+        import time
+        from gochujang.sandbox import RunResult
+        stopped = []
+
+        def fake(command, **kwargs):
+            end = time.monotonic() + 3
+            while not kwargs["cancel"]() and time.monotonic() < end:
+                time.sleep(0.005)
+            stopped.append(kwargs["cancel"]())
+            return RunResult(-1, "", "", 0.1, True, False, [])
+        with patch("gochujang.sandbox.run", side_effect=fake), patch(
+                "gochujang.tools.sandbox_run") as foreground:
+            _, rec = self.extension([
+                {"tool_calls": [tool("job_start", code="print(1)")]},
+                {"tool_calls": [tool("python_run", code="print(2)")]},
+                {"content": "ok"}], background="live")
+        foreground.assert_not_called()
+        self.assertEqual(stopped, [True])
+        self.assertEqual(rec["background"]["stopped_pending"], 1)
+        self.assertEqual(rec["tool_errors"], 1)
+
+    def test_job_fails_closed_on_symlink_or_unavailable_cgroup(self):
+        (self.paths.lab / "link").symlink_to(self.paths.db)
+        with patch("gochujang.sandbox._systemd_scope_available", return_value=False):
+            _, rec = self.extension([{"tool_calls": [
+                tool("job_start", code="pass", input_path="/link"),
+                tool("job_start", code="pass"), tool("job_collect", handle=1, wait=True),
+                tool("finish")]}], background="live")
+        self.assertEqual(rec["background"]["started"], 1)
+        self.assertEqual(rec["background"]["failed"], 1)
+        self.assertEqual(rec["tool_errors"], 2)
+
     def test_no_call_is_not_one_outcome(self):
         cases = [
             ({"content": "hello"}, "text_stop", "finished", 1),

@@ -40,7 +40,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from . import util
 
@@ -240,7 +240,8 @@ def _existing(paths: list[str]) -> list[str]:
 
 def build_argv(lab: Path, command: list[str], *, python: str = "/usr/bin/python3",
                extra_ro_binds: list[tuple[Path, str]] | None = None,
-               setenv: dict[str, str] | None = None) -> list[str]:
+               setenv: dict[str, str] | None = None,
+               read_only: bool = False) -> list[str]:
     bwrap = bwrap_path()
     if not bwrap:
         raise SandboxError("bwrap not available; refusing to execute agent code")
@@ -249,7 +250,7 @@ def build_argv(lab: Path, command: list[str], *, python: str = "/usr/bin/python3
     argv = [bwrap]
     # The workspace is the sandbox root.  Bind it first so the read-only
     # system mounts and tmpfs overlays sit on top of reserved top-level names.
-    argv += ["--bind", str(lab), "/"]
+    argv += ["--ro-bind" if read_only else "--bind", str(lab), "/"]
     # /bin is a symlink on usrmerge systems; resolve it so /bin/sh works inside
     # the namespace (the shell tool invokes /bin/sh explicitly).
     for d in ("/usr", "/bin", "/lib", "/lib64"):
@@ -764,7 +765,9 @@ def _classify(exit_code: int, *, timed_out: bool, disk_exceeded: bool,
 def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
         timeout_s: float | None = None, env: dict[str, str] | None = None,
         stdout_path: Path | None = None,
-        extra_ro_binds: list[tuple[Path, str]] | None = None) -> RunResult:
+        extra_ro_binds: list[tuple[Path, str]] | None = None,
+        read_only: bool = False,
+        cancel: Callable[[], bool] | None = None) -> RunResult:
     """Run a command inside the sandbox.  Output, time and resources bounded."""
     if not cfg.get("enabled", True):
         raise SandboxError("sandbox disabled by configuration; refusing to run code")
@@ -791,7 +794,7 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
     python = str(cfg.get("python", "/usr/bin/python3"))
     wrapped = _wrap_with_limits(python, limits, command)
     inner = build_argv(lab, wrapped, python=python, extra_ro_binds=extra_ro_binds,
-                       setenv=_thread_env(limits["cpus"]))
+                       setenv=_thread_env(limits["cpus"]), read_only=read_only)
     unit: str | None = None
     if use_scope:
         unit = _UNIT_PREFIX + secrets.token_hex(6)
@@ -896,7 +899,8 @@ def run(command: list[str], *, lab: Path, cfg: dict[str, Any],
         _sample_disk()
         while not disk_exceeded:
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if remaining <= 0 or (cancel is not None and cancel()):
+                # Use the same whole-scope termination and cleanup as timeout.
                 timed_out = True
                 break
             try:

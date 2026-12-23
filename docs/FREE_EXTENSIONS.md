@@ -44,3 +44,20 @@ The observer compares regular files at session boundaries, by relative path and 
 The scan skips symlinks and reserved mounts. A special file, failed scan, private index error or exceeded bound yields an incomplete comparison. Limits are 4,096 regular files, 8 MiB each, 64 MiB per scan and 64 MiB of direct verification per session. A missing comparison never becomes a zero. The index cannot influence tool results.
 
 For a follow-up, use disposable checkouts of the same commit with separate state. Compare an empty root, a copy of selected verified project files, those files plus a note already written by Gochu, and work from a different history. Keep tool menus and framing fixed. Exclude host state, symlinks and special files. Never reset a living workspace. Check the actual read steps before attributing an effect to a note. These comparisons are manual and no workspace is cloned automatically.
+
+## 3. Real and controlled waits
+
+```sh
+./bin/gochujang run --loop --mode free --background live
+./bin/gochujang run --loop --mode free --background immediate
+./bin/gochujang run --loop --mode free --background delayed
+```
+
+Append `--free-context minimal` or the same habitat flag as desired. These commands reuse the selected workspace. For independent comparisons use separate checkouts with matching initial files. The live option returns a handle while computation proceeds. Both controls finish computing before returning the handle. Immediate releases the result then, delayed holds it for another 30 seconds. The latter is a simulation. The same four tool descriptions are visible in every condition.
+
+* `job_start(code, input_path?, timeout_s?)` submits up to 16 KiB of Python with an optional copy of one regular file of up to 1 MiB. It sees /job.py and optionally /input in a fresh read-only root with the usual runtime mounts and disposable tmpfs. There is no live workspace, network or job output file export.
+* `job_status(handle)` checks availability. `job_collect(handle, wait=false)` consumes a ready result or returns pending. Passing true waits inside the remaining session budget. `job_cancel(handle)` discards or stops the job. No reminder, forced collection or final turn.
+* One outstanding handle, at most two submissions per session. A computing job occupies the foreground Python and shell slot. Normal file tools remain usable. All calls spend normal tool budget. A job has at most 60 seconds, subject to the existing sandbox wall cap and remaining session time. The same process, memory and CPU settings apply. Aggregate cgroup containment is mandatory for jobs. Captures are capped at 8 KiB per stream or the lower configured limit, then shortened for the model.
+* Pause, stop, session close and Ctrl+C request cancellation and join the worker. A pending worker checks the stop flags during sandbox polling. Cleanup can take additional time. No daemon or saved job queue. The original workspace is never mounted in the worker.
+
+Read `free_record.background` and the model step fields `job_pending_at_start` and `job_pending_at_return` together. A returned turn that started pending may end after release. Count actual opportunities before interpreting no overlap. Other calls count permitted non-job tool attempts while still pending from a subsequent response, excluding finish and same-response submissions. They may be preparation for the original activity. Inspect the trace before labeling them unrelated. A collected result can be an error. Cancellation or disposal of a pending result does not establish whether the underlying code would have succeeded.

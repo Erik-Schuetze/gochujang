@@ -604,7 +604,7 @@ class SessionRunner:
     def __init__(self, *, paths, cfg, store, backend, registry, mode: str = "open",
                  trigger: str = "manual", window_id: str | None = None,
                  window_index: int | None = None, habitat: str | None = None,
-                 history: bool = False):
+                 history: bool = False, background: str | None = None):
         self.paths = paths
         self.cfg = cfg
         self.store = store
@@ -617,6 +617,7 @@ class SessionRunner:
         self.allowed_tools = None
         self.habitat = habitat
         self.history = history and mode == "free"
+        self.background = background if mode == "free" else None
         self.environment = None
         if habitat and mode != "free":
             raise ValueError("habitats require free mode")
@@ -634,6 +635,11 @@ class SessionRunner:
             if self.free_header not in ("standard", "minimal"):
                 raise ValueError("free.header must be standard or minimal")
             self.allowed_tools = FREE_PROFILES[self.free_profile]
+            if self.background:
+                from .background import MODES, NAMES
+                if self.background not in MODES:
+                    raise ValueError("invalid background mode")
+                self.allowed_tools = self.allowed_tools | NAMES
         self.session_id: str | None = None
         self.tools: SessionTools | None = None
         self.noise_salt: str | None = None
@@ -692,6 +698,7 @@ class SessionRunner:
                     "scaffold": self.paths.scaffold,
                     "habitat": self.habitat,
                     "history": self.history,
+                    "background": self.background,
                     "schema_sha256": util.sha256_text(util.dumps(self._schemas())),
                     "effort": self.cfg.get("server.reasoning_effort", "high"),
                     "synthetic_visible": self._include_synthetic,
@@ -1121,6 +1128,9 @@ class SessionRunner:
 
     def _schemas(self) -> list[dict[str, Any]]:
         schemas = tool_schemas(self.allowed_tools)
+        if self.background:
+            from .background import schemas as job_schemas
+            schemas.extend(job_schemas())
         if self.mode == "free" and (self.free_context == "minimal"
                                     or self.free_profile != "generic"):
             for schema in schemas:
@@ -1283,6 +1293,10 @@ class SessionRunner:
         self._export(state="restoring", extra={"budgets": self._budget_view(0, 0, 0)})
         status_mod.append_feed(self.paths, f"- {util.now_iso()} `{sid}` session started "
                                            f"(mode={self.mode}, stale={stale})")
+        jobs = None
+        if self.background:
+            from .background import Jobs
+            jobs = Jobs(self.tools, self.background, started + hard_wall)
         try:
             while model_calls < max_turns:
                 final_turn = (reserve_final_turn
@@ -1373,6 +1387,8 @@ class SessionRunner:
                         if str(schema.get("function", {}).get("name", ""))
                         == wanted]
                 try:
+                    if jobs:
+                        jobs.before_chat()
                     result = self.backend.chat(messages, turn_schemas,
                                                **chat_kwargs)
                 except BackendError as exc:
@@ -1395,6 +1411,9 @@ class SessionRunner:
                     state = "model_error"
                     error = error_text
                     break
+                pending_at_start = jobs.decision if jobs else None
+                if jobs:
+                    jobs.after_chat()
                 model_calls += 1
                 model_seconds += result.latency
                 usage = result.usage or {}
@@ -1414,6 +1433,8 @@ class SessionRunner:
                 step_n = store.next_step(sid, "model", "chat", "completed", {
                     "backend_finish_reason": result.finish_reason,
                     "request_max_tokens": call_max,
+                    **({"job_pending_at_start": pending_at_start,
+                        "job_pending_at_return": jobs.decision} if jobs else {}),
                     **({"response_kind": response_kind} if response_kind else {}),
                     "turn": model_calls, "tool_calls": [t.name for t in result.tool_calls],
                     "content": util.truncate(result.content, 8000),
@@ -1530,7 +1551,8 @@ class SessionRunner:
                             tool_result = {"error": refusal}
                         else:
                             self.tools.counters["tool_calls"] += 1
-                            tool_result = self.tools.dispatch(tc.name, tc.parsed)
+                            dispatch = jobs.dispatch if jobs else self.tools.dispatch
+                            tool_result = dispatch(tc.name, tc.parsed)
                             self._account_web_result(tc.name, tc.parsed, tool_result)
                     if self.mode == "free" and (self.free_context == "minimal"
                                                 or self.free_profile != "generic"):
@@ -1625,6 +1647,8 @@ class SessionRunner:
             error = f"{type(exc).__name__}: {exc}"
             raise
         finally:
+            if jobs:
+                jobs.close()
             if self.mode == "free":
                 episode_id = record_free_session(
                     store, self.paths, sid, state,
@@ -1670,6 +1694,8 @@ class SessionRunner:
                     config["free_record"]["habitat"] = self.environment
                 if continuity:
                     config["free_record"]["history"] = continuity.finish(sid, store)
+                if jobs:
+                    config["free_record"]["background"] = jobs.record
                 extra_fields["config_json"] = util.dumps(config)
             store.update_session(sid, ended_at=ended, status=state, summary=summary,
                                  **extra_fields)
