@@ -402,6 +402,15 @@ class FreeControlTests(unittest.TestCase):
             self.assertNotIn(marker, json.dumps(messages))
         self.assertTrue(all(c["tool_choice"] is None for c in calls))
 
+    def test_habitat_can_use_generic_tool_profile_explicitly(self):
+        self.cfg.data["free"] = {"tools": "generic"}
+        runner, _ = self.extension([{"content": "ok"}], habitat="shelf")
+        schemas = {s["function"]["name"] for s in runner.backend.calls[0]["tools"]}
+        for name in ("web_fetch", "web_search", "discover", "remember", "wonder"):
+            self.assertIn(name, schemas)
+        context = json.loads(self.store.get_session(runner.session_id)["config_json"])["context"]
+        self.assertEqual(context["tool_profile"], "generic")
+
     def test_local_tools_and_optional_memory(self):
         for profile in ("local", "local_memory"):
             self.cfg.data["free"] = {"tools": profile, "header": "minimal"}

@@ -28,6 +28,8 @@ def _ctx(args):
     cfg = config_mod.load(paths)
     if getattr(args, "free_context", None):
         cfg.data.setdefault("free", {})["context"] = args.free_context
+    if getattr(args, "free_tools", None):
+        cfg.data.setdefault("free", {})["tools"] = args.free_tools
     minimal = (cfg.get("free.context") == "minimal"
                and getattr(args, "mode", "free") == "free")
     if getattr(args, "habitat", None) or cfg.get("workspace.scaffold", not minimal) is False:
@@ -190,6 +192,8 @@ def cmd_run(args) -> int:
         args.free_context = "minimal"
     if getattr(args, "free_context", None) and args.mode != "free":
         raise ValueError("--free-context requires --mode free")
+    if getattr(args, "free_tools", None) and args.mode != "free":
+        raise ValueError("--free-tools requires --mode free")
     paths, cfg = _ctx(args)
     paths.ensure()
     store = Store(paths)
@@ -674,6 +678,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--free-context", choices=["standard", "minimal"],
                     help="free mode only: minimal omits the activity list, clock, "
                          "model and budget reminders, with no new topic directories")
+    sp.add_argument("--free-tools", choices=["generic", "local", "local_memory"],
+                    help="free mode tool profile: generic includes web, discovery "
+                         "and optional memory/question tools; local is files, "
+                         "Python, shell and finish; local_memory adds memory and "
+                         "questions without web (habitats default to local)")
     sp.add_argument("--keep-server", action="store_true")
     sp.add_argument("--max-turns", type=int, default=None)
     batch = sp.add_mutually_exclusive_group()

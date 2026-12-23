@@ -14,7 +14,7 @@ A session can end with an offer to help or a request for instructions. The loop 
 
 Start with the shelf. Leave it alone for several sessions, including quiet ones. Compare with empty over similar amounts of returned model tokens and several PC windows. Choose the order before looking at outcomes. A second session in the same workspace has history. It is not a second independent first encounter.
 
-Each command selects a separate persistent directory under `state/habitats/<kind>/lab`. The usual `lab/` stays separate. All three use the minimal framing, no topic directories, local file and compute tools plus finish. There is no web or shared SQLite memory interface. Use the existing ordinary free loop for the full menu. Do not mix the mock demo into a study.
+Each command selects a separate persistent directory under `state/habitats/<kind>/lab`. The usual `lab/` stays separate. By default all three use the minimal framing, no topic directories, local file and compute tools plus finish. There is no web or shared SQLite memory interface. Add `--free-tools generic` (or set `[free] tools = "generic"`) to keep the full web, discovery and optional memory/question tool surface in the habitat workspace; `local_memory` adds memory and questions without web. Do not mix the mock demo into a study.
 
 | Starting condition | Initial material |
 | --- | --- |

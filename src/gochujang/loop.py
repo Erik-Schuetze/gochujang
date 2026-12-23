@@ -640,13 +640,18 @@ class SessionRunner:
         if habitat and mode != "free":
             raise ValueError("habitats require free mode")
         if mode == "free":
-            self.free_profile = cfg.get("free.tools", "generic")
+            configured_tools = cfg.get("free.tools", None)
+            self.free_profile = configured_tools or "generic"
             self.free_context = cfg.get("free.context", "standard")
             if self.free_context not in ("standard", "minimal"):
                 raise ValueError("free.context must be standard or minimal")
             self.free_header = cfg.get("free.header", self.free_context)
             if habitat:
-                self.free_profile = "local"
+                # Habitats default to the isolated local profile.  An explicit
+                # free.tools choice (for example --free-tools generic) keeps
+                # the full web/memory tool surface in the habitat workspace.
+                if configured_tools is None:
+                    self.free_profile = "local"
                 self.free_context = self.free_header = "minimal"
             if self.free_profile not in FREE_PROFILES:
                 raise ValueError("free.tools must be generic, local or local_memory")
