@@ -32,7 +32,7 @@ from .worlds import Observation, WorldError, WorldRegistry
 # Writes here are auto-registered as artifacts so useful work survives a
 # session without a remembered admin call.  Scratch space (/out, /in, ...) is
 # excluded.
-DURABLE_ARTIFACT_DIRS: tuple[str, ...] = ("artifacts",)
+DURABLE_ARTIFACT_DIRS: tuple[str, ...] = ("artifacts", "experiments")
 
 # Backward-compatible per-session cap on bytes created through tools.  Older
 # configs do not have this key; the code default applies and a config value
@@ -48,15 +48,27 @@ DEFAULT_WRITTEN_BYTES_BUDGET = 32 * 1024 * 1024
 # ``session.max_files_hard`` overrides it.
 DEFAULT_MAX_FILES_BUDGET = 5000
 
-# Generic surface offered by --mode free.  It deliberately excludes research
-# record, experiment, memory, artifact-registration and world-inspection
-# tools: those encode the naturalist's purpose and create a pull toward
-# research-shaped activity even before the model has chosen anything.  The
-# list is authoritative for both the advertised schemas and dispatch.
+# Neutral optional tools offered only in --mode free.  Their notes and
+# questions are stored in the ordinary notes/questions tables (so the
+# Observatory sees them), but free-mode memories are scoped by session mode so
+# these tools never expose or mutate open-mode research records.
+FREE_ONLY_TOOL_NAMES: frozenset[str] = frozenset({
+    "remember", "list_memories", "edit_memory", "forget_memory",
+    "wonder",
+})
+
+# Generic surface offered by --mode free.  It deliberately excludes the
+# research-record, experiment, formal-memory and world-inspection tools: those
+# encode the naturalist's purpose and create a pull toward research-shaped
+# activity even before the model has chosen anything.  The small optional
+# memory/question helpers above stay neutral and obligation-free.  The list is
+# authoritative for both the advertised schemas and dispatch.
 FREE_TOOL_NAMES: frozenset[str] = frozenset({
     "fs_read", "fs_write", "fs_list",
     "python_run", "shell_run",
     "web_search", "web_fetch", "discover",
+    "remember", "list_memories", "edit_memory", "forget_memory",
+    "wonder",
     "finish",
 })
 
@@ -621,6 +633,33 @@ def tool_schemas(allowed: frozenset[str] | set[str] | None = None) -> list[dict[
               {"text": {"type": "string"},
                "observation_ids": {"type": "array", "items": {"type": "string"}}},
               ["text"]),
+        _tool("remember",
+              "Optionally save a short memory/note for a later free session. "
+              "Nothing needs to be remembered; use this only if a thought seems "
+              "worth keeping. Memories are listed, edited and forgotten with the "
+              "matching memory tools.",
+              {"text": {"type": "string"}},
+              ["text"]),
+        _tool("list_memories",
+              "List memories/notes saved in free sessions, newest first, with ids "
+              "and timestamps. Optional; open-mode research notes are not shown.",
+              {"limit": {"type": "integer"}}),
+        _tool("edit_memory",
+              "Optionally edit the text of a free-session memory by id. Only "
+              "memories created in free mode can be changed here.",
+              {"memory_id": {"type": "string"}, "text": {"type": "string"}},
+              ["memory_id", "text"]),
+        _tool("forget_memory",
+              "Optionally forget (remove) a free-session memory by id. Its note and "
+              "search entry are deleted; only free-mode memories can be removed here.",
+              {"memory_id": {"type": "string"}},
+              ["memory_id"]),
+        _tool("wonder",
+              "Optionally record an open question to wonder about later. It is "
+              "stored as an open exploratory question with no hypothesis, evidence, "
+              "or prediction required.",
+              {"text": {"type": "string"}},
+              ["text"]),
         _tool("experiment_propose",
               "Freeze an experiment before running it. The code is copied outside the "
               "workspace, hashed, and run from that frozen copy. Pass code_path to "
@@ -675,9 +714,9 @@ def tool_schemas(allowed: frozenset[str] | set[str] | None = None) -> list[dict[
         _tool("artifact_register",
               "Register a file in the workspace as an inspectable artifact. Optional "
               "title/description/purpose are stored in the artifact manifest. "
-              "Files written under /artifacts are already auto-registered by "
-              "fs_write, python_run and shell_run; use this for explicit "
-              "explanation or other durable files.",
+              "Files written under /artifacts or /experiments are already "
+              "auto-registered by fs_write, python_run and shell_run; use this for "
+              "explicit explanation or other durable files.",
               {"path": {"type": "string"},
                "name": {"type": "string"},
                "kind": {"type": "string"},
@@ -687,11 +726,11 @@ def tool_schemas(allowed: frozenset[str] | set[str] | None = None) -> list[dict[
                "content_type": {"type": "string"}},
               ["path"]),
         _tool("artifact_inventory",
-              "List files in the durable /artifacts directory: unregistered files "
-              "with size/type/mtime and already-registered paths, so a later "
-              "session can discover earlier scripts. Inventory is not publication "
-              "and only inspects the artifact tree. Mock-session artifacts are "
-              "hidden unless include_mock=true.",
+              "List files in the durable /artifacts and /experiments directories: "
+              "unregistered files with size/type/mtime and already-registered "
+              "paths, so a later session can discover earlier scripts. Inventory "
+              "is not publication and only inspects the durable trees. "
+              "Mock-session artifacts are hidden unless include_mock=true.",
               {"limit": {"type": "integer"},
                "include_mock": {"type": "boolean",
                                 "description": "include mock-session files; default false"}},
@@ -755,6 +794,14 @@ def tool_schemas(allowed: frozenset[str] | set[str] | None = None) -> list[dict[
         schemas = [
             schema for schema in schemas
             if str(schema.get("function", {}).get("name", "")) in wanted
+        ]
+    else:
+        # Full (open/wander/synthetic) toolset: the free-only memory and
+        # open-question helpers are not part of the research tool surface.
+        schemas = [
+            schema for schema in schemas
+            if str(schema.get("function", {}).get("name", ""))
+            not in FREE_ONLY_TOOL_NAMES
         ]
     return schemas
 
@@ -981,6 +1028,17 @@ class SessionTools:
             self.quota_exceeded = True
 
     # ----------------------------------------------------------- bookkeeping
+    def _session_mode(self) -> str | None:
+        """Return this session's recorded mode (used to guard free-only tools)."""
+        try:
+            session = self.store.get_session(self.session_id)
+        except Exception:  # noqa: BLE001 - tool dispatch must fail closed
+            return None
+        if not isinstance(session, dict):
+            return None
+        mode = session.get("mode")
+        return str(mode) if mode is not None else None
+
     def _current_step_id(self) -> int | None:
         """Best-effort step number for the action that is about to be recorded.
 
@@ -1408,6 +1466,8 @@ class SessionTools:
                    "python_run(path=...) or use experiment_propose(code_path=...)."))}
         if self.allowed_tools is not None and name not in self.allowed_tools:
             return {"error": f"tool {name!r} is not available in this session"}
+        if name in FREE_ONLY_TOOL_NAMES and self._session_mode() != "free":
+            return {"error": f"tool {name!r} is only available in free mode"}
         handler = getattr(self, f"_t_{name}", None)
         if handler is None:
             return {"error": f"unknown tool {name!r}"}
@@ -1825,6 +1885,67 @@ class SessionTools:
                                   text=util.truncate(text, 20000),
                                   observation_ids=_as_list(args.get("observation_ids")))
         return {"note_id": nid}
+
+    # ---------------------------------------------------- free-mode helpers
+    def _t_remember(self, args: dict) -> dict:
+        text = str(args.get("text", "")).strip()
+        if not text:
+            raise ToolError("empty memory")
+        text = util.truncate(text, 20000)
+        nid = self.store.add_note(session_id=self.session_id, text=text)
+        row = self.store.one(
+            "SELECT created_at FROM notes WHERE id=?", (nid,)) or {}
+        return {"memory_id": nid, "note_id": nid,
+                "created_at": row.get("created_at")}
+
+    def _t_list_memories(self, args: dict) -> dict:
+        limit = max(1, min(200, int(args.get("limit", 50) or 50)))
+        rows = self.store.list_notes(session_mode="free", limit=limit)
+        memories = []
+        for row in rows:
+            text = str(row.get("text") or "")
+            memories.append({
+                "memory_id": row["id"],
+                "note_id": row["id"],
+                "text": util.truncate(text, 4000),
+                "truncated": len(text) > 4000,
+                "created_at": row.get("created_at"),
+                "session_id": row.get("session_id"),
+            })
+        return {"memories": memories, "count": len(memories)}
+
+    def _t_edit_memory(self, args: dict) -> dict:
+        mid = str(args.get("memory_id", "")).strip()
+        if not mid:
+            raise ToolError("memory_id is required")
+        text = str(args.get("text", "")).strip()
+        if not text:
+            raise ToolError("empty memory")
+        text = util.truncate(text, 20000)
+        if not self.store.update_note(mid, text, session_mode="free"):
+            raise ToolError(
+                f"unknown free-session memory_id {mid!r}; only memories created "
+                "in free mode can be edited here")
+        return {"memory_id": mid, "note_id": mid, "updated": True}
+
+    def _t_forget_memory(self, args: dict) -> dict:
+        mid = str(args.get("memory_id", "")).strip()
+        if not mid:
+            raise ToolError("memory_id is required")
+        if not self.store.delete_note(mid, session_mode="free"):
+            raise ToolError(
+                f"unknown free-session memory_id {mid!r}; only memories created "
+                "in free mode can be removed here")
+        return {"memory_id": mid, "forgotten": True}
+
+    def _t_wonder(self, args: dict) -> dict:
+        text = str(args.get("text", "")).strip()
+        if not text:
+            raise ToolError("empty question")
+        qid = self.store.add_question(
+            session_id=self.session_id,
+            text=util.truncate(text, 20000), kind="exploratory")
+        return {"question_id": qid, "kind": "exploratory", "status": "open"}
 
     # ---------------------------------------------------------- experiments
     def _confirmatory_prediction_spec(self, args: dict) -> dict[str, Any]:
@@ -2328,23 +2449,37 @@ class SessionTools:
             self, before: dict[str, tuple[int, int, int]], *,
             written_by: str, max_files: int = 100,
             ) -> tuple[list[dict[str, Any]], list[str], int]:
-        """Preserve new or changed files under /lab/artifacts after a tool run.
+        """Preserve new or changed files under durable directories after a run.
 
         Free-mode sessions have no artifact_register tool, and scripts commonly
-        emit plots and data files directly from python_run or shell_run.  Those
-        durable files are part of the record too, so compare against the
-        pre-run snapshot and register each changed regular file with the same
-        content-addressed store used by fs_write.  Failures are returned to the
-        caller instead of masking the script's own exit/output.
+        emit plots, data files, and experiment scripts directly from python_run
+        or shell_run.  Those durable files under /artifacts and /experiments
+        are part of the record too, so compare against the pre-run snapshot and
+        register each changed regular file with the same content-addressed
+        store used by fs_write.  Failures are returned to the caller instead of
+        masking the script's own exit/output.
         """
         root = self.paths.lab.resolve()
-        artifacts_root = self.paths.lab_artifacts
-        try:
-            candidates = sorted(
-                _iter_regular_files(artifacts_root, strict=False),
-                key=lambda path: path.as_posix())
-        except OSError:
-            return [], [], 0
+        candidates: list[Path] = []
+        for dirname in DURABLE_ARTIFACT_DIRS:
+            try:
+                base = _checked_path(self.paths.lab, dirname,
+                                     label="durable artifact root")
+            except ToolError:
+                continue  # a redirected durable root is never scanned
+            try:
+                base_info = os.lstat(base)
+            except OSError:
+                continue
+            if (stat.S_ISLNK(base_info.st_mode)
+                    or not stat.S_ISDIR(base_info.st_mode)):
+                continue
+            try:
+                candidates.extend(
+                    _iter_regular_files(base, strict=False))
+            except OSError:
+                continue
+        candidates.sort(key=lambda path: path.as_posix())
         changed: list[tuple[Path, str]] = []
         mock_paths = self._mock_artifact_paths()
         for path in candidates:

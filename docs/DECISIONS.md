@@ -211,10 +211,13 @@ checkpoint obligation.  It is a distinct mode, not a shorter open prompt.
   observations/artifacts, and the observation export are all absent.  The
   user message contains only environment, model, limits, and how to stop.
 - **Tools.** Only `fs_read`, `fs_write`, `fs_list`, `python_run`, `shell_run`,
-  `web_search`, `web_fetch`, `discover`, and `finish` are advertised
-  (`FREE_TOOL_NAMES`) and dispatch rejects every other name.  Research,
-  experiment, memory, artifact-registration, checkpoint, and world-inspection
-  tools are absent.  The sandbox, web policy, write quotas, and budgets remain.
+  `web_search`, `web_fetch`, `discover`, `remember`, `list_memories`,
+  `edit_memory`, `forget_memory`, `wonder`, and `finish` are advertised
+  (`FREE_TOOL_NAMES`) and dispatch rejects every other name.  The memory tools
+  and `wonder` are optional neutral helpers (see D22), not obligations.
+  Research-record, experiment, formal-memory, artifact-registration, checkpoint,
+  and world-inspection tools are absent.  The sandbox, web policy, write quotas,
+  and budgets remain.
 - **Stopping is a normal outcome.** No reserved final turn, no token reserve
   for finalization, no forced tool call after prose, and no budget nudge
   toward a checkpoint.  A reply without a tool call or a `finish` call ends the session
@@ -286,15 +289,17 @@ harness and observatory, not in the model's context:
   metadata.  The home page also carries a short description of Gochujang and
   Gochu without an em dash.
 - **Durable sandbox outputs.** Free mode deliberately lacks
-  `artifact_register`, but plots and data files are commonly written by
-  Python or shell scripts.  `python_run` and `shell_run` now compare the
-  `/lab/artifacts` tree against a pre-run snapshot and auto-register every new
-  or changed regular file with the protected content-addressed store, source
-  `python_run`/`shell_run`, and its detected media type.  The same write
-  budgets, symlink refusal and mock-session scope rules apply; at most 100
-  files are registered per run.  Image artifacts remain eligible under the
-  deterministic publication policy and render through the Observatory image
-  view; the API no longer appends a charset parameter to binary image types.
+  `artifact_register`, but plots, data files, and experiment scripts are
+  commonly written by Python or shell scripts.  `python_run` and `shell_run`
+  compare the `/lab/artifacts` and `/lab/experiments` trees against a pre-run
+  snapshot and auto-register every new or changed regular file with the
+  protected content-addressed store, source `python_run`/`shell_run`, and its
+  detected media type.  `fs_write` auto-registers into the same durable
+  directories.  The same write budgets, symlink refusal and mock-session scope
+  rules apply; at most 100 files are registered per run.  Image artifacts remain
+  eligible under the deterministic publication policy and render through the
+  Observatory image view; the API no longer appends a charset parameter to
+  binary image types.
 
 ## D21: Gochu's workspace is `/`, not `/lab`
 
@@ -313,3 +318,33 @@ and tmpfs mountpoints on reserved top-level names (`usr`, `bin`, `lib`, `lib64`,
 by `Paths.ensure()` so they never count as model-created entries. Experiments
 mount the workspace read-only at `/input`; the private compute probe remains at
 `/gochujang-code`.
+
+## D22: Optional free-mode memories, open questions, and `/experiments` artifacts
+
+Free mode keeps its neutral, unassigned surface while allowing continuity and
+reflection that the model may choose for itself:
+
+- **Optional tools, not obligations.** `FREE_ONLY_TOOL_NAMES` adds `remember`,
+  `list_memories`, `edit_memory`, `forget_memory`, and `wonder` to
+  `FREE_TOOL_NAMES`. The prompt presents them as ordinary optional tools and
+  says nothing has to be remembered or recorded. They are excluded from the
+  default open/wander/synthetic schema list, and dispatch rejects them outside
+  `mode="free"`. No formal hypothesis, evidence, prediction, experiment, or
+  checkpoint tool is added.
+- **Memories are free-scoped Notes rows.** `remember` calls the existing
+  `add_note`; `list_memories` lists Notes whose session has `mode="free"`;
+  `edit_memory` updates text and replaces the `notes_fts` entry; `forget_memory`
+  hard-deletes both the Note row and its FTS entry (no tombstone). Store methods
+  take a `session_mode` scope, so free tools never expose or mutate open-mode
+  research Notes or unscoped harness Notes. Notes remain visible in the existing
+  API and Observatory Notes views, and no schema migration is needed.
+- **Open questions use the existing Question table.** `wonder` calls
+  `add_question` with `kind="exploratory"` and the default open status, so it
+  appears in existing Observatory Questions/Investigations views without formal
+  fields. It returns the question id.
+- **`/experiments` joins `/artifacts` as a durable directory.** Writes through
+  `fs_write`, `python_run`, and `shell_run` to either directory auto-register
+  with the existing content-addressed store, budgets, symlink protections and
+  mock-scope rules, and `artifact_inventory` scans both. Open-mode
+  `experiment_propose`/`experiment_run` flows register their own artifacts;
+  tests guard against double registration.

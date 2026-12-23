@@ -1558,6 +1558,72 @@ class FreeModeTests(unittest.TestCase):
         self.assertEqual(episode["title"], "Free session: done writing")
         self.assertEqual(episode["outcome"], "finished")
 
+    def test_free_memory_and_wonder_persist_across_sessions(self):
+        runner, backend = self._runner([
+            {"tool_calls": [
+                {"name": "remember", "arguments": {"text": "loop memory alpha"}},
+                {"name": "wonder", "arguments": {"text": "loop wonder question"}},
+            ]},
+            {"tool_calls": [{"name": "finish", "arguments": {"reason": "saved"}}]},
+        ])
+        first = runner.run()
+        self.assertEqual(first["state"], "finished", first)
+        system = backend.calls[0]["messages"][0]["content"]
+        for name in ("remember", "list_memories", "edit_memory",
+                     "forget_memory", "wonder"):
+            self.assertIn(name, system)
+        self.assertIn("optional", system)
+        self.assertNotIn("assignment", system.lower())
+        self.assertNotIn("checkpoint", system)
+
+        notes = self.store.list_notes(session_mode="free")
+        self.assertEqual(len(notes), 1)
+        mid = notes[0]["id"]
+        self.assertEqual(notes[0]["text"], "loop memory alpha")
+        questions = self.store.all(
+            "SELECT id,status,kind,text,session_id FROM questions")
+        self.assertEqual(len(questions), 1)
+        qid = questions[0]["id"]
+        self.assertEqual(questions[0]["status"], "open")
+        self.assertEqual(questions[0]["kind"], "exploratory")
+        self.assertEqual(questions[0]["text"], "loop wonder question")
+        self.assertEqual(questions[0]["session_id"], first["session_id"])
+
+        runner2, backend2 = self._runner([
+            {"tool_calls": [
+                {"name": "list_memories", "arguments": {}},
+                {"name": "edit_memory", "arguments": {
+                    "memory_id": mid, "text": "loop memory beta"}},
+            ]},
+            {"tool_calls": [
+                {"name": "forget_memory", "arguments": {"memory_id": mid}},
+                {"name": "finish", "arguments": {"reason": "cleaned"}},
+            ]},
+        ])
+        second = runner2.run()
+        self.assertEqual(second["state"], "finished", second)
+        self.assertNotEqual(second["session_id"], first["session_id"])
+        # Free sessions do not restore prior memories in the prompt; the
+        # second session reads them through the optional tool.
+        self.assertNotIn("loop memory alpha",
+                         backend2.calls[0]["messages"][1]["content"])
+        tool_messages = [
+            json.loads(m["content"])
+            for m in backend2.calls[1]["messages"] if m.get("role") == "tool"
+        ]
+        listed = next(m for m in tool_messages if "memories" in m)
+        self.assertEqual([m["memory_id"] for m in listed["memories"]], [mid])
+        self.assertEqual(listed["memories"][0]["text"], "loop memory alpha")
+        edited = next(m for m in tool_messages if m.get("updated"))
+        self.assertEqual(edited["memory_id"], mid)
+        self.assertEqual(self.store.search("alpha", kinds=("notes",)), [])
+        self.assertEqual(self.store.list_notes(session_mode="free"), [])
+        self.assertIsNone(self.store.one("SELECT id FROM notes WHERE id=?", (mid,)))
+        self.assertIsNone(self.store.one(
+            "SELECT n_id FROM notes_fts WHERE n_id=?", (mid,)))
+        # The open question remains recorded after the memory is forgotten.
+        self.assertEqual(self.store.get_question(qid)["status"], "open")
+
     def test_free_has_no_reserved_final_turn(self):
         self.cfg.data["session"]["max_model_turns"] = 2
         runner, backend = self._runner([

@@ -1797,6 +1797,61 @@ class Store:
             c.execute("INSERT INTO notes_fts(n_id,text) VALUES (?,?)", (nid, text))
         return nid
 
+    def list_notes(self, *, session_mode: str | None = None,
+                   limit: int = 100) -> list[dict[str, Any]]:
+        """List notes, optionally scoped to sessions of one mode.
+
+        A note's mode is derived from its session row, so no schema change is
+        needed to keep free-mode memories separate from open-mode research
+        notes.  Notes with no session (harness-level rows) are excluded by a
+        mode filter.
+        """
+        limit = max(1, min(500, int(limit)))
+        if session_mode is None:
+            return self.all(
+                "SELECT id,session_id,text,observation_ids,created_at FROM notes "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,))
+        return self.all(
+            "SELECT n.id,n.session_id,n.text,n.observation_ids,n.created_at "
+            "FROM notes n JOIN sessions s ON s.id=n.session_id "
+            "WHERE s.mode=? ORDER BY n.created_at DESC, n.rowid DESC LIMIT ?",
+            (session_mode, limit))
+
+    def _note_in_scope(self, c: sqlite3.Connection, note_id: str,
+                       session_mode: str | None) -> bool:
+        if session_mode is None:
+            row = c.execute("SELECT id FROM notes WHERE id=?", (note_id,)).fetchone()
+        else:
+            row = c.execute(
+                "SELECT n.id FROM notes n JOIN sessions s ON s.id=n.session_id "
+                "WHERE n.id=? AND s.mode=?", (note_id, session_mode)).fetchone()
+        return row is not None
+
+    def update_note(self, note_id: str, text: str, *,
+                    session_mode: str | None = None) -> bool:
+        """Replace a note's text and keep its FTS entry in sync.
+
+        Returns ``False`` when the note does not exist or belongs to a session
+        outside ``session_mode`` (nothing is changed in that case).
+        """
+        with self.tx() as c:
+            if not self._note_in_scope(c, note_id, session_mode):
+                return False
+            c.execute("UPDATE notes SET text=? WHERE id=?", (text, note_id))
+            c.execute("DELETE FROM notes_fts WHERE n_id=?", (note_id,))
+            c.execute("INSERT INTO notes_fts(n_id,text) VALUES (?,?)",
+                      (note_id, text))
+        return True
+
+    def delete_note(self, note_id: str, *, session_mode: str | None = None) -> bool:
+        """Remove a note row and its FTS entry (no tombstone is kept)."""
+        with self.tx() as c:
+            if not self._note_in_scope(c, note_id, session_mode):
+                return False
+            c.execute("DELETE FROM notes_fts WHERE n_id=?", (note_id,))
+            c.execute("DELETE FROM notes WHERE id=?", (note_id,))
+        return True
+
     # --------------------------------------------------------------- retrieval
     def search(self, query: str, kinds: tuple[str, ...] = ("observations", "questions",
                                                           "theories", "episodes", "notes"),

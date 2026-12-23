@@ -233,3 +233,36 @@ hide them from listings, and pre-create mountpoint placeholders so they are not
 charged as model writes. Experiments mount the workspace read-only at `/input`.
 Internal database/snapshot paths remain `lab/...` for compatibility; legacy
 `/lab/...` tool inputs are still accepted.
+
+## 2026-12-23 — optional free-mode memories/open questions and `/experiments` artifacts
+
+**Observed.** Free mode had no way to keep a small note or record an open
+question without leaving the generic sandbox, and files written under
+`/experiments` were not auto-registered even though `/artifacts` was. This made
+cross-session continuity depend on rediscovering files manually and left
+experiment scripts outside the artifact record unless an admin tool was called.
+
+**Change.**
+
+- Added free-only, obligation-free tools `remember`, `list_memories`,
+  `edit_memory`, `forget_memory`, and `wonder` to `FREE_TOOL_NAMES` and the free
+  prompt. Memories are existing Notes rows scoped by `sessions.mode="free"`;
+  editing updates `notes_fts` and forgetting hard-deletes both the row and its
+  FTS entry. Open-mode research notes and unscoped notes are invisible and
+  immutable through these tools. `wonder` writes an open `exploratory`
+  Question and returns its id. The tools are not advertised or dispatchable
+  outside free mode.
+- Added `Store.list_notes`, `update_note`, and `delete_note` with optional
+  `session_mode` scoping (no schema migration).
+- Added `/experiments` to `DURABLE_ARTIFACT_DIRS`, so `fs_write`, `python_run`
+  and `shell_run` auto-register new/changed regular files under both
+  `/artifacts` and `/experiments` with the existing content-addressed store,
+  budgets, symlink checks and mock-scope rules. `artifact_inventory` scans both
+  trees. Open-mode experiment flows keep their own artifact registration and
+  are tested for no double-registration.
+
+**Verification.** Targeted Python tests (`test_tools`, `test_db`,
+`test_loop_mock`, `test_security`, API/curation checks) cover memory CRUD and
+isolation, open-question creation, free-mode tool surface/prompt wording,
+experiment auto-registration, and existing flows. Full-suite/hardware
+benchmarks were intentionally not rerun for this change.

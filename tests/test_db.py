@@ -941,6 +941,61 @@ class DbTests(unittest.TestCase):
         row = self.store.one("SELECT * FROM predictions WHERE id=?", (pid,))
         self.assertEqual(row["resolved_by_kind"], "experiment_run")
 
+    def test_note_crud_and_session_mode_scoping(self):
+        free = self.store.create_session(
+            mode="free", trigger="test", config_json="{}",
+            model_meta_json="{}", budget_json="{}")
+        opened = self.store.create_session(
+            mode="open", trigger="test", config_json="{}",
+            model_meta_json="{}", budget_json="{}")
+        free_note = self.store.add_note(session_id=free, text="free alpha")
+        open_note = self.store.add_note(session_id=opened, text="open alpha")
+        unscoped = self.store.add_note(session_id=None, text="unscoped alpha")
+
+        all_ids = {row["id"] for row in self.store.list_notes()}
+        self.assertEqual(all_ids, {free_note, open_note, unscoped})
+        free_rows = self.store.list_notes(session_mode="free")
+        self.assertEqual([row["id"] for row in free_rows], [free_note])
+        self.assertEqual(
+            [row["id"] for row in self.store.list_notes(session_mode="open")],
+            [open_note])
+        # Newest first within a mode.
+        free_note_2 = self.store.add_note(session_id=free, text="free beta")
+        self.assertEqual(
+            [row["id"] for row in self.store.list_notes(session_mode="free")],
+            [free_note_2, free_note])
+
+        # Scoped edits only touch matching rows and keep FTS in sync.
+        self.assertFalse(self.store.update_note(
+            open_note, "changed", session_mode="free"))
+        self.assertFalse(self.store.update_note(
+            unscoped, "changed", session_mode="free"))
+        self.assertTrue(self.store.update_note(
+            free_note, "free gamma", session_mode="free"))
+        self.assertEqual(
+            self.store.one("SELECT text FROM notes WHERE id=?", (free_note,))["text"],
+            "free gamma")
+        self.assertEqual(
+            {hit["id"] for hit in self.store.search("alpha")},
+            {open_note, unscoped})
+        self.assertEqual([hit["id"] for hit in self.store.search("gamma")], [free_note])
+        self.assertEqual(self.store.search("beta", kinds=("notes",))[0]["id"],
+                         free_note_2)
+
+        # Scoped deletion hard-removes both the row and its FTS entry.
+        self.assertFalse(self.store.delete_note(open_note, session_mode="free"))
+        self.assertFalse(self.store.delete_note(unscoped, session_mode="free"))
+        self.assertTrue(self.store.delete_note(free_note, session_mode="free"))
+        self.assertIsNone(self.store.one(
+            "SELECT id FROM notes WHERE id=?", (free_note,)))
+        self.assertIsNone(self.store.one(
+            "SELECT n_id FROM notes_fts WHERE n_id=?", (free_note,)))
+        self.assertEqual(self.store.search("gamma"), [])
+        self.assertIsNotNone(self.store.one(
+            "SELECT id FROM notes WHERE id=?", (open_note,)))
+        self.assertIsNotNone(self.store.one(
+            "SELECT id FROM notes WHERE id=?", (unscoped,)))
+
     def test_session_provenance_round_trip(self):
         sid = self.store.add_session(
             mode="open", trigger="cli", config_json="{}",

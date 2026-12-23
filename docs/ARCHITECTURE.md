@@ -40,8 +40,8 @@ store is content-addressed and append-only; editing or deleting a working file
 never changes what was registered. Recovery from an original is allowed only
 when its hash and size still match the registration. `fs_write`, `python_run`
 and `shell_run` auto-register new or changed regular files under
-`/artifacts`, so binary outputs such as PNG plots are preserved without a
-separate registration tool call.
+`/artifacts` and `/experiments`, so binary outputs such as PNG plots and
+experiment scripts are preserved without a separate registration tool call.
 
 Preservation is unconditional within resource limits; public availability is
 not. Between research sessions the harness asks the already-running local model
@@ -96,6 +96,10 @@ model-authored episode title, then a plain status label; raw ids are secondary.
 and reserved final turn in step 3, and the checkpoint requirement in step 5.
 It runs `config/prompts/free.md` (plus `PROHIBITED.md`) with the generic
 `FREE_TOOL_NAMES` set only; a text-only reply ends the session as `finished`.
+That set includes optional neutral `remember`, `list_memories`, `edit_memory`,
+`forget_memory`, and `wonder` tools: memories are free-session-scoped Notes,
+and `wonder` records an open exploratory Question. They are absent from
+open/wander/synthetic schemas and rejected outside free mode.
 `record_free_session` still writes an episode with counts, action digest, and
 recent model text, and full turn records remain in `steps`. Free sessions are
 excluded from open/wander continuity briefs and observation exports but remain

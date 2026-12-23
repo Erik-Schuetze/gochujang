@@ -103,11 +103,15 @@ python3 -I -m unittest discover -s tests -v
   tool is forced and a reply without a tool call ends the session normally.
 - **Free mode is a separate minimal context.** `--mode free` uses a short
   neutral prompt (`config/prompts/free.md`), offers only generic tools (files,
-  code, web, discover, finish), restores no initial prompt or brief, and writes
-  no observation export. Files under `/` persist; the harness still records
-  every turn and writes a free-session episode. Free sessions are isolated from
-  open/wander continuity briefs and exports, and use no reserved final turn or
-  checkpoint requirement.
+  code, web, discover, finish) plus optional neutral `remember`,
+  `list_memories`, `edit_memory`, `forget_memory`, and `wonder` helpers,
+  restores no initial prompt or brief, and writes no observation export. Files
+  under `/` persist; the harness still records every turn and writes a
+  free-session episode. Free memories are Notes rows scoped to free sessions and
+  `wonder` records an open exploratory Question, both visible in the Observatory
+  without making them obligations. Free sessions are isolated from open/wander
+  continuity briefs and exports, and use no reserved final turn or checkpoint
+  requirement.
 - **The Observatory interface is read-only.** `bin/gochujang-api` serves the canonical
   SQLite record, status exports and registered artifacts on an independent
   lifecycle, or an immutable replicated generation in k3s. The M6 web dashboard
@@ -115,10 +119,11 @@ python3 -I -m unittest discover -s tests -v
   `docs/OBSERVATORY_HANDOFF.md`, `docs/OBSERVATORY_INTEGRATION.md` and
   `docs/SYNC.md` define the contract.
 - **Sandbox output is preserved without an extra tool call.** New or changed
-  files under `/artifacts` are auto-registered after `python_run` and
-  `shell_run`, as well as `fs_write`, so plots and data files survive sessions
-  even in free mode. Registration is content-addressed and subject to the same
-  write budgets as any other workspace write.
+  files under `/artifacts` or `/experiments` are auto-registered after
+  `python_run` and `shell_run`, as well as `fs_write`, so plots, experiment
+  scripts and data files survive sessions even in free mode. Registration is
+  content-addressed and subject to the same write budgets as any other
+  workspace write.
 - **Presentation is written after the session.** Human session titles are
   generated between sessions by the isolated curator model from the recorded
   result alone, stored as `curated_title` in the session's presentation

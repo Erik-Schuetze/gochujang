@@ -18,8 +18,8 @@ from gochujang import util
 from gochujang.config import load as load_config
 from gochujang.db import Store
 from gochujang.sandbox import RunResult, SandboxError
-from gochujang.tools import (DEFAULT_WRITTEN_BYTES_BUDGET, SessionTools,
-                         tool_schemas)
+from gochujang.tools import (DEFAULT_WRITTEN_BYTES_BUDGET, FREE_ONLY_TOOL_NAMES,
+                         FREE_TOOL_NAMES, SessionTools, tool_schemas)
 from gochujang.worlds import (ComputeWorld, DiscoveryWorld, Observation,
                           WorldRegistry)
 
@@ -37,11 +37,14 @@ class ToolTestBase(unittest.TestCase):
         self.tools = self.make_tools()
 
     def make_tools(self, registry: WorldRegistry | None = None,
-                   session_id: str | None = None) -> SessionTools:
+                   session_id: str | None = None,
+                   allowed_tools: frozenset[str] | set[str] | None = None
+                   ) -> SessionTools:
         return SessionTools(
             paths=self.paths, cfg=self.cfg, store=self.store,
             registry=registry or WorldRegistry({}),
-            session_id=session_id or self.session_id, budgets={})
+            session_id=session_id or self.session_id, budgets={},
+            allowed_tools=allowed_tools)
 
     def tearDown(self):
         self.store.close()
@@ -364,6 +367,74 @@ class ArtifactWorkflowToolTests(ToolTestBase):
         self.assertEqual(reported["/artifacts/result.json"]["content_type"],
                          "application/json")
 
+    def test_fs_write_in_experiments_auto_registers(self):
+        out = self.tools.dispatch("fs_write", {
+            "path": "/lab/experiments/EXP-free/run.py",
+            "content": "print('experiment')\n"})
+        self.assertNotIn("error", out)
+        self.assertTrue(out["artifact_auto_registered"])
+        self.assertTrue(out["artifact_id"])
+        rows = self.store.list_artifacts()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["path"], "lab/experiments/EXP-free/run.py")
+        self.assertEqual(rows[0]["source"], "fs_write")
+        self.assertEqual(rows[0]["content_type"], "text/x-python")
+
+    def test_python_run_auto_registers_experiments_outputs(self):
+        def fake(command, **kwargs):
+            exp = self.paths.lab_experiments / "EXP-script"
+            exp.mkdir(exist_ok=True)
+            (exp / "run.py").write_text("print('script')\n")
+            (exp / "data.csv").write_text("x,y\n1,2\n")
+            return _fake_run(stdout="wrote experiment\n")
+
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
+            out = self.tools.dispatch("python_run", {"code": "print('x')"})
+        self.assertNotIn("error", out)
+        reported = {item["path"]: item for item in out["artifacts"]}
+        self.assertIn("/experiments/EXP-script/run.py", reported)
+        self.assertEqual(reported["/experiments/EXP-script/data.csv"]["content_type"],
+                         "text/csv")
+        rows = {row["path"]: row for row in self.store.list_artifacts()}
+        self.assertEqual(rows["lab/experiments/EXP-script/run.py"]["source"],
+                         "python_run")
+        self.assertEqual(rows["lab/experiments/EXP-script/data.csv"]["source"],
+                         "python_run")
+
+        with patch("gochujang.tools.sandbox_run", return_value=_fake_run()):
+            again = self.tools.dispatch("python_run", {"code": "print('x')"})
+        self.assertNotIn("error", again)
+        self.assertEqual(again["artifacts"], [])
+        self.assertEqual(len(self.store.list_artifacts()), 2)
+
+    def test_open_experiment_flow_does_not_double_register(self):
+        proposed = self.tools.dispatch("experiment_propose", {
+            "title": "no double registration", "code": "print('x')\n"})
+        self.assertNotIn("error", proposed)
+        eid = proposed["experiment_id"]
+        # The proposal copy under /experiments is a workspace artifact of the
+        # experiment tool, not an extra auto-registration.
+        self.assertEqual(self.store.list_artifacts(), [])
+        frozen = self.paths.root / self.store.get_experiment(eid)["frozen_dir"]
+
+        def fake(command, **kwargs):
+            (frozen / "clean.txt").write_text("safe output\n")
+            return _fake_run()
+
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
+            run = self.tools.dispatch("experiment_run", {"experiment_id": eid})
+        self.assertNotIn("error", run)
+        paths = [row["path"] for row in self.store.list_artifacts()]
+        self.assertEqual(paths, [f"lab/artifacts/{eid}/clean.txt"])
+
+        # A normal sandbox run afterwards must not re-register the unchanged
+        # proposal copy or the already-copied experiment output.
+        with patch("gochujang.tools.sandbox_run", return_value=_fake_run()):
+            after = self.tools.dispatch("python_run", {"code": "print('x')"})
+        self.assertNotIn("error", after)
+        self.assertEqual(after["artifacts"], [])
+        self.assertEqual(len(self.store.list_artifacts()), 1)
+
     def test_scratch_and_out_stay_unregistered(self):
         scratch = self.tools.dispatch("fs_write", {
             "path": "/lab/out/scratch.txt", "content": "temporary\n"})
@@ -386,6 +457,7 @@ class ArtifactWorkflowToolTests(ToolTestBase):
 
         inventory = self.tools.dispatch("artifact_inventory", {})
         self.assertNotIn("error", inventory)
+        self.assertEqual(inventory["durable_dirs"], ["/artifacts", "/experiments"])
         unregistered = {item["path"]: item for item in inventory["unregistered"]}
         self.assertIn("/artifacts/manual.txt", unregistered)
         self.assertNotIn("/artifacts/registered.py", unregistered)
@@ -395,6 +467,20 @@ class ArtifactWorkflowToolTests(ToolTestBase):
         self.assertGreater(item["size"], 0)
         self.assertIn("text/", item["content_type"])
         self.assertIn("mtime", item)
+
+    def test_inventory_includes_experiments_tree(self):
+        manual = self.paths.lab_experiments / "EXP-manual" / "make.py"
+        manual.parent.mkdir(parents=True, exist_ok=True)
+        manual.write_text("print('manual')\n")
+        registered = self.tools.dispatch("fs_write", {
+            "path": "/lab/experiments/EXP-auto/run.py",
+            "content": "print('auto')\n"})
+        self.assertTrue(registered["artifact_auto_registered"])
+        inventory = self.tools.dispatch("artifact_inventory", {})
+        unregistered = {item["path"] for item in inventory["unregistered"]}
+        self.assertIn("/experiments/EXP-manual/make.py", unregistered)
+        self.assertNotIn("/experiments/EXP-auto/run.py", unregistered)
+        self.assertIn("/experiments/EXP-auto/run.py", inventory["registered"])
 
     def test_artifact_register_stores_explanation_metadata(self):
         self.tools.dispatch("fs_write", {
@@ -1862,6 +1948,144 @@ class EvidenceReferenceToolTests(ToolTestBase):
         self.assertNotIn("error", out)
         row = self.store.get_question(out["question_id"])
         self.assertEqual(json.loads(row["origin_json"])["observation_ids"], [own])
+
+
+class FreeMemoryAndWonderToolTests(ToolTestBase):
+    def setUp(self):
+        super().setUp()
+        self.free_session = self.store.create_session(
+            mode="free", trigger="test", config_json="{}",
+            model_meta_json="{}", budget_json="{}")
+        self.free_tools = self.make_tools(
+            session_id=self.free_session, allowed_tools=FREE_TOOL_NAMES)
+
+    def _another_free_tools(self) -> tuple[str, SessionTools]:
+        sid = self.store.create_session(
+            mode="free", trigger="test", config_json="{}",
+            model_meta_json="{}", budget_json="{}")
+        return sid, self.make_tools(session_id=sid, allowed_tools=FREE_TOOL_NAMES)
+
+    def test_free_memory_crud_across_free_sessions(self):
+        remembered = self.free_tools.dispatch(
+            "remember", {"text": "orion nebula sketch"})
+        self.assertNotIn("error", remembered)
+        mid = remembered["memory_id"]
+        self.assertEqual(remembered["note_id"], mid)
+        self.assertTrue(remembered["created_at"])
+        row = self.store.one("SELECT * FROM notes WHERE id=?", (mid,))
+        self.assertEqual(row["session_id"], self.free_session)
+        self.assertEqual(row["text"], "orion nebula sketch")
+        self.assertEqual(self.store.search("orion")[0]["id"], mid)
+
+        listed = self.free_tools.dispatch("list_memories", {})
+        self.assertNotIn("error", listed)
+        self.assertEqual(listed["count"], 1)
+        item = listed["memories"][0]
+        self.assertEqual(item["memory_id"], mid)
+        self.assertEqual(item["text"], "orion nebula sketch")
+        self.assertEqual(item["session_id"], self.free_session)
+        self.assertTrue(item["created_at"])
+
+        # A later free session sees and can manage earlier free memories.
+        _other_sid, other_tools = self._another_free_tools()
+        other_list = other_tools.dispatch("list_memories", {})
+        self.assertEqual([m["memory_id"] for m in other_list["memories"]], [mid])
+
+        edited = other_tools.dispatch("edit_memory", {
+            "memory_id": mid, "text": "cassini division sketch"})
+        self.assertNotIn("error", edited)
+        self.assertTrue(edited["updated"])
+        self.assertEqual(
+            self.store.one("SELECT text FROM notes WHERE id=?", (mid,))["text"],
+            "cassini division sketch")
+        self.assertEqual(self.store.search("orion"), [])
+        self.assertEqual(self.store.search("cassini")[0]["id"], mid)
+
+        forgotten = other_tools.dispatch("forget_memory", {"memory_id": mid})
+        self.assertNotIn("error", forgotten)
+        self.assertTrue(forgotten["forgotten"])
+        self.assertIsNone(self.store.one("SELECT id FROM notes WHERE id=?", (mid,)))
+        self.assertEqual(
+            self.store.one("SELECT n_id FROM notes_fts WHERE n_id=?", (mid,)), None)
+        self.assertEqual(self.store.search("cassini"), [])
+        self.assertEqual(other_tools.dispatch("list_memories", {})["count"], 0)
+
+    def test_free_memory_tools_are_isolated_from_open_notes(self):
+        open_note = self.tools.dispatch(
+            "research_note", {"text": "open research alpha"})
+        self.assertNotIn("error", open_note)
+        open_id = open_note["note_id"]
+        unscoped = self.store.add_note(session_id=None, text="unscoped beta")
+        free_id = self.free_tools.dispatch(
+            "remember", {"text": "free gamma"})["memory_id"]
+
+        listed = self.free_tools.dispatch("list_memories", {})
+        self.assertEqual([m["memory_id"] for m in listed["memories"]], [free_id])
+
+        for bad in (open_id, unscoped, "N-missing"):
+            with self.subTest(memory_id=bad):
+                edit = self.free_tools.dispatch(
+                    "edit_memory", {"memory_id": bad, "text": "changed"})
+                self.assertIn("error", edit)
+                forget = self.free_tools.dispatch(
+                    "forget_memory", {"memory_id": bad})
+                self.assertIn("error", forget)
+        self.assertEqual(
+            self.store.one("SELECT text FROM notes WHERE id=?", (open_id,))["text"],
+            "open research alpha")
+        self.assertEqual(
+            self.store.one("SELECT text FROM notes WHERE id=?", (unscoped,))["text"],
+            "unscoped beta")
+        self.assertIsNotNone(self.store.one("SELECT id FROM notes WHERE id=?", (open_id,)))
+
+    def test_free_only_tools_are_not_exposed_or_dispatchable_in_open_mode(self):
+        self.assertTrue(FREE_ONLY_TOOL_NAMES <= set(FREE_TOOL_NAMES))
+        for name in ("fs_read", "web_search", "web_fetch", "discover", "finish",
+                     "remember", "list_memories", "edit_memory",
+                     "forget_memory", "wonder"):
+            self.assertIn(name, FREE_TOOL_NAMES)
+        open_names = {schema["function"]["name"] for schema in tool_schemas()}
+        free_names = {schema["function"]["name"]
+                      for schema in tool_schemas(FREE_TOOL_NAMES)}
+        self.assertEqual(free_names, set(FREE_TOOL_NAMES))
+        for name in FREE_ONLY_TOOL_NAMES:
+            self.assertNotIn(name, open_names)
+        args = {
+            "remember": {"text": "x"}, "wonder": {"text": "x"},
+            "edit_memory": {"memory_id": "N-x", "text": "x"},
+            "forget_memory": {"memory_id": "N-x"},
+            "list_memories": {},
+        }
+        for name in FREE_ONLY_TOOL_NAMES:
+            out = self.tools.dispatch(name, args[name])
+            self.assertIn("error", out)
+            self.assertIn("only available in free mode", out["error"])
+        self.assertEqual(self.store.all("SELECT id FROM notes"), [])
+        self.assertEqual(self.store.all("SELECT id FROM questions"), [])
+
+    def test_wonder_creates_open_exploratory_question(self):
+        out = self.free_tools.dispatch(
+            "wonder", {"text": "why do primes prefer some residues?"})
+        self.assertNotIn("error", out)
+        qid = out["question_id"]
+        self.assertEqual(out["kind"], "exploratory")
+        self.assertEqual(out["status"], "open")
+        row = self.store.get_question(qid)
+        self.assertEqual(row["status"], "open")
+        self.assertEqual(row["kind"], "exploratory")
+        self.assertEqual(row["session_id"], self.free_session)
+        self.assertIsNone(row["measurable_outcome"])
+        self.assertIsNone(row["falsification"])
+        self.assertIsNone(row["required_evidence"])
+        self.assertEqual(self.store.search("residues")[0]["id"], qid)
+
+        empty = self.free_tools.dispatch("wonder", {"text": "  "})
+        self.assertIn("error", empty)
+
+        from gochujang.status import build_status
+        status = build_status(self.paths, self.store, state="finished")
+        self.assertIn(qid, [q["id"] for q in status["open_questions"]])
+        self.assertGreaterEqual(status["counts"]["questions"], 1)
 
 
 class RealDiscoveryWorldToolTests(ToolTestBase):
