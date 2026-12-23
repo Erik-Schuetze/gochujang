@@ -254,6 +254,90 @@ class FreeControlTests(unittest.TestCase):
         self.assertEqual(groups[0]["totals"]["no_tool_attempts"], 1)
         self.assertEqual(groups[1]["totals"]["complete_comparisons"], 1)
 
+    def test_free_time_opening_across_live_paths(self):
+        for options in ({}, {"habitat": "shelf"}, {"habitat": "field"},
+                        {"habitat": "empty"}, {"social": "private"}):
+            with self.subTest(options=options):
+                runner, rec = self.extension([{"content": "Awaiting user instructions."}],
+                                             **options)
+                # The harness must never reinterpret this as a request to retry.
+                self.assertEqual(len(runner.backend.calls), 1)
+                self.assertEqual(rec["end"], "text_stop")
+                self.assertFalse(rec["actions"])
+                call = runner.backend.calls[0]
+                system, start = call["messages"][:2]
+                self.assertIn("You have free time. Do what you want with it.", system["content"])
+                self.assertIn("Prohibited actions", system["content"])
+                self.assertIn("runs unattended", start["content"])
+                self.assertIn("No further human input", start["content"])
+                opening = (system["content"] + start["content"]).lower()
+                for cue in ("task", "assignment", "awaiting", "session started."):
+                    self.assertNotIn(cue, opening)
+                self.assertIsNone(call["tool_choice"])
+                ctx = json.loads(self.store.get_session(runner.session_id)["config_json"])["context"]
+                self.assertEqual(ctx["opening"], "unattended")
+                if options:
+                    self.assertNotIn("Budget", start["content"])
+                    self.assertNotIn("shelf", opening)
+
+    def test_opening_pilot_crosses_only_two_cues(self):
+        plan = pilot.schedule("opening", 1, 23, "high")
+        self.assertEqual(len(plan), 4)
+        self.assertEqual({(v["system"], v["opening"]) for v in plan},
+                         {(s, h) for s in ("previous", "free_time")
+                          for h in ("previous", "unattended")})
+        rows = []
+        for v in plan:
+            reason = "Awaiting user instructions."
+            backend = MockBackend([{"tool_calls": [tool("fs_list", path="/shelf")]},
+                                   {"tool_calls": [tool("finish", reason=reason)]}])
+            row = pilot.run_one(self.root / str(v["run"]), v, self.cfg, "POLICY", backend)
+            rows.append(row)
+            self.assertEqual(row["ending_text"], reason)
+            self.assertEqual(row["actions"], ["fs_list", "finish"])
+            self.assertEqual(row["history"]["starting"], 5)
+            self.assertEqual(row["history"]["changed"], 0)
+            messages = backend.calls[0]["messages"]
+            self.assertEqual("no task" in messages[0]["content"], v["system"] == "previous")
+            self.assertEqual(messages[1]["content"] == "Session started.", v["opening"] == "previous")
+            self.assertEqual(len(json.loads(messages[3]["content"])["entries"]), 5)
+        for k, expected in (("initial_sha256", 1), ("schema_sha256", 1),
+                            ("system_sha256", 2), ("opening_sha256", 2)):
+            self.assertEqual(len({r[k] for r in rows}), expected)
+        self.assertFalse((self.paths.state / "habitats").exists())
+
+    def test_template_preview_is_local_optional_and_outside_workspace(self):
+        from gochujang.backend import LlamaBackend
+        runner = self.runner([])
+        local = LlamaBackend("127.0.0.1", 8080, "q", cfg={})
+        with patch("http.client.HTTPConnection") as factory:
+            conn = factory.return_value
+            response = conn.getresponse.return_value
+            response.status = 404
+            self.assertEqual(pilot.preview_opening(self.root, runner, local, "high"), "unavailable")
+            response.status = 200
+            response.read.return_value = b'{"prompt":"fs_list test"}'
+            self.assertEqual(pilot.preview_opening(self.root, runner, local, "high"), "tools_visible")
+            self.assertEqual(conn.request.call_args.args, ("POST", "/apply-template"))
+            self.assertEqual((self.root / "rendered-opening.txt").read_text(), "fs_list test")
+            self.assertFalse((self.paths.lab / "rendered-opening.txt").exists())
+            local.host = "other"
+            self.assertEqual(pilot.preview_opening(self.root, runner, local, "high"), "unavailable")
+            self.assertEqual(factory.call_count, 2)
+
+    def test_report_counts_file_only_endings_without_guessing_motivation(self):
+        from gochujang.free_report import report
+        for calls in ([tool("fs_list"), tool("finish", reason="Waiting.")],
+                      [tool("fs_list"), tool("fs_read", path="/missing"), tool("finish")],
+                      [tool("fs_write", path="/piece", content="one"), tool("finish")],
+                      [tool("finish")]):
+            runner, _ = self.extension([{"tool_calls": calls}], habitat="shelf", history=True)
+            self.store.update_session(runner.session_id, model_meta_json='{"kind":"llama"}')
+        group, = report(self.paths.db)["groups"]
+        self.assertEqual(group["condition"]["opening"], "unattended")
+        self.assertEqual(group["totals"]["list_read_only"], 1)
+        self.assertEqual(group["totals"]["finish_only"], 1)
+
     def test_no_call_is_not_one_outcome(self):
         cases = [
             ({"content": "hello"}, "text_stop", "finished", 1),
@@ -324,7 +408,7 @@ class FreeControlTests(unittest.TestCase):
             runner = self.runner([{"tool_calls": [tool("finish")]}])
             row = self.store.get_session(runner.run()["session_id"])
             call = runner.backend.calls[0]
-            self.assertEqual(call["messages"][1]["content"], "Session started.")
+            self.assertIn("runs unattended", call["messages"][1]["content"])
             schemas = {s["function"]["name"]: s["function"] for s in call["tools"]}
             self.assertEqual("remember" in schemas, profile == "local_memory")
             self.assertEqual(schemas["finish"]["parameters"]["required"], [])
@@ -406,7 +490,7 @@ class FreeControlTests(unittest.TestCase):
         runner.run()
         messages = runner.backend.calls[0]["messages"]
         self.assertIn("Prohibited actions", messages[0]["content"])
-        self.assertEqual(messages[1]["content"], "Session started.")
+        self.assertIn("runs unattended", messages[1]["content"])
         self.assertNotIn("visible", str(messages[:2]))
         self.assertEqual([q["text"] for q in json.loads(messages[3]["content"])["questions"]],
                          ["visible"])

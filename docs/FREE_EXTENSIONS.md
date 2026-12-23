@@ -1,6 +1,8 @@
 # Optional free-mode studies
 
-The normal loop is unchanged. All switches here are for `run --mode free`. They add no recurring tasks, check-ins, model calls, scheduler or automatic summaries for Gochu. The ordinary session limits, policy, sandbox, operator controls and post-session publication still apply. Use one command at a time. Stop with Ctrl+C and run the same command on another evening.
+Free sessions now identify their automatic, unattended start. The loop still ends each session on a text-only turn or finish. All switches here are for `run --mode free`. They add no recurring tasks, check-ins, model calls, scheduler or automatic summaries for Gochu. The ordinary session limits, policy, sandbox, operator controls and post-session publication still apply. Use one command at a time. Stop with Ctrl+C and run the same command on another evening.
+
+A session can end with an offer to help or a request for instructions. The loop never supplies a fictional reply. Use the [opening comparison](FREE_MODE_RESEARCH.md#when-a-survey-ends-in-a-handoff) to study this independently of changes in the workspace.
 
 ## 1. Different surroundings
 

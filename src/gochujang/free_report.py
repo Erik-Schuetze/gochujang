@@ -31,7 +31,8 @@ def report(path, *, by_window=False):
             history, habitat = r.get("history", {}), r.get("habitat", {})
             meta = util.loads(model, {}) or {}
             design = {k: ctx.get(k) for k in (
-                "framing", "header", "tool_profile", "effort", "schema_sha256")}
+                "framing", "header", "opening", "opening_sha256",
+                "tool_profile", "effort", "schema_sha256")}
             design.update(
                 habitat=habitat.get("kind", "ordinary"), initial_sha256=habitat.get("sha256"),
                 history=bool(history), background=jobs.get("mode"),
@@ -51,6 +52,11 @@ def report(path, *, by_window=False):
             t["sessions"] += 1
             t["no_tool_attempts"] += int(not r["actions"])
             t["finish_only"] += int(set(r["actions"]) == {"finish"})
+            # A shape of activity, not a judgment about why it ended.
+            actions = set(r["actions"]) - {"finish"}
+            t["list_read_only"] += int(bool(actions) and actions <= {"fs_list", "fs_read"}
+                                       and not r.get("tool_errors")
+                                       and r["end"] in {"finish", "text_stop"})
             t["estimated_sessions"] += int(bool(r.get("completion_estimated")))
             for k in ("model_calls", "completion_tokens", "model_seconds", "tool_errors"):
                 t[k] += r.get(k, 0)

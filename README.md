@@ -13,9 +13,10 @@ repository.
 
 ## Free mode on a personal workstation
 
-Run when the machine is available. The optional minimal context removes the
-activity menu, time and budget cues while retaining the generic tools, safety
-policy and persistent workspace. Existing files are left in place.
+Free sessions start automatically. The model gets its own free time and
+knows no more human input will arrive. It can stop immediately. Minimal
+context omits the activity menu, clock and budget cues. The sandbox,
+policy and persistent workspace stay in effect.
 
 ```sh
 ./bin/gochujang run --loop --mode free --free-context minimal
@@ -23,7 +24,10 @@ policy and persistent workspace. Existing files are left in place.
 
 [Research, recommended setup and experiments](docs/FREE_MODE_RESEARCH.md)
 covers the incident reports, environmental cues, voluntary memory, session
-endings, two optional offline comparisons and the matching Observatory changes.
+endings and three offline comparisons. The [operator guide](docs/FREE_EXTENSIONS.md)
+covers the optional environments, history, background jobs and local boards.
+The [opening comparison](docs/FREE_MODE_RESEARCH.md#when-a-survey-ends-in-a-handoff)
+checks for repeated surveys and offers to help an absent user.
 
 ## What is here
 

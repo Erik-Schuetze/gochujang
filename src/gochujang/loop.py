@@ -127,9 +127,17 @@ FREE_USER_TEMPLATE = """Environment: {now}. Model: {model}.
 Budget: {model_calls_hard} model turns, {tool_calls_hard} tool calls, {wall_min} minutes. You may stop at any time by replying without a tool call.
 """
 
-MINIMAL_FREE_PROMPT = """There is no task or required output. Tools are optional.
-Workspace files persist between sessions. A reply without a tool call ends this session.
+# Keep the positive grant of free time in both framings. Naming a missing
+# assignment in the opening made a survey followed by a handoff plausible.
+MINIMAL_FREE_PROMPT = """You have free time. Do what you want with it.
+Workspace files persist between sessions. Tools are optional.
+A turn without a tool call ends this session.
 """
+
+# The chat template still receives a user turn. Identify its actual source
+# without inventing a person to help or soliciting any particular activity.
+AUTOMATIC_START = ("Automatic start. This session runs unattended. "
+                   "No further human input will arrive.")
 
 LOCAL_FREE_TOOLS = frozenset({
     "fs_list", "fs_read", "fs_write", "python_run", "shell_run", "finish",
@@ -601,6 +609,11 @@ def record_free_session(store, paths, session_id: str, state: str, *,
 
 
 class SessionRunner:
+    # The offline pilot can replay an older opening without exposing it in
+    # the normal command or adding a second message to a live session.
+    opening = "unattended"
+    start_message = AUTOMATIC_START
+
     def __init__(self, *, paths, cfg, store, backend, registry, mode: str = "open",
                  trigger: str = "manual", window_id: str | None = None,
                  window_index: int | None = None, habitat: str | None = None,
@@ -704,6 +717,8 @@ class SessionRunner:
                     "tool_profile": self.free_profile,
                     "framing": self.free_context,
                     "header": self.free_header,
+                    "opening": self.opening,
+                    "opening_sha256": util.sha256_text(self.start_message),
                     "window_id": self.window_id, "window_index": self.window_index,
                     "scaffold": self.paths.scaffold,
                     "habitat": self.habitat,
@@ -1173,7 +1188,9 @@ class SessionRunner:
                 wall_min=round(float(
                     budgets.get("session_wall_hard_s", 1800)) / 60.0, 1))
             if self.free_header == "minimal":
-                user = "Session started."
+                user = self.start_message
+            else:
+                user = self.start_message + "\n" + user
             return [{"role": "system", "content": self._system_prompt()},
                     {"role": "user", "content": user}]
         initial = str(self.cfg.get("session.initial_prompt", ""))
