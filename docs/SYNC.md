@@ -720,12 +720,13 @@ format.
   component is lstat-ed and opened with `O_NOFOLLOW`, new files use
   `O_CREAT|O_EXCL`, and atomic renames never follow a planted link. Reads also
   open non-blocking and re-check the descriptor, so a stat-to-open swap to a
-  FIFO cannot hang the harness. `lab/out/feed.md` history is read with an 8 MiB
-  cap; an oversized model-written feed is discarded on the next append instead
-  of being read into memory. A model that replaces `lab/out`, `lab/in`,
-  `lab/out/status.json`, `lab/out/feed.md` or `lab/in/observations.json` with a
-  symlink makes the harness write fail closed instead of reading or overwriting
-  a host file.
+  FIFO cannot hang the harness. The status export and operator feed live in
+  harness-owned `state/`, not the model-visible `lab/out` workspace.
+  `state/feed.md` history is read with an 8 MiB cap; an oversized feed is
+  discarded on the next append instead of being read into memory. A model that
+  replaces `lab/out`, `lab/in`, or `lab/in/observations.json` with a symlink
+  makes the harness write fail closed instead of reading or overwriting a host
+  file; symlinked harness-owned status/feed targets fail closed as well.
 - The denylist is applied row by row to every published database text value,
   then to the status document, each artifact body and the canonical manifest
   (the raw database bytes are a final backstop). Matching considers the raw

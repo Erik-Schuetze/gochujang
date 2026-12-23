@@ -317,6 +317,19 @@ class ApiFixture(unittest.TestCase):
         finally:
             self.paths.status_json.write_bytes(backup)
 
+    def test_status_ignores_legacy_lab_out_export(self) -> None:
+        legacy = self.paths.lab_out / "status.json"
+        legacy.write_text(json.dumps({"generated_at": util.now_iso(),
+                                      "state": "model-forged"}))
+        try:
+            status, _headers, body = _json(self.base, "/status")
+            self.assertEqual(status, 200)
+            self.assertTrue(body["available"])
+            self.assertEqual(body["source"], "state/status.json")
+            self.assertEqual(body["status"]["state"], "finished")
+        finally:
+            legacy.unlink(missing_ok=True)
+
     # -------------------------------------------------------------------- auth
     def test_authentication(self) -> None:
         status, headers, _body = _request(self.base, "/sessions", token=None)

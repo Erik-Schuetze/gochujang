@@ -211,7 +211,7 @@
     "/v1/status": {
       "get": {
         "summary": "Harness status export",
-        "description": "Reads state/status.json (falling back to lab/out/status.json). Absolute host paths and secret-like fields are removed. If no export is readable, a clearly labeled read-only derivation from the database is returned.",
+        "description": "Reads state/status.json. Absolute host paths and secret-like fields are removed. If no export is readable, a clearly labeled read-only derivation from the database is returned.",
         "operationId": "harness_status_export",
         "tags": [
           "read"

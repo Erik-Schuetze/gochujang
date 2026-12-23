@@ -301,7 +301,7 @@ def load_settings(paths: Paths | None = None, cfg: Any = None, *,
     settings = ApiSettings(
         root=paths.root,
         db_path=paths.db,
-        status_paths=(paths.status_json, paths.lab_out / "status.json"),
+        status_paths=(paths.status_json,),
         host=resolved_host,
         port=resolved_port,
         token=resolved_token,

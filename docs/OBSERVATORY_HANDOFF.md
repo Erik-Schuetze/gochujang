@@ -55,10 +55,10 @@ token, and is the intended remote path for the k3s Observatory.
 **The observatory may:**
 
 - read `state/gochujang.db` through a read-only SQLite connection;
-- read `lab/out/status.json`, `lab/out/status.md`, `lab/out/feed.md`;
-- read `state/status.json` and `state/journal.md` (the latter contains bounded
-  assistant text and truncated reasoning excerpts from `steps`; it is for human
-  inspection, not a harness fact or a research record);
+- read `state/status.json`, `state/status.md`, `state/feed.md`, and
+  `state/journal.md` (the latter contains bounded assistant text and truncated
+  reasoning excerpts from `steps`; it is for human inspection, not a harness
+  fact or a research record);
 - read `lab/artifacts/`, `lab/theories/`, `lab/experiments/`, `lab/notes/`;
 - write only under `lab/portfolio/` and its own dashboard source directory
   (e.g. `observatory/`), plus read-only tests;
@@ -150,15 +150,19 @@ Useful invariants for the UI:
 
 ## Status files
 
-- `lab/out/status.json` and `state/status.json` are identical, regenerated
-  atomically after steps and at session end. Fields: `generated_at`, `state`,
+- `state/status.json` is the canonical status export, regenerated atomically
+  after steps and at session end. Fields: `generated_at`, `state`,
   `session`, `last_action`, `open_questions`, `unresolved_predictions`,
   `last_surprise`, `last_artifact`, `evidence_balance`, `counts`, `model`,
   `budgets`, `last_tool`.
-- `lab/out/status.md` is a human-readable rendering of the same record.
-- `lab/out/feed.md` is an append-only, bounded event feed written from real
+- `state/status.md` is a human-readable rendering of the same record.
+- `state/feed.md` is an append-only, bounded event feed written from real
   harness steps (session start/end, tool name, error marker). It is not a model
   diary.
+- Status exports and the operator feed live in harness-owned `state/`, not in
+  the model-visible `lab/out` workspace. Legacy `lab/out/status.*` or
+  `lab/out/feed.md` files from older sessions may remain on disk, but that
+  directory is model-writable and those files are not authoritative.
 
 ## Safe operational interfaces
 

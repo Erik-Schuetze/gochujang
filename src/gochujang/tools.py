@@ -1332,7 +1332,7 @@ class SessionTools:
         top-level directory and recreating the real directory, then removing
         every symlink and special file below it.  This covers the file-level
         redirects that a later harness reader/writer would otherwise follow
-        (for example ``lab/out/status.json -> /host/file``).
+        (for example ``lab/in/observations.json -> /host/file``).
         """
         repaired: list[str] = []
         lab = self.paths.lab.resolve()

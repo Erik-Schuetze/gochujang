@@ -1441,23 +1441,23 @@ def _excluded_counts(conn: sqlite3.Connection) -> dict[str, int]:
 
 
 def _read_status_file(paths: Paths) -> tuple[Path, dict[str, Any]] | None:
-    for path in (paths.status_json, paths.lab_out / "status.json"):
-        try:
-            # lab/out is model-writable: never follow a planted symlink to a
-            # host file (for example a JSON file outside the repository).
-            text = util.safe_read_text(path, max_bytes=8 * 1024 * 1024)
-        except FileNotFoundError:
-            continue
-        except util.UnsafePathError as exc:
-            raise SnapshotError(f"status export path is unsafe: {exc}") from exc
-        except OSError:
-            continue
-        try:
-            data = json.loads(text)
-        except ValueError:
-            continue
-        if isinstance(data, dict):
-            return path, data
+    # Only the harness-owned canonical export is read; legacy lab/out/status.json
+    # is model-writable and must not be trusted or followed.
+    path = paths.status_json
+    try:
+        text = util.safe_read_text(path, max_bytes=8 * 1024 * 1024)
+    except FileNotFoundError:
+        return None
+    except util.UnsafePathError as exc:
+        raise SnapshotError(f"status export path is unsafe: {exc}") from exc
+    except OSError:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(data, dict):
+        return path, data
     return None
 
 

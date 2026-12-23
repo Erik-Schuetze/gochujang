@@ -86,6 +86,10 @@ class Paths:
     @property
     def status_json(self) -> Path: return self.state / "status.json"
     @property
+    def status_md(self) -> Path: return self.state / "status.md"
+    @property
+    def feed_md(self) -> Path: return self.state / "feed.md"
+    @property
     def pause_flag(self) -> Path: return self.state / "PAUSE"
     @property
     def stop_flag(self) -> Path: return self.state / "STOP"

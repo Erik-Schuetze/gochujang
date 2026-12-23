@@ -504,8 +504,7 @@ as fabricated data. No model server is polled.
 
 ### `GET /v1/status`
 
-Reads `state/status.json` and `lab/out/status.json` and serves the freshest
-valid export. Absolute paths and secret-like fields are removed. If neither file is readable, the response has
+Reads `state/status.json` and serves the export. Absolute paths and secret-like fields are removed. If the export is not readable, the response has
 `available: false` and a `derived` object built from the database, clearly
 labeled as a fallback. `stale` means older than `api.status_stale_seconds`; a
 stopped Gochu is not an error. The response also separates the two clocks:

@@ -142,13 +142,10 @@ def write_status(paths: Paths, store, *, state: str, session_id: str | None = No
         include_mock=include_mock, include_synthetic=include_synthetic,
         exclude_worlds=exclude_worlds)
     text = json.dumps(status, indent=2, sort_keys=True, ensure_ascii=False)
-    # Validate the model-writable output directory before writing anything so a
-    # symlinked lab/out fails closed instead of redirecting the harness export.
-    util.safe_mkdir(paths.lab_out)
+    # Status exports live in harness-owned state/, outside the model-visible
+    # lab workspace.  safe_write_atomic fails closed on symlinked targets.
     util.safe_write_atomic(paths.status_json, text, mode=0o600)
-    util.safe_write_atomic(paths.lab_out / "status.json", text, mode=0o644)
-    util.safe_write_atomic(paths.lab_out / "status.md", _markdown(status),
-                           mode=0o644)
+    util.safe_write_atomic(paths.status_md, render_markdown(status), mode=0o600)
     return status
 
 
@@ -203,14 +200,14 @@ def write_journal(paths: Paths, store, session_id: str | None = None) -> None:
     util.atomic_write(paths.state / "journal.md", text, mode=0o600)
 
 
-# lab/out/feed.md is model-writable.  Keep a bound on the history we read and
-# rewrite so a runaway feed cannot turn a status append into an unbounded read.
+# The operator feed lives in harness-owned state/, outside the model-visible
+# workspace.  Keep a bound on the history we read and rewrite so a runaway
+# feed cannot turn a status append into an unbounded read.
 MAX_FEED_BYTES = 8 * 1024 * 1024
 
 
 def append_feed(paths: Paths, line: str) -> None:
-    util.safe_mkdir(paths.lab_out)
-    p = paths.lab_out / "feed.md"
+    p = paths.feed_md
     # atomic append: read+write keeps the file single-writer and consistent.
     # A missing feed is normal; a symlinked feed fails closed so host content
     # (for example /proc/self/environ) can never be copied into the export.
@@ -220,15 +217,15 @@ def append_feed(paths: Paths, line: str) -> None:
     except FileNotFoundError:
         pass
     except util.PathTooLargeError:
-        # Discard an oversized model-written feed rather than reading it into
-        # memory; the next line restarts a bounded feed.
+        # Discard an oversized feed rather than reading it into memory; the
+        # next line restarts a bounded feed.
         existing = ""
     lines = existing.splitlines()
     lines.append(line)
-    util.safe_write_atomic(p, "\n".join(lines[-400:]) + "\n", mode=0o644)
+    util.safe_write_atomic(p, "\n".join(lines[-400:]) + "\n", mode=0o600)
 
 
-def _markdown(s: dict[str, Any]) -> str:
+def render_markdown(s: dict[str, Any]) -> str:
     out = [f"# Gochu status — {s['state']}", "",
            f"Generated: {s['generated_at']}", ""]
     sess = s.get("session") or {}

@@ -718,7 +718,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         capabilities = {
             "health": {"available": True},
             "status_exports": {"available": export["available"],
-                               "sources": ["state/status.json", "lab/out/status.json"]},
+                               "sources": ["state/status.json"]},
             "current": {"available": db_ok},
             "sessions": {"available": db_ok, "provenance": True},
             "activity": {"available": db_ok},

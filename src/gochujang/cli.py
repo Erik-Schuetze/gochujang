@@ -18,7 +18,7 @@ from .loop import SessionRunner, session_lock
 from .mock_session import demo_responses
 from .paths import get_paths
 from .server import ServerManager
-from .status import build_status
+from .status import build_status, render_markdown
 from .worlds import SyntheticWorld, build_registry
 
 
@@ -293,8 +293,7 @@ def cmd_status(args) -> int:
     if args.json:
         _print_json(status)
     else:
-        print((paths.lab_out / "status.md").read_text() if (paths.lab_out / "status.md").exists()
-              else json.dumps(status, indent=2))
+        print(render_markdown(status))
     store.close()
     return 0
 
@@ -570,14 +569,18 @@ def cmd_watch(args) -> int:
     paths, _ = _ctx(args)
     try:
         while True:
-            try:
-                text = (paths.lab_out / "status.md").read_text()
-            except OSError:
-                text = "status not written yet"
-            if not args.json:
-                print("\033[2J\033[H" + text, end="", flush=True)
+            if args.json:
+                try:
+                    print(paths.status_json.read_text(), flush=True)
+                except OSError:
+                    print("status not written yet", flush=True)
             else:
-                print((paths.lab_out / "status.json").read_text(), flush=True)
+                try:
+                    status = json.loads(paths.status_json.read_text())
+                    text = render_markdown(status)
+                except (OSError, ValueError, TypeError):
+                    text = "status not written yet"
+                print("\033[2J\033[H" + text, end="", flush=True)
             time.sleep(args.interval)
     except KeyboardInterrupt:
         return 0

@@ -1466,7 +1466,21 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(result.status_doc["state"], "finished")
         self.assertEqual(result.status_doc.get("source"), "derived-from-snapshot")
 
-    def test_status_write_refuses_symlinked_lab_out(self) -> None:
+    def test_status_write_refuses_symlinked_status_file(self) -> None:
+        store = Store(self.paths)
+        store.migrate()
+        host = Path(self.tmp.name) / "host-status.json"
+        host.write_text("HOST-ONLY-SECRET")
+        self.paths.status_json.unlink(missing_ok=True)
+        self.paths.status_json.symlink_to(host)
+        try:
+            with self.assertRaises(util.UnsafePathError):
+                write_status(self.paths, store, state="finished")
+        finally:
+            store.close()
+        self.assertEqual(host.read_text(), "HOST-ONLY-SECRET")
+
+    def test_status_write_stays_out_of_workspace_under_symlinked_lab_out(self) -> None:
         store = Store(self.paths)
         store.migrate()
         host = Path(self.tmp.name) / "host-out"
@@ -1474,17 +1488,17 @@ class SnapshotTests(unittest.TestCase):
         shutil.rmtree(self.paths.lab_out)
         self.paths.lab_out.symlink_to(host, target_is_directory=True)
         try:
-            with self.assertRaises(util.UnsafePathError):
-                write_status(self.paths, store, state="finished")
+            write_status(self.paths, store, state="finished")
         finally:
             store.close()
-        self.assertFalse((host / "status.json").exists())
-        self.assertFalse((host / "status.md").exists())
+        self.assertTrue(self.paths.status_json.exists())
+        self.assertTrue(self.paths.status_md.exists())
+        self.assertEqual(list(host.iterdir()), [])
 
     def test_feed_never_reads_or_copies_through_a_symlink(self) -> None:
         host = Path(self.tmp.name) / "host-secret.txt"
         host.write_text("HOST-ONLY-SECRET")
-        feed = self.paths.lab_out / "feed.md"
+        feed = self.paths.feed_md
         feed.symlink_to(host)
         with self.assertRaises(util.UnsafePathError):
             append_feed(self.paths, "harness line")
@@ -1495,7 +1509,7 @@ class SnapshotTests(unittest.TestCase):
     def test_append_feed_caps_oversized_history(self) -> None:
         from gochujang import status as status_mod
 
-        feed = self.paths.lab_out / "feed.md"
+        feed = self.paths.feed_md
         feed.write_text("old-line\n" + "A" * 4096 + "\n")
         with mock.patch.object(status_mod, "MAX_FEED_BYTES", 32):
             append_feed(self.paths, "new-line")
@@ -1537,19 +1551,17 @@ class SnapshotTests(unittest.TestCase):
         self.assertIsInstance(errors[0], util.UnsafePathError)
 
     def test_snapshot_refuses_symlinked_status_file(self) -> None:
-        self.paths.status_json.unlink()
         host = Path(self.tmp.name) / "host-status.json"
         host.write_text(json.dumps({"state": "host-only-state",
                                     "generated_at": util.now_iso()}))
-        link = self.paths.lab_out / "status.json"
-        link.unlink(missing_ok=True)
-        link.symlink_to(host)
+        self.paths.status_json.unlink(missing_ok=True)
+        self.paths.status_json.symlink_to(host)
         with self.assertRaises(SnapshotError) as caught:
             self._build("symlink-status-file")
         self.assertIn("unsafe", str(caught.exception))
         self.assertNotIn("host-only-state", str(caught.exception))
 
-    def test_snapshot_refuses_symlinked_lab_out_directory(self) -> None:
+    def test_snapshot_ignores_legacy_lab_out_status(self) -> None:
         self.paths.status_json.unlink()
         host = Path(self.tmp.name) / "host-out-dir"
         host.mkdir()
@@ -1557,9 +1569,10 @@ class SnapshotTests(unittest.TestCase):
             "state": "host-only-state", "generated_at": util.now_iso()}))
         shutil.rmtree(self.paths.lab_out)
         self.paths.lab_out.symlink_to(host, target_is_directory=True)
-        with self.assertRaises(SnapshotError) as caught:
-            self._build("symlink-out-dir")
-        self.assertIn("unsafe", str(caught.exception))
+        result = self._build("ignore-legacy-out")
+        self.assertEqual(result.status_doc["state"], "finished")
+        self.assertEqual(result.status_doc.get("source"), "derived-from-snapshot")
+        self.assertNotIn("host-only-state", json.dumps(result.status_doc))
 
     def test_fallback_research_scope_uses_json1_mock_predicate(self) -> None:
         self.paths.status_json.unlink()

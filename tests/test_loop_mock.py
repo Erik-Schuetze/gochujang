@@ -86,8 +86,17 @@ class MockLoopTests(unittest.TestCase):
         preds = self.store.all("SELECT * FROM predictions")
         self.assertEqual(preds[0]["resolved"], 1)
         self.assertTrue((self.paths.experiments_state).is_dir())
-        # status exports exist and come from harness state
-        self.assertTrue((self.paths.lab_out / "status.json").exists())
+        # status exports exist in state/ and come from harness state
+        self.assertTrue(self.paths.status_json.exists())
+
+    def test_session_leaves_no_status_or_feed_in_workspace(self):
+        self._run()
+        self.assertTrue(self.paths.status_json.exists())
+        self.assertTrue(self.paths.status_md.exists())
+        self.assertTrue(self.paths.feed_md.exists())
+        self.assertFalse((self.paths.lab_out / "status.json").exists())
+        self.assertFalse((self.paths.lab_out / "status.md").exists())
+        self.assertFalse((self.paths.lab_out / "feed.md").exists())
 
     def test_journal_export_records_model_turns_and_tools(self):
         self._run()
@@ -1435,7 +1444,9 @@ class FreeModeTests(unittest.TestCase):
                          ["system", "user", "assistant"])
         system = messages[0]["content"]
         user = messages[1]["content"]
-        self.assertIn("No task has been assigned", system)
+        self.assertIn("You have free time", system)
+        self.assertIn("There is no assignment", system)
+        self.assertIn("Do what you want with it", system)
         self.assertIn("no summary of earlier sessions is restored", system)
         self.assertIn("Prohibited actions", system)  # safety policy still appended
         self.assertNotIn("GOCHUJANG", system)
@@ -1460,6 +1471,10 @@ class FreeModeTests(unittest.TestCase):
         self.assertNotIn("checkpoint", tool_names)
 
         self.assertFalse((self.paths.lab_in / "observations.json").exists())
+        self.assertTrue(self.paths.status_json.exists())
+        self.assertFalse((self.paths.lab_out / "status.json").exists())
+        self.assertFalse((self.paths.lab_out / "status.md").exists())
+        self.assertFalse((self.paths.lab_out / "feed.md").exists())
         session = self.store.get_session(result["session_id"])
         config = json.loads(session["config_json"])
         self.assertEqual(config["mode"], "free")
