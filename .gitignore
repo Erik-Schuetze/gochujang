@@ -18,7 +18,7 @@ build/
 dist/
 lab/.compute_probe.*
 lab/.tool_*
-lab/.gochu_canary.py
+lab/.gochujang_canary.py
 
 lab/.canary
 .claude/worktrees/

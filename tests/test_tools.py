@@ -13,14 +13,14 @@ from unittest.mock import patch
 import _bootstrap  # noqa: F401
 from helpers import make_paths
 
-from gochu import sandbox as sandbox_module
-from gochu import util
-from gochu.config import load as load_config
-from gochu.db import Store
-from gochu.sandbox import RunResult, SandboxError
-from gochu.tools import (DEFAULT_WRITTEN_BYTES_BUDGET, SessionTools,
+from gochujang import sandbox as sandbox_module
+from gochujang import util
+from gochujang.config import load as load_config
+from gochujang.db import Store
+from gochujang.sandbox import RunResult, SandboxError
+from gochujang.tools import (DEFAULT_WRITTEN_BYTES_BUDGET, SessionTools,
                          tool_schemas)
-from gochu.worlds import (ComputeWorld, DiscoveryWorld, Observation,
+from gochujang.worlds import (ComputeWorld, DiscoveryWorld, Observation,
                           WorldRegistry)
 
 
@@ -493,7 +493,7 @@ class SymlinkIntegrityToolTests(ToolTestBase):
         secret.write_text('{"mae": 0.0, "stolen": "SECRET-TOKEN"}')
         os.symlink(secret, frozen / "result.json")
 
-        with patch("gochu.tools.sandbox_run",
+        with patch("gochujang.tools.sandbox_run",
                    return_value=_fake_run('{"mae": 9.0}')):
             out = self.tools.dispatch("experiment_run", {
                 "experiment_id": proposed["experiment_id"]})
@@ -513,7 +513,7 @@ class SymlinkIntegrityToolTests(ToolTestBase):
         os.symlink(host, frozen / "loot")
         (frozen / "clean.txt").write_text("safe output\n")
 
-        with patch("gochu.tools.sandbox_run", return_value=_fake_run()):
+        with patch("gochujang.tools.sandbox_run", return_value=_fake_run()):
             out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
         self.assertNotIn("error", out)
         names = {artifact["path"] for artifact in out["artifacts"]}
@@ -534,7 +534,7 @@ class SymlinkIntegrityToolTests(ToolTestBase):
         (frozen / "clean.txt").write_text("safe output\n")
         self._replace_with_symlink(self.paths.lab_artifacts, host)
 
-        with patch("gochu.tools.sandbox_run", return_value=_fake_run()):
+        with patch("gochujang.tools.sandbox_run", return_value=_fake_run()):
             out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
         self.assertIn("error", out)
         self.assertIn("symlink", out["error"].lower())
@@ -545,7 +545,7 @@ class SymlinkIntegrityToolTests(ToolTestBase):
         secret.write_text("SECRET-TOKEN")
         os.symlink(secret, self.paths.lab / "script.py")
 
-        with patch("gochu.tools.sandbox_run") as sandbox:
+        with patch("gochujang.tools.sandbox_run") as sandbox:
             out = self.tools.dispatch("python_run", {"path": "/lab/script.py"})
         self.assertIn("error", out)
         self.assertIn("symlink", out["error"].lower())
@@ -556,8 +556,8 @@ class SymlinkIntegrityToolTests(ToolTestBase):
         secret.write_text("SECRET-TOKEN")
         os.symlink(secret, self.paths.lab / ".tool_run-fixed.py")
 
-        with patch("gochu.tools.util.new_id", return_value="run-fixed"), \
-                patch("gochu.tools.sandbox_run") as sandbox:
+        with patch("gochujang.tools.util.new_id", return_value="run-fixed"), \
+                patch("gochujang.tools.sandbox_run") as sandbox:
             out = self.tools.dispatch("python_run", {"code": "print('x')"})
         self.assertIn("error", out)
         sandbox.assert_not_called()
@@ -568,7 +568,7 @@ class SymlinkIntegrityToolTests(ToolTestBase):
         host = self._host_dir()
         self._replace_with_symlink(self.paths.lab_out, host)
 
-        with patch("gochu.tools.sandbox_run", return_value=_fake_run()):
+        with patch("gochujang.tools.sandbox_run", return_value=_fake_run()):
             out = self.tools.dispatch("python_run", {"code": "print('x')"})
         self.assertNotIn("error", out)
         self.assertIn("out", out["lab_dirs_repaired"])
@@ -592,7 +592,7 @@ class SandboxTimeoutToolTests(ToolTestBase):
             captured["timeout_s"] = kwargs["timeout_s"]
             return _fake_run()
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("python_run", {
                 "code": "print('x')", "timeout_s": 1_000_000_000})
         self.assertNotIn("error", out)
@@ -602,7 +602,7 @@ class SandboxTimeoutToolTests(ToolTestBase):
     def test_non_positive_and_non_finite_timeouts_are_rejected(self):
         for bad in (0, -1, "nan", "inf", "not-a-number"):
             with self.subTest(timeout_s=bad):
-                with patch("gochu.tools.sandbox_run") as sandbox:
+                with patch("gochujang.tools.sandbox_run") as sandbox:
                     out = self.tools.dispatch("python_run", {
                         "code": "print('x')", "timeout_s": bad})
                 self.assertIn("error", out)
@@ -611,7 +611,7 @@ class SandboxTimeoutToolTests(ToolTestBase):
 
     def test_shell_run_and_experiment_propose_clamp_timeout(self):
         limit = float(self.cfg.get("sandbox.wall_s"))
-        with patch("gochu.tools.sandbox_run", return_value=_fake_run()):
+        with patch("gochujang.tools.sandbox_run", return_value=_fake_run()):
             out = self.tools.dispatch("shell_run", {
                 "code": "true", "timeout_s": 1e9})
         self.assertEqual(out["timeout_s"], limit)
@@ -707,7 +707,7 @@ class WriteBudgetCoverageToolTests(ToolTestBase):
             (self.paths.lab / "generated.bin").write_bytes(b"x" * 200)
             return _fake_run()
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("python_run", {"code": "print('x')"})
         self.assertNotIn("error", out)
         self.assertGreaterEqual(out["written_bytes"], 200)
@@ -720,7 +720,7 @@ class WriteBudgetCoverageToolTests(ToolTestBase):
             (self.paths.lab / "big.bin").write_bytes(b"x" * 50)
             return _fake_run()
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("python_run", {"code": "print('x')"})
         self.assertIn("error", out)
         self.assertIn("write budget exceeded", out["error"])
@@ -757,7 +757,7 @@ class WriteBudgetCoverageToolTests(ToolTestBase):
             (frozen / "huge.bin").write_bytes(b"x" * 5_000)
             return _fake_run()
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
         self.assertIn("error", out)
         self.assertIn("write budget exceeded", out["error"])
@@ -781,7 +781,7 @@ class WriteBudgetCoverageToolTests(ToolTestBase):
                 '{"mae": 0.1, "padding": "' + "x" * 5_000 + '"}')
             return _fake_run()
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
         self.assertIn("error", out)
         self.assertIn("write budget exceeded", out["error"])
@@ -816,7 +816,7 @@ class WriteQuotaEnforcementToolTests(ToolTestBase):
                 b"x" * (int(limit) + 64 * 1024))
             return self._result()
 
-        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+        with patch("gochujang.worlds.sandbox_run", side_effect=fake):
             out = tools.dispatch("world_observe", {
                 "world": "compute", "action": "run",
                 "params": {"language": "python", "code": "print(1)"}})
@@ -844,7 +844,7 @@ class WriteQuotaEnforcementToolTests(ToolTestBase):
 
         args = {"world": "compute", "action": "run",
                 "params": {"language": "python", "code": "print(1)"}}
-        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+        with patch("gochujang.worlds.sandbox_run", side_effect=fake):
             first = tools.dispatch("world_observe", args)
             after_first = sandbox_module.disk_usage_bytes(self.paths.lab)
             second = tools.dispatch("world_observe", args)
@@ -870,7 +870,7 @@ class WriteQuotaEnforcementToolTests(ToolTestBase):
 
         args = {"world": "compute", "action": "run",
                 "params": {"language": "python", "code": "print(1)"}}
-        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+        with patch("gochujang.worlds.sandbox_run", side_effect=fake):
             first = tools.dispatch("world_observe", args)
             second = tools.dispatch("world_observe", args)
 
@@ -886,7 +886,7 @@ class WriteQuotaEnforcementToolTests(ToolTestBase):
             (self.paths.lab / "failed.bin").write_bytes(b"x" * 2048)
             raise SandboxError("sandbox exploded")
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("python_run", {"code": "print(1)"})
 
         self.assertIn("error", out)
@@ -905,7 +905,7 @@ class WriteQuotaEnforcementToolTests(ToolTestBase):
             (Path(lab) / "compute_failed.bin").write_bytes(b"x" * 1024)
             raise SandboxError("compute exploded")
 
-        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+        with patch("gochujang.worlds.sandbox_run", side_effect=fake):
             out = tools.dispatch("world_observe", {
                 "world": "compute", "action": "run",
                 "params": {"language": "python", "code": "print(1)"}})
@@ -925,7 +925,7 @@ class WriteQuotaEnforcementToolTests(ToolTestBase):
             (self.paths.lab / "failed_big.bin").write_bytes(b"x" * 4096)
             raise SandboxError("sandbox exploded")
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("python_run", {"code": "print(1)"})
 
         self.assertIn("write budget exceeded", out["error"])
@@ -941,7 +941,7 @@ class WriteQuotaEnforcementToolTests(ToolTestBase):
             (self.paths.lab / "shell_grew.bin").write_bytes(b"x" * 2048)
             return _fake_run()
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             over = self.tools.dispatch("shell_run", {"code": "echo hi"})
         self.assertIn("write budget exceeded", over["error"])
         self.assertTrue(self.tools.quota_exceeded)
@@ -970,7 +970,7 @@ class WriteQuotaEnforcementToolTests(ToolTestBase):
             calls["count"] += 1
             return _fake_run()
 
-        with patch("gochu.tools.sandbox_run", side_effect=should_not_run):
+        with patch("gochujang.tools.sandbox_run", side_effect=should_not_run):
             for name, args in (
                     ("python_run", {"code": "print(1)"}),
                     ("shell_run", {"code": "echo hi"})):
@@ -992,7 +992,7 @@ class WriteQuotaEnforcementToolTests(ToolTestBase):
             (frozen / "partial.bin").write_bytes(b"x" * 4096)
             raise SandboxError("experiment exploded")
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
 
         self.assertIn("error", out)
@@ -1018,7 +1018,7 @@ class WriteQuotaEnforcementToolTests(ToolTestBase):
             (frozen / "big.bin").write_bytes(b"x" * (int(limit) + 1024))
             return _fake_run()
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
             retry = self.tools.dispatch("experiment_run", {"experiment_id": eid})
 
@@ -1037,7 +1037,7 @@ class WriteQuotaEnforcementToolTests(ToolTestBase):
             (self.paths.lab / "run_output.bin").write_bytes(b"x" * 1024)
             return _fake_run()
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("python_run", {"code": "print(1)"})
         self.assertNotIn("error", out)
         charged = self.tools.counters["written_bytes"]
@@ -1091,7 +1091,7 @@ class WriteBudgetAuditToolTests(ToolTestBase):
 
         args = {"world": "compute", "action": "run",
                 "params": {"language": "python", "code": "print(1)"}}
-        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+        with patch("gochujang.worlds.sandbox_run", side_effect=fake):
             out = tools.dispatch("world_observe", args)
             retry = tools.dispatch("world_observe", args)
 
@@ -1118,7 +1118,7 @@ class WriteBudgetAuditToolTests(ToolTestBase):
 
         args = {"world": "compute", "action": "run",
                 "params": {"language": "python", "code": "print(1)"}}
-        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+        with patch("gochujang.worlds.sandbox_run", side_effect=fake):
             out = tools.dispatch("world_observe", args)
 
         self.assertIn("error", out)
@@ -1136,7 +1136,7 @@ class WriteBudgetAuditToolTests(ToolTestBase):
             os.chmod(hidden, 0o000)
             raise SandboxError("sandbox exploded")
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("python_run", {"code": "print(1)"})
 
         self.assertIn("error", out)
@@ -1233,7 +1233,7 @@ class FileCountBudgetToolTests(ToolTestBase):
                 (self.paths.lab / f"empty_{i:03d}.txt").write_bytes(b"")
             return self._result()
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("python_run", {"code": "print(1)"})
 
         self.assertIn("error", out)
@@ -1263,7 +1263,7 @@ class FileCountBudgetToolTests(ToolTestBase):
                     (p / f"empty{i}").write_bytes(b"")
             return self._result()
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("python_run", {"code": "print(1)"})
 
         self.assertNotIn("error", out)
@@ -1409,7 +1409,7 @@ class FileCountBudgetToolTests(ToolTestBase):
                            self.paths.lab / f"link_{i:03d}")
             return self._result()
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("python_run", {"code": "print(1)"})
 
         self.assertIn("error", out)
@@ -1436,7 +1436,7 @@ class FileCountBudgetToolTests(ToolTestBase):
                 os.unlink(self.paths.lab / f"gone_{i:03d}")
             return self._result()
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("python_run", {"code": "print(1)"})
 
         self.assertNotIn("error", out)
@@ -1453,7 +1453,7 @@ class FileCountBudgetToolTests(ToolTestBase):
             (self.paths.lab / "state_b").write_bytes(b"")
             return self._result()
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("python_run", {"code": "print(1)"})
         self.assertNotIn("error", out)
 
@@ -1649,7 +1649,7 @@ class ComputeWorldToolTests(ToolTestBase):
             (Path(lab) / "generated.bin").write_bytes(b"x" * 4096)
             return self._result()
 
-        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+        with patch("gochujang.worlds.sandbox_run", side_effect=fake):
             out = self._tools().dispatch("world_observe", {
                 "world": "compute", "action": "run",
                 "params": {"language": "python", "code": "print(1)"}})
@@ -1664,7 +1664,7 @@ class ComputeWorldToolTests(ToolTestBase):
             (Path(lab) / "generated.bin").write_bytes(b"x" * 4096)
             return self._result()
 
-        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+        with patch("gochujang.worlds.sandbox_run", side_effect=fake):
             out = self._tools().dispatch("world_observe", {
                 "world": "compute", "action": "run",
                 "params": {"language": "python", "code": "print(1)"}})
@@ -1690,7 +1690,7 @@ class ComputeWorldToolTests(ToolTestBase):
                 os.symlink(host, target)
             return self._result()
 
-        with patch("gochu.worlds.sandbox_run", side_effect=fake):
+        with patch("gochujang.worlds.sandbox_run", side_effect=fake):
             out = self._tools().dispatch("world_observe", {
                 "world": "compute", "action": "run",
                 "params": {"language": "python", "code": "print(1)"}})
@@ -1724,7 +1724,7 @@ class ExperimentCaptureToolTests(ToolTestBase):
             captured.update(kwargs)
             return _fake_run("EXPERIMENT-OUTPUT")
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
 
         self.assertNotIn("error", out)
@@ -1746,7 +1746,7 @@ class ExperimentCaptureToolTests(ToolTestBase):
             os.symlink(host, runs)
             return _fake_run("SAFE-OUTPUT")
 
-        with patch("gochu.tools.sandbox_run", side_effect=fake):
+        with patch("gochujang.tools.sandbox_run", side_effect=fake):
             out = self.tools.dispatch("experiment_run", {"experiment_id": eid})
 
         self.assertNotIn("error", out)

@@ -16,11 +16,11 @@ from urllib.parse import parse_qs, urlsplit
 import _bootstrap  # noqa: F401
 from helpers import make_paths
 
-from gochu import net, sandbox
-from gochu.calibration import run_c1_c2
-from gochu.sandbox import RunResult
-from gochu.tools import tool_schemas
-from gochu.worlds import (DISCOVERY_SOURCES, ComputeWorld, DiscoveryWorld,
+from gochujang import net, sandbox
+from gochujang.calibration import run_c1_c2
+from gochujang.sandbox import RunResult
+from gochujang.tools import tool_schemas
+from gochujang.worlds import (DISCOVERY_SOURCES, ComputeWorld, DiscoveryWorld,
                           LocalWorld, Observation, SyntheticWorld, WebWorld,
                           WorldError, _create_private_file, _deinvert_abstract,
                           _parse_openalex, _parse_random_page,
@@ -176,7 +176,7 @@ class _NetWorldTestCase(unittest.TestCase):
             "cache_ttl_s": 0,
             "cache_max_bytes": 1_000_000,
             "per_domain_min_interval_s": 0.0,
-            "user_agent": "gochu-test/9",
+            "user_agent": "gochujang-test/9",
             "max_links_in_output": 20,
         }
         if server is not None:
@@ -194,7 +194,7 @@ class _NetWorldTestCase(unittest.TestCase):
             "max_text_bytes": 5_000,
             "attempts": 2,
             "per_domain_min_interval_s": 0.0,
-            "user_agent": "gochu-test/9",
+            "user_agent": "gochujang-test/9",
         }
         cfg.update(overrides)
         return cfg
@@ -259,7 +259,7 @@ class SyntheticWorldTests(unittest.TestCase):
             self.assertEqual(oa.features, oc.features)
 
     def test_synthetic_stays_registered(self):
-        from gochu.worlds import build_registry
+        from gochujang.worlds import build_registry
         from helpers import make_paths as _make_paths
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -281,7 +281,7 @@ class RegistrySurfaceTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_open_surface_hides_instrument_and_host_telemetry(self):
-        from gochu.worlds import build_registry
+        from gochujang.worlds import build_registry
 
         registry = build_registry(
             self.paths, self.cfg, include_synthetic=False,
@@ -297,7 +297,7 @@ class RegistrySurfaceTests(unittest.TestCase):
         self.assertIn("reason=checking a rendering stall", obs.source)
 
     def test_calibration_surface_restores_the_instrument(self):
-        from gochu.worlds import build_registry
+        from gochujang.worlds import build_registry
 
         registry = build_registry(
             self.paths, self.cfg, include_synthetic=True,
@@ -403,7 +403,7 @@ class ComputeWorldTests(unittest.TestCase):
             record["lab_files"] = sorted(
                 p.name for p in Path(lab).iterdir() if p.is_file())
 
-        with mock.patch("gochu.worlds.sandbox_run", _fake_run(on_call=inspect)):
+        with mock.patch("gochujang.worlds.sandbox_run", _fake_run(on_call=inspect)):
             obs = self.world.observe(
                 "run", {"language": "python", "code": "print('ok')"})
 
@@ -411,7 +411,7 @@ class ComputeWorldTests(unittest.TestCase):
         self.assertRegex(record["probe_name"], r"^probe-[0-9a-f]{32}\.py$")
         self.assertEqual(record["probe_mode"], 0o600)
         self.assertEqual(record["probe_uid"], os.geteuid())
-        self.assertEqual(record["mount"], "/gochu-code")
+        self.assertEqual(record["mount"], "/gochujang-code")
         self.assertFalse(str(record["private"]).startswith(str(self.paths.lab)))
         self.assertEqual(record["lab_files"], [])
         self.assertFalse(record["private"].exists(),
@@ -436,7 +436,7 @@ class ComputeWorldTests(unittest.TestCase):
                 timed_out=False, truncated=False, argv=list(command))
 
         world = ComputeWorld(self.paths.lab, {"wall_s": 7})
-        with mock.patch("gochu.worlds.sandbox_run", fake):
+        with mock.patch("gochujang.worlds.sandbox_run", fake):
             obs = world.observe(
                 "run", {"language": "python", "code": "print(1)",
                         "timeout_s": 10 ** 9})
@@ -457,7 +457,7 @@ class ComputeWorldTests(unittest.TestCase):
             fixed = "a" * 32
             target = directory / f"probe-{fixed}.py"
             os.symlink(self.host_file, target)
-            with mock.patch("gochu.worlds.secrets.token_hex",
+            with mock.patch("gochujang.worlds.secrets.token_hex",
                             return_value=fixed):
                 with self.assertRaises(WorldError) as ctx:
                     _create_private_file(directory, ".py", b"evil")
@@ -490,7 +490,7 @@ class ComputeWorldTests(unittest.TestCase):
             os.unlink(stdout_path)
             os.symlink(self.host_file, stdout_path)
 
-        with mock.patch("gochu.worlds.sandbox_run",
+        with mock.patch("gochujang.worlds.sandbox_run",
                         _fake_run(on_call=tamper)):
             with self.assertRaises(WorldError) as ctx:
                 self.world.observe(
@@ -505,7 +505,7 @@ class ComputeWorldTests(unittest.TestCase):
         plant = self.paths.lab / ".compute_probe.py"
         os.symlink(self.host_file, plant)
         calls: list[dict] = []
-        with mock.patch("gochu.worlds.sandbox_run",
+        with mock.patch("gochujang.worlds.sandbox_run",
                         _fake_run(on_call=lambda **kw: calls.append(kw))):
             obs = self.world.observe(
                 "run", {"language": "python", "code": "print('innocuous')"})

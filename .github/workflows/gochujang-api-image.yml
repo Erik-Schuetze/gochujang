@@ -1,0 +1,73 @@
+name: gochujang-api image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "bin/**"
+      - "docs/openapi.json"
+      - "tests/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/gochujang-api-image.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install pre-existing calibration test dependency
+        # calibration.py (not the API/publisher image) uses numpy.  The
+        # sandbox tests also run /usr/bin/python3 inside bwrap, which binds
+        # /usr but not /etc/alternatives, so the distro numpy cannot resolve
+        # its libblas alternatives symlink.  Install the self-contained
+        # manylinux wheel for the system interpreter too; the container itself
+        # remains stdlib-only.
+        run: |
+          python3 -m pip install --disable-pip-version-check numpy
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-pip
+          sudo /usr/bin/python3 -m pip install --break-system-packages \
+            --disable-pip-version-check numpy
+      - name: Unit tests
+        run: python3 -I -m unittest discover -s tests -v
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        name: Image tag
+        run: echo "short=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+      - id: build
+        name: Build and push linux/amd64
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/erik-schuetze/gochujang-api:sha-${{ steps.meta.outputs.short }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=gochujang-api
+      - name: Report digest
+        run: |
+          echo "IMAGE_DIGEST=${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=gochujang-api image digest::${{ steps.build.outputs.digest }}"

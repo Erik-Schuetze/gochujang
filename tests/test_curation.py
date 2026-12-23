@@ -11,13 +11,13 @@ from types import SimpleNamespace
 import _bootstrap  # noqa: F401
 from helpers import make_paths
 
-from gochu import util
-from gochu.artifact_curation import (CurationStore,
+from gochujang import util
+from gochujang.artifact_curation import (CurationStore,
                                      curate_pending_artifacts)
-from gochu.artifact_store import ArtifactStore
-from gochu.config import load as load_config
-from gochu.db import Store
-from gochu.publication_policy import (CURATOR_PREVIEW_BYTES, MAX_PUBLIC_BYTES,
+from gochujang.artifact_store import ArtifactStore
+from gochujang.config import load as load_config
+from gochujang.db import Store
+from gochujang.publication_policy import (CURATOR_PREVIEW_BYTES, MAX_PUBLIC_BYTES,
                                       evaluate_artifact)
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + b"\x00" * 32

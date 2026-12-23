@@ -9,8 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import _bootstrap  # noqa: F401
-from gochu.config import DEFAULTS
-from gochu.server import (ServerError, ServerManager, configured_path,
+from gochujang.config import DEFAULTS
+from gochujang.server import (ServerError, ServerManager, configured_path,
                           model_files)
 
 

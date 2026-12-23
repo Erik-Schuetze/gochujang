@@ -3,13 +3,13 @@
 ## Trust boundary
 
 ```text
-CLI / Observatory (LAN, token)     bin/gochu-api (read-only, own process)
+CLI / Observatory (LAN, token)     bin/gochujang-api (read-only, own process)
         │                                  │
         │                                  ├── SQLite mode=ro, query_only=ON
         │                                  ├── state/status.json (sanitized)
         │                                  └── protected artifact store (by hash)
         ▼
-GOCHU HARNESS (trusted, src/gochu/)
+GOCHUJANG HARNESS (trusted, src/gochujang/)
   config · sessions · SQLite memory · prediction scoring
   experiment freezing · status exports · server lifecycle
         │                         │
@@ -26,8 +26,8 @@ The agent never receives host paths and never opens the database. The sandbox
 mounts only `lab/`; experiments run from a frozen copy under `state/`, with
 `lab/` mounted read-only at `/lab/input`.
 
-`bin/gochu-api` is a separate read-only process with its own lifecycle. It opens
-`state/gochu.db` with `mode=ro`/`query_only=ON`, reads status exports and
+`bin/gochujang-api` is a separate read-only process with its own lifecycle. It opens
+`state/gochujang.db` with `mode=ro`/`query_only=ON`, reads status exports and
 hash-addressed blobs from the protected artifact store, and never starts, stops
 or signals the harness or model server. It therefore remains available while
 Gochu is idle or stopped. See `docs/API.md`.
@@ -49,7 +49,7 @@ under a 2 MiB cap; the curator may narrow but never widen that decision.
 Uncertain, malformed, unavailable or failed checks withhold. Decisions are
 hash-bound and stored in `state/artifact-curation.json`, outside the research
 database and invisible to Gochu's memory and tools. Withheld artifacts stay
-local. `cmd/gochu-ingest` and the replica continue to serve only the last
+local. `cmd/gochujang-ingest` and the replica continue to serve only the last
 successfully validated generation.
 
 Model-authored journal entries and other published prose receive the same
@@ -76,6 +76,15 @@ would otherwise expose the whole file.
 4. Check pause/stop flags, wall time, model/tool/step/token budgets between calls.
 5. On exit, require a checkpoint episode or write an honest harness-generated one.
 6. Export status atomically; stop only a server this harness started.
+
+`--mode free` bypasses the brief and export in step 2, the forced-tool recovery
+and reserved final turn in step 3, and the checkpoint requirement in step 5.
+It runs `config/prompts/free.md` (plus `PROHIBITED.md`) with the generic
+`FREE_TOOL_NAMES` set only; a text-only reply ends the session as `finished`.
+`record_free_session` still writes an episode with counts, action digest, and
+recent model text, and full turn records remain in `steps`. Free sessions are
+excluded from open/wander continuity briefs and observation exports but remain
+normal `mode="free"` sessions in the database and read-only API.
 
 ## Worlds
 

@@ -21,9 +21,9 @@ from urllib.parse import urlsplit
 
 from _bootstrap import SRC  # noqa: F401
 
-from gochu.sync.canonical import (GENERATION_RE, canonical_bytes,
+from gochujang.sync.canonical import (GENERATION_RE, canonical_bytes,
                                   manifest_sha256, verify)
-from gochu.sync.snapshot import COUNT_TABLES, REQUIRED_TABLES
+from gochujang.sync.snapshot import COUNT_TABLES, REQUIRED_TABLES
 
 TOKEN = "test-ingest-token-0123456789abcdef"
 
@@ -209,7 +209,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "generation_id": gid,
                     "state": state["state"],
                     "sequence": manifest["sequence"],
-                    "snapshot_present": (pending / "snapshot" / "gochu.db").is_file(),
+                    "snapshot_present": (pending / "snapshot" / "gochujang.db").is_file(),
                     "status_present": (pending / "status" / "status.json").is_file(),
                     "missing_artifacts": missing,
                     "existing_artifacts": existing,
@@ -251,7 +251,7 @@ class _Handler(BaseHTTPRequestHandler):
             if digest != sha:
                 self._error(422, "artifact_hash_mismatch", "hash mismatch")
                 return
-            size_header = self.headers.get("X-Gochu-Size")
+            size_header = self.headers.get("X-Gochujang-Size")
             if size_header is not None and int(size_header) != len(raw):
                 self._error(422, "artifact_size_mismatch", "size mismatch")
                 return
@@ -284,7 +284,7 @@ class _Handler(BaseHTTPRequestHandler):
                     return
                 target_dir = fake.pending_dir(gid) / kind
                 target_dir.mkdir(parents=True, exist_ok=True)
-                target = target_dir / ("gochu.db" if kind == "snapshot"
+                target = target_dir / ("gochujang.db" if kind == "snapshot"
                                        else "status.json")
                 target.write_bytes(raw)
                 if kind == "snapshot":
@@ -348,7 +348,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "sequence": manifest["sequence"],
                     "missing_artifacts": missing,
                     "existing_artifacts": existing_shas,
-                    "snapshot_present": (pending / "snapshot" / "gochu.db").is_file(),
+                    "snapshot_present": (pending / "snapshot" / "gochujang.db").is_file(),
                     "status_present": (pending / "status" / "status.json").is_file(),
                 })
                 return
@@ -390,7 +390,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             manifest = state["manifest"]
             pending = fake.pending_dir(gid)
-            snapshot = pending / "snapshot" / "gochu.db"
+            snapshot = pending / "snapshot" / "gochujang.db"
             status = pending / "status" / "status.json"
             if not snapshot.is_file() or not status.is_file():
                 self._error(422, "missing_blob", "snapshot or status missing")
@@ -464,7 +464,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def make_cert(directory: Path) -> tuple[str, str]:
-    """Generate a short-lived self-signed cert valid for gochu-ingest.test."""
+    """Generate a short-lived self-signed cert valid for gochujang-ingest.test."""
     import subprocess
 
     directory = Path(directory)
@@ -473,8 +473,8 @@ def make_cert(directory: Path) -> tuple[str, str]:
     cert = directory / "cert.pem"
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-        "-days", "1", "-subj", "/CN=gochu-ingest.test",
-        "-addext", "subjectAltName=DNS:gochu-ingest.test",
+        "-days", "1", "-subj", "/CN=gochujang-ingest.test",
+        "-addext", "subjectAltName=DNS:gochujang-ingest.test",
         "-addext", "basicConstraints=critical,CA:TRUE",
         "-keyout", str(key), "-out", str(cert),
     ], check=True, capture_output=True)

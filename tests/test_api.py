@@ -15,12 +15,12 @@ from unittest import mock
 import _bootstrap  # noqa: F401
 from helpers import REPO, make_paths
 
-from gochu import util
-from gochu.api.config import ConfigError, init_token, load_settings
-from gochu.artifact_store import ArtifactStore
-from gochu.api.server import create_server
-from gochu.api.store import ReadStore
-from gochu.db import Store
+from gochujang import util
+from gochujang.api.config import ConfigError, init_token, load_settings
+from gochujang.artifact_store import ArtifactStore
+from gochujang.api.server import create_server
+from gochujang.api.store import ReadStore
+from gochujang.db import Store
 
 TOKEN = "test-token-0123456789abcdef0123456789"
 
@@ -284,7 +284,7 @@ class ApiFixture(unittest.TestCase):
         self.assertTrue(body["api"]["auth_required"])
         self.assertNotIn(str(self.paths.root), json.dumps(body))
         self.assertNotIn("should-not-leak", json.dumps(body))
-        self.assertEqual(body["gochu"]["state"], "finished")
+        self.assertEqual(body["gochujang"]["state"], "finished")
 
         status, _headers, caps = _json(self.base, "/capabilities")
         self.assertEqual(status, 200)
@@ -768,12 +768,12 @@ class ApiFixture(unittest.TestCase):
     def test_metrics(self) -> None:
         status, _headers, body = _json(self.base, "/metrics")
         self.assertEqual(status, 200)
-        self.assertEqual(body["gochu"]["latest_session"]["id"], self.real_session)
-        self.assertEqual(body["gochu"]["latest_session_usage"]["prompt_tokens"], 100)
-        self.assertEqual(body["gochu"]["latest_session_usage"]["completion_tokens"], 20)
-        self.assertEqual(body["gochu"]["sessions_by_provenance"],
+        self.assertEqual(body["gochujang"]["latest_session"]["id"], self.real_session)
+        self.assertEqual(body["gochujang"]["latest_session_usage"]["prompt_tokens"], 100)
+        self.assertEqual(body["gochujang"]["latest_session_usage"]["completion_tokens"], 20)
+        self.assertEqual(body["gochujang"]["sessions_by_provenance"],
                          {"real": 1, "mock": 1, "calibration": 1})
-        self.assertEqual(body["gochu"]["tool_calls"], {"world_observe": 1})
+        self.assertEqual(body["gochujang"]["tool_calls"], {"world_observe": 1})
         self.assertNotIn(str(self.paths.root), json.dumps(body))
 
     def test_openapi(self) -> None:
@@ -1013,26 +1013,26 @@ class ResearchScopeApiTests(unittest.TestCase):
         self.assertEqual(body["scope"], {"include_mock": False,
                                          "include_synthetic": False,
                                          "raw": False})
-        self.assertEqual(body["gochu"]["latest_session"]["id"],
+        self.assertEqual(body["gochujang"]["latest_session"]["id"],
                          self._id("real", "session"))
-        self.assertEqual(body["gochu"]["latest_session_usage"]["prompt_tokens"],
+        self.assertEqual(body["gochujang"]["latest_session_usage"]["prompt_tokens"],
                          10)
-        self.assertEqual(body["gochu"]["tool_calls"], {"tool_real": 1})
-        self.assertEqual(body["gochu"]["experiments"]["runs"], 1)
+        self.assertEqual(body["gochujang"]["tool_calls"], {"tool_real": 1})
+        self.assertEqual(body["gochujang"]["experiments"]["runs"], 1)
 
         status, _headers, body = _json(self.base, "/metrics?include_mock=true")
-        self.assertEqual(body["gochu"]["latest_session"]["id"],
+        self.assertEqual(body["gochujang"]["latest_session"]["id"],
                          self._id("mock", "session"))
-        self.assertEqual(body["gochu"]["tool_calls"],
+        self.assertEqual(body["gochujang"]["tool_calls"],
                          {"tool_real": 1, "tool_mock": 1})
-        self.assertEqual(body["gochu"]["experiments"]["runs"], 2)
+        self.assertEqual(body["gochujang"]["experiments"]["runs"], 2)
 
         status, _headers, body = _json(self.base, "/metrics?raw=true")
-        self.assertEqual(body["gochu"]["latest_session"]["id"],
+        self.assertEqual(body["gochujang"]["latest_session"]["id"],
                          self._id("cal", "session"))
-        self.assertEqual(body["gochu"]["tool_calls"],
+        self.assertEqual(body["gochujang"]["tool_calls"],
                          {"tool_real": 1, "tool_mock": 1, "tool_cal": 1})
-        self.assertEqual(body["gochu"]["experiments"]["runs"], 3)
+        self.assertEqual(body["gochujang"]["experiments"]["runs"], 3)
 
     def test_graph_scope_and_provenance(self) -> None:
         status, _headers, body = _json(self.base, "/graph")
@@ -1447,8 +1447,8 @@ class ApiConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             paths = make_paths(tmp)
             with mock.patch.dict(os.environ, {}, clear=False):
-                for key in ("GOCHU_API_TOKEN", "GOCHU_API_HOST", "GOCHU_API_PORT",
-                            "GOCHU_API_TOKEN_FILE", "GOCHU_API_ALLOWED_NETWORKS"):
+                for key in ("GOCHUJANG_API_TOKEN", "GOCHUJANG_API_HOST", "GOCHUJANG_API_PORT",
+                            "GOCHUJANG_API_TOKEN_FILE", "GOCHUJANG_API_ALLOWED_NETWORKS"):
                     os.environ.pop(key, None)
                 with self.assertRaises(ConfigError):
                     load_settings(paths, host="0.0.0.0", port=8091)
@@ -1475,7 +1475,7 @@ class ApiConfigTests(unittest.TestCase):
             token_file.write_text(TOKEN)
             os.chmod(token_file, 0o644)
             with mock.patch.dict(os.environ, {}, clear=False):
-                for key in ("GOCHU_API_TOKEN", "GOCHU_API_TOKEN_FILE"):
+                for key in ("GOCHUJANG_API_TOKEN", "GOCHUJANG_API_TOKEN_FILE"):
                     os.environ.pop(key, None)
                 local = load_settings(paths, host="127.0.0.1", port=0,
                                       log_requests=False)

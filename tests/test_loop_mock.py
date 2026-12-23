@@ -15,23 +15,24 @@ from types import SimpleNamespace
 import _bootstrap  # noqa: F401
 from helpers import REPO, make_paths
 
-from gochu import util
-from gochu.backend import BackendError, ChatResult, MockBackend, ToolCall
-from gochu.cli import _wait_between_sessions, main
-from gochu.config import DEFAULTS, load as load_config
-from gochu.db import Store
-from gochu.loop import (
+from gochujang import util
+from gochujang.backend import BackendError, ChatResult, MockBackend, ToolCall
+from gochujang.cli import _wait_between_sessions, main
+from gochujang.config import DEFAULTS, load as load_config
+from gochujang.db import Store
+from gochujang.loop import (
     BRIEF_OBSERVATIONS_PER_SOURCE,
+    FREE_SYSTEM_TEMPLATE,
     SessionRunner,
     _git_commit,
     _meaningful_observation_ids,
     _select_brief_observations,
     record_missing_checkpoint,
 )
-from gochu.mock_session import demo_responses
-from gochu.server import ServerManager, proc_start_ticks
-from gochu.tools import SessionTools
-from gochu.worlds import DiscoveryWorld, Observation, build_registry
+from gochujang.mock_session import demo_responses
+from gochujang.server import ServerManager, proc_start_ticks
+from gochujang.tools import FREE_TOOL_NAMES, SessionTools
+from gochujang.worlds import DiscoveryWorld, Observation, build_registry
 
 
 class ResearchScriptedBackend(MockBackend):
@@ -90,7 +91,7 @@ class MockLoopTests(unittest.TestCase):
 
     def test_journal_export_records_model_turns_and_tools(self):
         self._run()
-        from gochu.status import render_journal
+        from gochujang.status import render_journal
 
         text, sid = render_journal(self.store)
         self.assertTrue(sid)
@@ -594,7 +595,7 @@ class ConfigContractTests(unittest.TestCase):
         self.assertEqual(cfg.get("web.max_downloads_per_session"), 40)
         self.assertEqual(cfg.get("web.max_download_bytes_per_session"), 52428800)
         self.assertEqual(cfg.get("web.user_agent"),
-                         "gochu/0.1 (+https://gochu.erik-schuetze.dev)")
+                         "gochujang/0.1 (+https://gochujang.erik-schuetze.dev)")
         self.assertFalse(cfg.get("synthetic.available_in_open"))
         # Harness discovery samples may use either supported provider.
         self.assertEqual(cfg.get("discovery.sources"), ["wikipedia", "openalex"])
@@ -602,7 +603,7 @@ class ConfigContractTests(unittest.TestCase):
         self.assertIsNone(cfg.get("session.wander_every_sessions"))
 
     def test_out_of_range_values_are_clamped_and_missing_keys_default(self):
-        (self.paths.config / "gochu.toml").write_text("""
+        (self.paths.config / "gochujang.toml").write_text("""
 [web]
 search_enabled = "false"
 fetch_enabled = "true"
@@ -634,13 +635,13 @@ user_agent = "   "
         self.assertEqual(cfg.get("web.max_downloads_per_session"), 0)
         self.assertEqual(cfg.get("web.max_download_bytes_per_session"), 0)
         self.assertEqual(cfg.get("web.user_agent"),
-                         "gochu/0.1 (+https://gochu.erik-schuetze.dev)")
+                         "gochujang/0.1 (+https://gochujang.erik-schuetze.dev)")
         # Keys absent from an old file keep their defaults.
         self.assertEqual(cfg.get("web.searxng"), "http://192.0.2.22:8080")
         self.assertFalse(cfg.get("synthetic.available_in_open"))
 
     def test_non_dict_sections_fall_back_to_defaults(self) -> None:
-        (self.paths.config / "gochu.toml").write_text("""
+        (self.paths.config / "gochujang.toml").write_text("""
 web = "not a table"
 discovery = "not a table"
 budgets = 7
@@ -665,7 +666,7 @@ available_in_open = "true"
         self.assertTrue(cfg.get("synthetic.available_in_open"))
 
     def test_invalid_budgets_are_clamped_instead_of_raising(self) -> None:
-        (self.paths.config / "gochu.toml").write_text("""
+        (self.paths.config / "gochujang.toml").write_text("""
 [budgets]
 model_calls_hard = "many"
 tool_calls_hard = -5
@@ -691,13 +692,13 @@ text_only_turns_hard = 999
         cfg = load_config(self.paths)
         self.assertTrue(cfg.get("sandbox.require_cgroup"))
         self.assertFalse(DEFAULTS["sandbox"]["require_cgroup"])
-        (self.paths.config / "gochu.toml").write_text("""
+        (self.paths.config / "gochujang.toml").write_text("""
 [sandbox]
 require_cgroup = "true"
 """)
         self.assertTrue(load_config(self.paths).get("sandbox.require_cgroup"))
         # The shipped configuration documents the knob explicitly.
-        shipped = (REPO / "config" / "gochu.toml").read_text()
+        shipped = (REPO / "config" / "gochujang.toml").read_text()
         self.assertIn("require_cgroup = true", shipped)
 
 
@@ -1073,7 +1074,7 @@ class SyntheticDemotionTests(unittest.TestCase):
         self.assertIn(synth, ids2)
         # The synthetic-mode session's own status export matches the scope of
         # its brief instead of reporting zero observations.  The default
-        # `gochu status` path (include_synthetic=False) stays archival.
+        # `gochujang status` path (include_synthetic=False) stays archival.
         synth_status = json.loads(self.paths.status_json.read_text())
         self.assertTrue(synth_status["research_scope"]["include_synthetic"])
         self.assertEqual(synth_status["counts"]["observations"], 2)
@@ -1344,7 +1345,7 @@ class PromptPolicyTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_prompts_state_untrusted_data_optional_browsing_and_no_writes(self):
-        from gochu import loop as loop_mod
+        from gochujang import loop as loop_mod
 
         texts = {
             "system.md": (self.paths.config / "prompts" / "system.md").read_text(),
@@ -1365,11 +1366,243 @@ class PromptPolicyTests(unittest.TestCase):
             self.assertIn(token, prohibited)
 
     def test_no_approval_or_authorization_tool_exists(self):
-        from gochu.tools import tool_schemas
+        from gochujang.tools import tool_schemas
 
         names = [schema["function"]["name"] for schema in tool_schemas()]
         for token in ("approv", "authoriz", "permission", "confirm"):
             self.assertEqual([n for n in names if token in n.lower()], [], token)
+
+
+class FreeModeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paths = make_paths(self.tmp.name)
+        self.cfg = load_config(self.paths)
+        self.store = Store(self.paths)
+        self.store.migrate()
+        self.registry = build_registry(self.paths, self.cfg)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _runner(self, script, **overrides):
+        backend = ResearchScriptedBackend(script)
+        runner = SessionRunner(paths=self.paths, cfg=self.cfg, store=self.store,
+                               backend=backend, registry=self.registry,
+                               mode="free", trigger="test", **overrides)
+        return runner, backend
+
+    def test_free_prompt_is_minimal_and_starts_fresh(self):
+        prior = self.store.create_session(
+            mode="open", trigger="test", config_json="{}", model_meta_json="{}",
+            budget_json="{}")
+        self.store.add_episode(session_id=prior, title="PRIOR-FREE-EPISODE",
+                               summary="PRIOR-FREE-SUMMARY")
+        self.store.add_question(session_id=prior, text="PRIOR-FREE-QUESTION")
+        self.store.add_note(session_id=prior, text="PRIOR-FREE-NOTE")
+        self.store.add_observation(
+            session_id=prior, world="local", action="observe",
+            action_json={}, content="PRIOR-FREE-OBSERVATION", features={},
+            source="test", trust="harness")
+        self.cfg.data["session"]["initial_prompt"] = "INITIAL-PROMPT-MARKER"
+
+        runner, backend = self._runner([{"content": "Nothing to do."}])
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+        self.assertEqual(result["model_calls"], 1)
+        self.assertEqual(result["tool_calls"], 0)
+        self.assertEqual(result["text_only_turns"], 1)
+        self.assertEqual(result["finish_reason"], "no tool call")
+
+        self.assertEqual(len(backend.calls), 1)
+        messages = backend.calls[0]["messages"]
+        self.assertEqual([m["role"] for m in messages],
+                         ["system", "user", "assistant"])
+        system = messages[0]["content"]
+        user = messages[1]["content"]
+        self.assertIn("No task has been assigned", system)
+        self.assertIn("no summary of earlier sessions is restored", system)
+        self.assertIn("Prohibited actions", system)  # safety policy still appended
+        self.assertNotIn("GOCHUJANG", system)
+        self.assertNotIn("naturalist", system.lower())
+        self.assertNotIn("checkpoint", system)
+        self.assertNotIn("INITIAL-PROMPT-MARKER", user)
+        self.assertNotIn("# Restored state", user)
+        for marker in ("PRIOR-FREE-EPISODE", "PRIOR-FREE-SUMMARY",
+                       "PRIOR-FREE-QUESTION", "PRIOR-FREE-NOTE",
+                       "PRIOR-FREE-OBSERVATION"):
+            self.assertNotIn(marker, user)
+        self.assertIn("Environment:", user)
+        self.assertIn("Budget:", user)
+        self.assertIn("replying without a tool call", user)
+
+        tool_names = {tool["function"]["name"] for tool in backend.calls[0]["tools"]}
+        self.assertEqual(tool_names, set(FREE_TOOL_NAMES))
+        self.assertNotIn("research_note", tool_names)
+        self.assertNotIn("experiment_propose", tool_names)
+        self.assertNotIn("memory_search", tool_names)
+        self.assertNotIn("world_observe", tool_names)
+        self.assertNotIn("checkpoint", tool_names)
+
+        self.assertFalse((self.paths.lab_in / "observations.json").exists())
+        session = self.store.get_session(result["session_id"])
+        config = json.loads(session["config_json"])
+        self.assertEqual(config["mode"], "free")
+        self.assertEqual(config["context"]["kind"], "free_bare")
+        self.assertFalse(config["context"]["prior_agenda"])
+        self.assertFalse(config["context"]["initial_prompt"])
+        self.assertFalse(config["context"]["observation_export"])
+        self.assertFalse(config["context"]["retrieval_tools"])
+        self.assertEqual(config["context"]["tool_profile"], "generic")
+
+        episode = self.store.recent_episodes(1)[0]
+        self.assertEqual(episode["title"], "Free session: no tool call")
+        self.assertIn("Nothing to do.", episode["summary"])
+        self.assertIn("free-session", episode["tags"])
+        chat = self.store.all(
+            "SELECT detail_json FROM steps WHERE session_id=? AND kind='chat'",
+            (result["session_id"],))
+        self.assertEqual(len(chat), 1)
+        self.assertIn("Nothing to do.", json.loads(chat[0]["detail_json"])["content"])
+
+    def test_free_prompt_file_matches_embedded_template(self):
+        shipped = (self.paths.config / "prompts" / "free.md").read_text().strip()
+        self.assertEqual(shipped, FREE_SYSTEM_TEMPLATE.strip())
+        self.assertNotIn("GOCHUJANG", shipped)
+        self.assertNotIn("naturalist", shipped.lower())
+
+    def test_free_disallows_research_tools_even_if_called(self):
+        runner, backend = self._runner([
+            {"tool_calls": [
+                {"name": "checkpoint", "arguments": {"title": "not allowed",
+                                                     "summary": "nope"}},
+                {"name": "research_note", "arguments": {"text": "not allowed"}},
+                {"name": "fs_list", "arguments": {"path": "/lab"}},
+            ]},
+            {"content": "Stopping."},
+        ])
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+        self.assertEqual(result["counts"]["questions"], 0)
+        self.assertEqual(result["counts"]["observations"], 0)
+        self.assertEqual(len(backend.calls), 2)
+        self.assertIsNone(backend.calls[0]["tool_choice"])
+        tool_names = {tool["function"]["name"] for tool in backend.calls[0]["tools"]}
+        self.assertEqual(tool_names, set(FREE_TOOL_NAMES))
+        tool_messages = [
+            json.loads(m["content"])
+            for m in backend.calls[1]["messages"] if m.get("role") == "tool"
+        ]
+        errors = [m.get("error", "") for m in tool_messages]
+        self.assertTrue(any("checkpoint" in e and "not available" in e
+                            for e in errors), errors)
+        self.assertTrue(any("research_note" in e and "not available" in e
+                            for e in errors), errors)
+        self.assertTrue(any("entries" in m and "lab" in m.get("path", "")
+                            for m in tool_messages))
+        # The only episode is the harness free-session record, not a checkpoint.
+        episodes = self.store.recent_episodes(5)
+        self.assertEqual(len(episodes), 1)
+        self.assertEqual(episodes[0]["title"], "Free session: no tool call")
+        self.assertEqual(self.store.all("SELECT * FROM episodes WHERE tags LIKE '%checkpoint%'"), [])
+
+    def test_free_allows_generic_file_work_and_explicit_finish(self):
+        runner, backend = self._runner([
+            {"tool_calls": [
+                {"name": "fs_write", "arguments": {
+                    "path": "/lab/artifacts/free_note.txt",
+                    "content": "hello from free mode\n"}},
+            ]},
+            {"tool_calls": [
+                {"name": "finish", "arguments": {"reason": "done writing"}},
+            ]},
+        ])
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+        self.assertEqual(result["finish_reason"], "done writing")
+        self.assertEqual(result["counts"]["artifacts"], 1)
+        self.assertEqual(
+            (self.paths.lab / "artifacts" / "free_note.txt").read_text(),
+            "hello from free mode\n")
+        episode = self.store.recent_episodes(1)[0]
+        self.assertEqual(episode["title"], "Free session: done writing")
+        self.assertEqual(episode["outcome"], "finished")
+
+    def test_free_has_no_reserved_final_turn(self):
+        self.cfg.data["session"]["max_model_turns"] = 2
+        runner, backend = self._runner([
+            {"tool_calls": [{"name": "fs_list", "arguments": {"path": "/lab"}}]},
+            {"content": "I am done."},
+        ])
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+        self.assertEqual(result["model_calls"], 2)
+        # If a finalization turn were reserved, the second call would be forced
+        # to checkpoint with only that tool offered.  Free mode offers the same
+        # generic tools and an ordinary auto tool choice on every turn.
+        for call in backend.calls:
+            self.assertIsNone(call["tool_choice"])
+            names = {tool["function"]["name"] for tool in call["tools"]}
+            self.assertEqual(names, set(FREE_TOOL_NAMES))
+        transcript = " ".join(
+            str(m.get("content") or "")
+            for m in backend.calls[-1]["messages"])
+        self.assertNotIn("Final reserved model turn", transcript)
+
+    def test_free_tool_budget_ends_without_checkpoint_prompt(self):
+        self.cfg.data["budgets"]["tool_calls_hard"] = 1
+        runner, backend = self._runner([
+            {"tool_calls": [{"name": "fs_list", "arguments": {"path": "/lab"}}]},
+            {"content": "should not be requested"},
+        ])
+        result = runner.run()
+        self.assertEqual(result["state"], "budget_exhausted", result)
+        self.assertEqual(result["model_calls"], 1)
+        self.assertEqual(len(backend.calls), 1)
+        transcript = " ".join(
+            str(m.get("content") or "") for m in backend.calls[0]["messages"])
+        self.assertNotIn("checkpoint", transcript)
+
+    def test_free_session_does_not_leak_into_open_brief_or_export(self):
+        prior_open = self.store.create_session(
+            mode="open", trigger="test", config_json="{}",
+            model_meta_json="{}", budget_json="{}")
+        self.store.add_observation(
+            session_id=prior_open, world="local", action="observe",
+            action_json={}, content="OPEN-OBSERVATION-MARKER", features={},
+            source="test", trust="harness")
+        free_session = self.store.create_session(
+            mode="free", trigger="test", config_json="{}",
+            model_meta_json="{}", budget_json="{}")
+        self.store.add_observation(
+            session_id=free_session, world="local", action="observe",
+            action_json={}, content="FREE-MODE-OBSERVATION-MARKER",
+            features={}, source="test", trust="harness")
+        self.store.add_episode(
+            session_id=free_session, title="FREE-MODE-EPISODE-MARKER",
+            summary="free transcript marker")
+        self.store.add_artifact(
+            session_id=free_session, name="FREE-ARTIFACT-MARKER",
+            path="/lab/artifacts/free.txt", hash="0" * 64, size=1)
+
+        backend = ResearchScriptedBackend([
+            {"tool_calls": [{"name": "finish",
+                             "arguments": {"reason": "inspect"}}]}])
+        runner = SessionRunner(paths=self.paths, cfg=self.cfg, store=self.store,
+                               backend=backend, registry=self.registry,
+                               mode="open", trigger="test")
+        result = runner.run()
+        self.assertEqual(result["state"], "finished", result)
+        brief = backend.calls[0]["messages"][1]["content"]
+        self.assertIn("OPEN-OBSERVATION-MARKER", brief)
+        for marker in ("FREE-MODE-OBSERVATION-MARKER",
+                       "FREE-MODE-EPISODE-MARKER", "FREE-ARTIFACT-MARKER"):
+            self.assertNotIn(marker, brief)
+        export = json.loads((self.paths.lab_in / "observations.json").read_text())
+        contents = [row["content"] for row in export["observations"]]
+        self.assertIn("OPEN-OBSERVATION-MARKER", contents)
+        self.assertNotIn("FREE-MODE-OBSERVATION-MARKER", contents)
 
 
 class WanderFreshContextTests(unittest.TestCase):
@@ -1571,7 +1804,7 @@ class RecoveryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.paths = make_paths(self.tmp.name)
-        self.launcher = REPO / "bin" / "gochu"
+        self.launcher = REPO / "bin" / "gochujang"
         os.chmod(self.launcher, 0o755)
 
     def tearDown(self):
@@ -1580,7 +1813,7 @@ class RecoveryTests(unittest.TestCase):
     def _go(self, crash_at: int | None = None) -> subprocess.CompletedProcess:
         env = os.environ.copy()
         if crash_at is not None:
-            env["GOCHU_CRASH_AFTER_STEP"] = str(crash_at)
+            env["GOCHUJANG_CRASH_AFTER_STEP"] = str(crash_at)
         return subprocess.run(
             [str(self.launcher), "--root", str(self.paths.root), "run", "--mock"],
             capture_output=True, text=True, env=env, timeout=180)

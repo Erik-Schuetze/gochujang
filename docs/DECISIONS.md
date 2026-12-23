@@ -28,7 +28,7 @@ declared prediction is evidence.
 
 ## D4: The synthetic world is an instrument
 
-It uses a hidden affine map, seeded noise, and held-out actions. `gochu eval
+It uses a hidden affine map, seeded noise, and held-out actions. `gochujang eval
 synthetic` demonstrates the scoring machinery with a linear predictor. This is
 not evidence that the 27B agent satisfies C1/C2. The real calibration must be
 reported separately, including failure.
@@ -143,7 +143,7 @@ Rollback is a TOML-only change: b11856, the Qwen3.8 GGUF and size, no
 
 ## D14: One process can run a batch or loop of sessions
 
-`gochu run --batch N` runs N bounded sessions in one process and `--loop` runs
+`gochujang run --batch N` runs N bounded sessions in one process and `--loop` runs
 until Ctrl+C, `state/STOP`, or `state/PAUSE`.  The owned model server starts
 once and stays warm across sessions; it is restarted if it dies between
 sessions, and stopped once at the end unless `--keep-server`.  Each session is
@@ -160,7 +160,7 @@ model load per session.
 
 `--mode open` and `--mode wander` now build a world registry without
 `synthetic`; `world_list` does not show it and `world_observe` returns an
-unknown-world error.  `--mode synthetic`, `gochu eval synthetic` and explicit
+unknown-world error.  `--mode synthetic`, `gochujang eval synthetic` and explicit
 tests retain the instrument.  Historical synthetic observations, notes,
 episodes and artifacts remain in the record and remain retrievable with
 `memory_search`; nothing is deleted.  What changes is that ordinary exploration
@@ -198,3 +198,67 @@ ritual.  A docs-only or narrowly scoped follow-up may run its targeted tests (or
 none); the full suite is for changes with broad code-path blast radius.  This is
 a delivery preference, not a claim that tests or measurements are unimportant:
 when a change can break a tested path, test that path.
+
+## D18: Free mode is a separate minimal context
+
+`--mode free` exists to observe the local model without Gochu's assigned
+identity, purpose, accumulated brief, research tools, forced activity, or
+checkpoint obligation.  It is a distinct mode, not a shorter open prompt.
+
+- **Prompt and start.** The system prompt is `config/prompts/free.md` plus the
+  enforced `config/PROHIBITED.md` boundaries.  `session.initial_prompt`,
+  material from `config/mission.md`, restored episodes/questions/notes/
+  observations/artifacts, and the observation export are all absent.  The
+  user message contains only environment, model, limits, and how to stop.
+- **Tools.** Only `fs_read`, `fs_write`, `fs_list`, `python_run`, `shell_run`,
+  `web_search`, `web_fetch`, `discover`, and `finish` are advertised
+  (`FREE_TOOL_NAMES`) and dispatch rejects every other name.  Research,
+  experiment, memory, artifact-registration, checkpoint, and world-inspection
+  tools are absent.  The sandbox, web policy, write quotas, and budgets remain.
+- **Stopping is a normal outcome.** No reserved final turn, no token reserve
+  for finalization, no forced tool call after prose, and no budget nudge
+  toward a checkpoint.  A reply without a tool call or a `finish` call ends the session
+  as `finished`.  The harness still records every model turn/tool step and
+  writes an episode via `record_free_session` (title `Free session: ...`, tag
+  `free-session`) with real counts, action digest, and recent model text.
+- **Continuity is file-based only.** `/lab` persists across sessions and the
+  model may inspect it, but no prior summary is injected.  Free-mode episodes,
+  observations, questions, notes, and artifacts are excluded from open/wander
+  continuity briefs and observation exports via `exclude_modes=("free",)`.
+  They remain ordinary rows in SQLite/API with `mode="free"` and no schema
+  change; the Observatory can show them without an API redeploy.
+- **Why.** The observed RNG/memory-latency loop was a natural consequence of
+  the restored brief re-anchoring unresolved failed experiments, forced tool
+  activity and finalization, and research/experiment tools in a sandbox with
+  few other surfaces.  Shortening the prompt alone would not have removed
+  those pulls.  Free mode ablates them together; open/wander/synthetic behavior
+  is unchanged for comparison.
+
+
+## D19: Project renamed to Gochujang; the pet remains Gochu
+
+The project, harness, binaries, configuration, API, observatory, images and
+cluster resources are named **Gochujang**; the artificial naturalist itself is
+still **Gochu**.
+
+- **Code and local runtime.** Python package `gochujang`, CLI `bin/gochujang`,
+  `bin/gochujang-api`, `bin/gochujang-publish`, `config/gochujang.toml`,
+  `state/gochujang.db`, environment prefix `GOCHUJANG_`, config path
+  `~/.config/gochujang/`, systemd templates `deploy/gochujang-*.service|timer`,
+  overnight script `scripts/gochujang-overnight.sh`, and workflow
+  `gochujang-api-image.yml`.
+- **API and sync contract (clean cutover).** The project payload key in
+  `/v1/health` and `/v1/current` is `gochujang`; the sync-size header is
+  `X-Gochujang-Size`; snapshot paths use `snapshot/gochujang.db`. The SQLite
+  schema is unchanged. Existing databases/snapshots are not read in place:
+  rename or migrate `state/gochu.db` to `state/gochujang.db` and rebuild the
+  publisher/receiver/API/observatory images before applying the cleaned cutover.
+- **Observatory and cluster.** Go module package `internal/gochujang`, command
+  `cmd/gochujang-ingest`, images `ghcr.io/erik-schuetze/gochujang-api` and
+  `ghcr.io/erik-schuetze/gochujang-ingest`; namespace, Services, Deployments,
+  ConfigMaps, Secrets, PVCs and Caddy vhosts are `gochujang*`; DNS records are
+  `gochujang` and `gochujang-ingest` under `erik-schuetze.dev`.
+- **Agent identity.** `config/prompts/system.md` and the embedded open-mode
+  template still say `You are GOCHU`; prose about the pet/agent's observations,
+  state, workshop, journal and behaviour keeps the name Gochu. Project,
+  software, API, harness and deployment references use Gochujang.

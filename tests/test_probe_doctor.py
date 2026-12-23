@@ -8,9 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import _bootstrap  # noqa: F401
-from gochu.config import load as load_config
-from gochu.doctor import run_doctor
-from gochu.probe import NEEDLE, _write_doc, long_context_prompt
+from gochujang.config import load as load_config
+from gochujang.doctor import run_doctor
+from gochujang.probe import NEEDLE, _write_doc, long_context_prompt
 
 from helpers import make_paths
 
@@ -103,7 +103,7 @@ class DoctorStackTests(unittest.TestCase):
                 lines.append(f'{key} = "{value}"')
             else:
                 lines.append(f"{key} = {value}")
-        (self.paths.config / "gochu.toml").write_text("\n".join(lines) + "\n")
+        (self.paths.config / "gochujang.toml").write_text("\n".join(lines) + "\n")
 
     def doctor(self):
         cfg = load_config(self.paths)

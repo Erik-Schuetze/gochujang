@@ -1,9 +1,9 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "Gochu Observatory API",
+    "title": "Gochujang Observatory API",
     "version": "0.1.0",
-    "description": "Read-only HTTP JSON interface to the Gochu research harness. SQLite remains the canonical source of truth; the API uses read-only connections and never starts, stops, or controls Gochu. The API runs independently so it stays available while Gochu is idle or stopped. Threads, the research graph, skills and the self-model are reported only where real harness data exists; unimplemented capabilities are explicitly marked unavailable.",
+    "description": "Read-only HTTP JSON interface to the Gochujang research harness. SQLite remains the canonical source of truth; the API uses read-only connections and never starts, stops, or controls Gochu. The API runs independently so it stays available while Gochu is idle or stopped. Threads, the research graph, skills and the self-model are reported only where real harness data exists; unimplemented capabilities are explicitly marked unavailable.",
     "license": {
       "name": "Repository license"
     }
@@ -14,7 +14,7 @@
       "description": "Default loopback bind"
     },
     {
-      "url": "http://gochu.lan:8091",
+      "url": "http://gochujang.lan:8091",
       "description": "Example explicit LAN bind (requires a token)"
     }
   ],
@@ -93,7 +93,7 @@
     "/v1/health": {
       "get": {
         "summary": "Health and operational status",
-        "description": "Process uptime, database availability, schema compatibility, status-export freshness, and Gochu operational flags. Returns 503 only when the canonical database cannot be used.",
+        "description": "Process uptime, database availability, schema compatibility, status-export freshness, and Gochujang operational flags. Returns 503 only when the canonical database cannot be used.",
         "operationId": "health_and_operational_status",
         "tags": [
           "read"
@@ -2815,7 +2815,7 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Token from GOCHU_API_TOKEN or state/api.token."
+        "description": "Token from GOCHUJANG_API_TOKEN or state/api.token."
       },
       "apiKeyAuth": {
         "type": "apiKey",
@@ -4417,7 +4417,7 @@
           "database": {
             "type": "object"
           },
-          "gochu": {
+          "gochujang": {
             "type": "object"
           },
           "checks": {
@@ -4667,7 +4667,7 @@
             },
             "additionalProperties": true
           },
-          "gochu": {
+          "gochujang": {
             "type": "object"
           },
           "model": {},

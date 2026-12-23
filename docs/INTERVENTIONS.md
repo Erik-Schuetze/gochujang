@@ -126,3 +126,71 @@ Qwen4-35B-A3B is the production model; the integration, tuning and independent
 wander observation are complete.  Further comparative model trials, LLM
 benchmarks and hardware benchmarks are not required.  Qwen3.8-27B remains the
 documented rollback only.
+
+## 2026-12-23 — free mode added for uninstructed local sessions
+
+**Observed before the change.** The previous live record showed a Qwen4 session
+looping on failed experiments about its random number generator and sandbox
+memory latency.  The open-mode structure explained the pull: every session
+received a restored brief containing prior episodes, open questions, notes,
+unresolved predictions and recent observations; unresolved failed experiments
+re-anchored the next session; the naturalist prompt and research/experiment
+tools framed the sandbox itself as the available phenomenon; and forced tool
+calls and reserved finalization turns kept activity going.
+
+**Change.**
+
+- Added `--mode free` with `config/prompts/free.md` (neutral prompt, no Gochu
+  identity or naturalist purpose) plus the existing `PROHIBITED.md` boundaries.
+- Free mode ignores `session.initial_prompt`, does not call `_brief()` or write
+  `/lab/in/observations.json`, and sends only environment/model/budget/stop
+  information in the user message.
+- Added `FREE_TOOL_NAMES`: generic file, sandbox code, web, discovery and
+  `finish` tools only.  They are filtered from advertised schemas and rejected
+  by `SessionTools.dispatch` if called by name.
+- Free mode has no forced tool retry, no reserved finalization turn/tokens, no
+  budget checkpoint nudges, and no checkpoint requirement.  A text-only reply
+  or `finish` ends the session as `finished`.  `record_free_session` writes an
+  episode (`Free session: ...`, tag `free-session`) with real counts, action
+  digest and recent model text; turns remain in `steps`.
+- Free sessions are excluded from open/wander continuity briefs and
+  observation exports through the new `exclude_modes` predicate argument.
+  They remain ordinary `mode="free"` sessions in SQLite and the read-only API
+  (no schema or wire change).  The overnight runner accepts
+  `GOCHUJANG_NIGHT_MODE=free`.
+
+**Verification.** Targeted loop tests cover: fresh minimal prompt with no
+initial prompt/brief/export/tools outside the generic set; explicit and
+text-only stopping; no reserved final turn; dispatch refusal of research
+tools; generic file work/artifact creation; tool-budget termination without a
+checkpoint prompt; and isolation from open brief/export.  The broader affected
+test files (security, tools, store, API) are run as part of this change.
+
+
+## 2026-12-23 — project renamed from gochu to gochujang
+
+**Change.** Renamed project-level identifiers across the Gochujang harness,
+Gochujang Observatory, and `../homecluster` deployment: Python package and
+imports (`gochujang`), CLI binaries (`gochujang`, `gochujang-api`,
+`gochujang-publish`), config (`config/gochujang.toml`), state DB
+(`state/gochujang.db`), env vars (`GOCHUJANG_*`), publish config path
+(`~/.config/gochujang/publish.env`), systemd unit templates, overnight script,
+CI image names, API payload key (`gochujang`), sync header
+(`X-Gochujang-Size`), observatory Go package/command, k8s namespace and
+resources, PVCs, Secrets, ConfigMaps, Caddy vhosts, and DNS records
+(`gochujang.erik-schuetze.dev`, `gochujang-ingest.erik-schuetze.dev`). Old
+`gochu` DNS/Caddy names were removed for the clean cutover. The pet/agent
+persona remains **Gochu** (`You are GOCHU`, agent-state UI and report prose).
+
+**Migration notes.** SQLite schema is unchanged. The old database file name
+must be moved to `state/gochujang.db` (and local publish credentials moved to
+`~/.config/gochujang/publish.env` with `GOCHUJANG_*` keys) if existing local
+records are to be kept. In the cluster the new namespace/Secrets/PVC are
+separate resources; copy or restore the old `gochu-research` PVC into
+`gochujang-research` before switching traffic, and rebuild all three images so
+the renamed env vars and wire fields match before updating pinned digests.
+
+**Verification.** Targeted Python tests (loop, API, sync, database, tools,
+security, curation, e2e, probe/doctor) and the Go observatory test suite pass
+with the renamed identifiers. See `docs/DECISIONS.md` D19 and the migration
+section in `docs/RUNBOOK.md`.

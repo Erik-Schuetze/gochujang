@@ -1,7 +1,7 @@
 # Observatory handoff (M6 delegated)
 
 The localhost dashboard and static visual portfolio are delegated to a separate
-Claude Code session. This document is the contract. The Gochu harness session
+Claude Code session. This document is the contract. The Gochujang harness session
 retains ownership of the canonical database, status exports, research records,
 and operational controls.
 
@@ -10,8 +10,8 @@ and operational controls.
 The harness now ships a separate, versioned HTTP JSON API:
 
 ```sh
-./bin/gochu-api --check
-./bin/gochu-api                 # loopback: http://127.0.0.1:8091/v1
+./bin/gochujang-api --check
+./bin/gochujang-api                 # loopback: http://127.0.0.1:8091/v1
 ```
 
 - Contract and examples: `docs/API.md`; OpenAPI: `docs/openapi.json` and
@@ -24,11 +24,11 @@ The harness now ships a separate, versioned HTTP JSON API:
   linkage; artifacts carry `content_type`/`step_id`/`source`; sessions carry
   sanitized provenance. `GET /v1/sources` aggregates domains, sources, engines,
   cache hits and PDF counts.
-- Read-only: `state/gochu.db` is opened `mode=ro` / `query_only=ON`; the API
+- Read-only: `state/gochujang.db` is opened `mode=ro` / `query_only=ON`; the API
   never writes, migrates, starts/stops Gochu, or calls the model.
 - Independent lifecycle: it stays available while Gochu is idle or stopped.
 - Default loopback with no token. LAN binding requires a bearer token from
-  `GOCHU_API_TOKEN` or `state/api.token`, supports source CIDR restrictions, and
+  `GOCHUJANG_API_TOKEN` or `state/api.token`, supports source CIDR restrictions, and
   disables CORS by default.
 - Artifacts are id-addressed; bytes resolve by recorded SHA-256 from the
   protected content-addressed store (`state/artifact-store/blobs/` in live
@@ -46,7 +46,7 @@ credentials in API responses. Use the API for new integration work; record any
 missing field here or in an issue rather than inventing a write path.
 
 The "bind loopback only" rule below applies to the Observatory's own dashboard
-process. The API's explicit LAN bind is configured on the Gochu host, requires a
+process. The API's explicit LAN bind is configured on the Gochujang host, requires a
 token, and is the intended remote path for the k3s Observatory.
 
 
@@ -54,7 +54,7 @@ token, and is the intended remote path for the k3s Observatory.
 
 **The observatory may:**
 
-- read `state/gochu.db` through a read-only SQLite connection;
+- read `state/gochujang.db` through a read-only SQLite connection;
 - read `lab/out/status.json`, `lab/out/status.md`, `lab/out/feed.md`;
 - read `state/status.json` and `state/journal.md` (the latter contains bounded
   assistant text and truncated reasoning excerpts from `steps`; it is for human
@@ -67,7 +67,7 @@ token, and is the intended remote path for the k3s Observatory.
 **The observatory must not:**
 
 - write the database, add tables, or open a second writer;
-- modify `src/gochu/`, `config/`, `governance/`, `eval/`, `state/`, or the
+- modify `src/gochujang/`, `config/`, `governance/`, `eval/`, `state/`, or the
   harness-owned fields of `lab/`;
 - start, stop, or signal `llama-server`;
 - create a scheduler, daemon, or anything that changes research behavior;
@@ -79,19 +79,19 @@ issue; do not invent a write path. The harness owns schema migrations.
 
 ## Canonical database
 
-Path: `state/gochu.db` (SQLite, WAL). It is `chmod 0700` via its directory.
+Path: `state/gochujang.db` (SQLite, WAL). It is `chmod 0700` via its directory.
 Read-only connection:
 
 ```python
 import sqlite3
-conn = sqlite3.connect("file:/abs/path/state/gochu.db?mode=ro", uri=True)
+conn = sqlite3.connect("file:/abs/path/state/gochujang.db?mode=ro", uri=True)
 conn.row_factory = sqlite3.Row
 conn.execute("PRAGMA query_only=ON")
 conn.execute("PRAGMA busy_timeout=15000")
 ```
 
-Because WAL is enabled, a reader also needs read access to `gochu.db-wal` and
-`gochu.db-shm`. Do not copy a live DB without using SQLite's backup API or
+Because WAL is enabled, a reader also needs read access to `gochujang.db-wal` and
+`gochujang.db-shm`. Do not copy a live DB without using SQLite's backup API or
 `VACUUM INTO`; a plain file copy can miss WAL frames.
 
 ### Tables the dashboard needs (M1)
@@ -163,7 +163,7 @@ Useful invariants for the UI:
 ## Safe operational interfaces
 
 - Read status files; do not poll the model server.
-- Pause/resume/stop are user CLI actions (`gochu pause|resume|stop`). A
+- Pause/resume/stop are user CLI actions (`gochujang pause|resume|stop`). A
   dashboard may expose them only as explicit buttons that invoke those commands,
   never automatically.
 - Do not add a token-authenticated control server in M6; the first dashboard is
@@ -190,7 +190,7 @@ Useful invariants for the UI:
 - Works against a fixture copy of the DB; all writes are confined to
   `lab/portfolio/` and the dashboard source tree.
 - The canonical DB is opened read-only (`mode=ro`, `query_only=ON`).
-- Nothing in `gochu/`, `config/`, `governance/`, `eval/`, `state/` is modified.
+- Nothing in `gochujang/`, `config/`, `governance/`, `eval/`, `state/` is modified.
 - The UI distinguishes exploratory from confirmatory work, resolved from
   unresolved predictions, and harness records from model narrative.
 - A static portfolio can be browsed without the daemon.

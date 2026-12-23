@@ -1,0 +1,44 @@
+# Gochujang snapshot publisher (template).
+#
+# Copy to /etc/systemd/system/gochujang-publish.service and replace REPLACE_USER,
+# REPLACE_GROUP and /home/REPLACE_USER/workspace/gochujang.
+#
+# The publisher reads the ingest credential from
+#   ~/.config/gochujang/publish.env   (mode 0600)
+# itself.  Alternatively provide an EnvironmentFile with the same variables.
+# Publication is idempotent: a failed run leaves a pending generation that the
+# next timer tick resumes.
+
+[Unit]
+Description=Gochujang research snapshot publisher
+Documentation=file:///home/REPLACE_USER/workspace/gochujang/docs/RUNBOOK.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=REPLACE_USER
+Group=REPLACE_GROUP
+WorkingDirectory=/home/REPLACE_USER/workspace/gochujang
+Environment=GOCHUJANG_ROOT=/home/REPLACE_USER/workspace/gochujang
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+#EnvironmentFile=/home/REPLACE_USER/.config/gochujang/publish.env
+ExecStart=/home/REPLACE_USER/workspace/gochujang/bin/gochujang-publish --trigger timer
+TimeoutStartSec=300
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/REPLACE_USER/workspace/gochujang/state
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

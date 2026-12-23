@@ -1,0 +1,14 @@
+[Unit]
+Description=Periodic Gochujang snapshot publication
+Documentation=file:///home/REPLACE_USER/workspace/gochujang/docs/RUNBOOK.md
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=1min
+RandomizedDelaySec=30s
+Persistent=true
+Unit=gochujang-publish.service
+
+[Install]
+WantedBy=timers.target

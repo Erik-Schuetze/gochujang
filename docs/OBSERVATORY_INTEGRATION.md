@@ -2,7 +2,7 @@
 
 This is the concise handoff for the cluster-side ingestion service and the
 replicated API deployment. The normative wire contract is `docs/SYNC.md`; this
-document records what the Gochu implementation actually sends and consumes.
+document records what the Gochujang implementation actually sends and consumes.
 
 ## Trust boundary
 
@@ -18,23 +18,23 @@ document records what the Gochu implementation actually sends and consumes.
 On the workstation, outside the repository:
 
 ```text
-~/.config/gochu/publish.env   (mode 0600)
-GOCHU_PUBLISH_URL=https://gochu-ingest.erik-schuetze.dev/v1/ingest
-GOCHU_PUBLISH_CONNECT_ADDR=192.0.2.90:443
-GOCHU_INGEST_TOKEN=<64-char dedicated ingest token>
+~/.config/gochujang/publish.env   (mode 0600)
+GOCHUJANG_PUBLISH_URL=https://gochujang-ingest.erik-schuetze.dev/v1/ingest
+GOCHUJANG_PUBLISH_CONNECT_ADDR=192.0.2.90:443
+GOCHUJANG_INGEST_TOKEN=<64-char dedicated ingest token>
 ```
 
-`GOCHU_PUBLISH_TOKEN` is accepted as an alias for `GOCHU_INGEST_TOKEN`.
-`GOCHU_PUBLISH_CONNECT_ADDR` is optional; when set, only the TCP destination
+`GOCHUJANG_PUBLISH_TOKEN` is accepted as an alias for `GOCHUJANG_INGEST_TOKEN`.
+`GOCHUJANG_PUBLISH_CONNECT_ADDR` is optional; when set, only the TCP destination
 changes. SNI, the HTTP `Host` header and certificate verification still use the
-hostname in `GOCHU_PUBLISH_URL`. TLS verification is never disabled.
+hostname in `GOCHUJANG_PUBLISH_URL`. TLS verification is never disabled.
 
-The read API token (`GOCHU_API_TOKEN`) is separate and is not accepted by the
+The read API token (`GOCHUJANG_API_TOKEN`) is separate and is not accepted by the
 ingestion endpoint.
 
 ## Publisher -> ingestion endpoints
 
-Base URL: `https://gochu-ingest.erik-schuetze.dev/v1/ingest`.
+Base URL: `https://gochujang-ingest.erik-schuetze.dev/v1/ingest`.
 Every request carries `Authorization: Bearer <ingest-token>`.
 
 | Method | Path | Body | Used for |
@@ -90,7 +90,7 @@ generation_id   = g-0000000007-9c75c835201d5c02
 ```
 
 ```json
-{"artifacts":[],"counts":{"artifacts":0,"episodes":0,"experiment_runs":0,"experiments":0,"notes":0,"observation_sources":0,"observations":0,"predictions":0,"question_events":0,"questions":0,"retrieval_log":0,"sessions":0,"steps":0,"theories":0},"created_at":"2026-12-03T00:00:00Z","format":"gochu-research-snapshot","format_version":1,"protocol_version":1,"sanitization":{"rules":["drop-session-pid","strip-model-host-port","redact-absolute-paths"],"version":1},"schema_version":2,"sequence":7,"snapshot":{"integrity":"ok","journal_mode":"delete","path":"snapshot/gochu.db","sha256":"0000000000000000000000000000000000000000000000000000000000000000","size":0},"source_id":"src-0123456789abcdef0123456789abcdef","source_version":"0.1.0","status":{"generated_at":"2026-12-03T00:00:00Z","path":"status/status.json","sha256":"1111111111111111111111111111111111111111111111111111111111111111","size":0,"stale_after_seconds":900,"state":"idle"},"validation":{"foreign_key_tables":["observation_sources","question_events"],"foreign_keys":"ok","integrity":"ok"}}
+{"artifacts":[],"counts":{"artifacts":0,"episodes":0,"experiment_runs":0,"experiments":0,"notes":0,"observation_sources":0,"observations":0,"predictions":0,"question_events":0,"questions":0,"retrieval_log":0,"sessions":0,"steps":0,"theories":0},"created_at":"2026-12-03T00:00:00Z","format":"gochujang-research-snapshot","format_version":1,"protocol_version":1,"sanitization":{"rules":["drop-session-pid","strip-model-host-port","redact-absolute-paths"],"version":1},"schema_version":2,"sequence":7,"snapshot":{"integrity":"ok","journal_mode":"delete","path":"snapshot/gochujang.db","sha256":"0000000000000000000000000000000000000000000000000000000000000000","size":0},"source_id":"src-0123456789abcdef0123456789abcdef","source_version":"0.1.0","status":{"generated_at":"2026-12-03T00:00:00Z","path":"status/status.json","sha256":"1111111111111111111111111111111111111111111111111111111111111111","size":0,"stale_after_seconds":900,"state":"idle"},"validation":{"foreign_key_tables":["observation_sources","question_events"],"foreign_keys":"ok","integrity":"ok"}}
 ```
 
 This vector pins the canonical algorithm, not a particular database. Counts and
@@ -139,7 +139,7 @@ The replicated API reads `/data` (configurable) in this layout:
 ```text
 /data/current.json
 /data/generations/<generation_id>/manifest.json
-/data/generations/<generation_id>/snapshot/gochu.db
+/data/generations/<generation_id>/snapshot/gochujang.db
 /data/generations/<generation_id>/status/status.json
 /data/artifacts/<sha256>
 ```
@@ -186,9 +186,9 @@ Existing endpoints and fields are unchanged. In replica mode:
 
 - `/v1/health`, `/v1/status`, `/v1/current` include `"mode": "replica"` and a
   `sync` object; `/v1/sync` returns it standalone.
-- `gochu.reachability` is `"unknown"`; the replica never claims Gochu is
+- `gochujang.reachability` is `"unknown"`; the replica never claims Gochu is
   currently running.
-- A stale status export or an active-state export sets `gochu.state` to
+- A stale status export or an active-state export sets `gochujang.state` to
   `"unknown"` and exposes `last_reported_state`/`last_reported_at`.
 - `session.current` is `false`.
 - `sync.stale` is about replication age; `status_export.stale` keeps its
@@ -225,18 +225,18 @@ the sanitized snapshot itself keeps historical rows unchanged.
 
 ## Container
 
-- Image: `ghcr.io/erik-schuetze/gochu-api` (private, linux/amd64), pinned by
+- Image: `ghcr.io/erik-schuetze/gochujang-api` (private, linux/amd64), pinned by
   digest in the cluster manifests. The digest is reported by CI on every main
   push. Current build (commit `6aec80d1e3db`):
-  `ghcr.io/erik-schuetze/gochu-api:sha-6aec80d1e3db`
+  `ghcr.io/erik-schuetze/gochujang-api:sha-6aec80d1e3db`
   digest `sha256:5aa2bbbf10c78940acf29dcdede14292f9c1f8f9b3a4357379680c3e452df725`.
 - Non-root, stdlib only, read-only root filesystem, `/data` read-only,
   `/tmp` writable.
 - Default command:
   `--mode replica --replica-root /data --host 0.0.0.0 --port 8091`.
-- Required secret: `GOCHU_API_TOKEN` (the observatory read token) because the
+- Required secret: `GOCHUJANG_API_TOKEN` (the observatory read token) because the
   pod binds a non-loopback address. Optional:
-  `GOCHU_SYNC_STALE_SECONDS`, `GOCHU_API_STATUS_STALE_SECONDS`.
+  `GOCHUJANG_SYNC_STALE_SECONDS`, `GOCHUJANG_API_STATUS_STALE_SECONDS`.
 - Readiness/liveness: `GET /v1/health` with the bearer token. A missing
   `current.json` returns 503 with a complete health body, which keeps the pod
   not-ready but alive.

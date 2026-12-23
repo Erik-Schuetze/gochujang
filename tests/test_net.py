@@ -1,4 +1,4 @@
-"""Tests for :mod:`gochu.net`.
+"""Tests for :mod:`gochujang.net`.
 
 Everything runs against local in-process ``ThreadingHTTPServer`` fixtures on
 ephemeral loopback ports; no external network is used.  Fetch tests install a
@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, urlsplit
 import _bootstrap  # noqa: F401
 from helpers import make_paths
 
-from gochu import net
+from gochujang import net
 
 
 # --------------------------------------------------------------------------
@@ -704,12 +704,12 @@ class CacheRateRetryTests(_NetTestCase):
     def test_request_headers_never_include_authorization(self):
         server = self.start_server(lambda _request: _text(b"ok"))
         self.allow_local(server)
-        policy = self.policy(server, user_agent="gochu-test/9")
+        policy = self.policy(server, user_agent="gochujang-test/9")
         net.fetch(server.url("/headers"), policy)
         request = server.requests[0][1]
         self.assertNotIn("authorization", request.headers)
         self.assertNotIn("cookie", request.headers)
-        self.assertEqual(request.headers["user-agent"], "gochu-test/9")
+        self.assertEqual(request.headers["user-agent"], "gochujang-test/9")
         self.assertIn("host", request.headers)
 
 
@@ -720,7 +720,7 @@ class CacheRateRetryTests(_NetTestCase):
 class PdfTests(_NetTestCase):
     def _fake_tool(self, script: str) -> str:
         """Create an executable ``pdftotext`` stand-in and return its path."""
-        directory = tempfile.mkdtemp(prefix="gochu-pdftotext-")
+        directory = tempfile.mkdtemp(prefix="gochujang-pdftotext-")
         self.addCleanup(shutil.rmtree, directory, True)
         path = os.path.join(directory, "pdftotext")
         with open(path, "w", encoding="utf-8") as handle:
@@ -780,15 +780,15 @@ class PdfTests(_NetTestCase):
             200, body, {"Content-Type": "application/pdf"}))
         self.allow_local(server)
         capture = os.path.join(
-            tempfile.mkdtemp(prefix="gochu-pdf-capture-"), "input.bin")
+            tempfile.mkdtemp(prefix="gochujang-pdf-capture-"), "input.bin")
         self.addCleanup(shutil.rmtree, os.path.dirname(capture), True)
-        executable = self._fake_tool('cat > "$GOCHU_PDF_CAPTURE"')
+        executable = self._fake_tool('cat > "$GOCHUJANG_PDF_CAPTURE"')
         policy = self.policy(
             server, pdf_timeout_s=3.0, max_raw_bytes=100_000,
             max_pdf_bytes=1234)
         with mock.patch.object(net.shutil, "which", return_value=executable), \
                 mock.patch.dict(os.environ,
-                                {"GOCHU_PDF_CAPTURE": capture}):
+                                {"GOCHUJANG_PDF_CAPTURE": capture}):
             result = net.fetch(server.url("/doc.pdf"), policy)
         self.assertEqual(result.kind, "ok")
         with open(capture, "rb") as handle:
@@ -1140,11 +1140,11 @@ class SafesearchPolicyTests(_NetTestCase):
                 self.assertEqual(policy.safesearch, expected)
 
     def test_config_loader_clamps_safesearch(self):
-        from gochu.config import load as load_config
+        from gochujang.config import load as load_config
 
         with tempfile.TemporaryDirectory() as tmp:
             paths = make_paths(tmp)
-            cfg_path = paths.config / "gochu.toml"
+            cfg_path = paths.config / "gochujang.toml"
             text = cfg_path.read_text(encoding="utf-8").replace(
                 "safesearch = 1", "safesearch = 9")
             cfg_path.write_text(text, encoding="utf-8")
@@ -1153,8 +1153,8 @@ class SafesearchPolicyTests(_NetTestCase):
 
 class DoctorWebSearchTests(unittest.TestCase):
     def _checks(self, search):
-        from gochu import doctor
-        from gochu.config import load as load_config
+        from gochujang import doctor
+        from gochujang.config import load as load_config
 
         with tempfile.TemporaryDirectory() as tmp:
             paths = make_paths(tmp)
@@ -1178,7 +1178,7 @@ class DoctorWebSearchTests(unittest.TestCase):
         self.assertFalse(check["required"])
         self.assertEqual(check["detail"]["results"], 2)
         search.assert_called_once()
-        self.assertEqual(search.call_args.args[0], "gochu connectivity check")
+        self.assertEqual(search.call_args.args[0], "gochujang connectivity check")
 
     def test_web_search_failure_is_reported_without_breaking_doctor(self):
         check = self._checks(

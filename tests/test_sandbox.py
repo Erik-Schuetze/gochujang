@@ -14,7 +14,7 @@ from unittest import mock
 import _bootstrap  # noqa: F401
 from helpers import make_paths
 
-from gochu import sandbox
+from gochujang import sandbox
 
 PY = "/usr/bin/python3"
 
@@ -42,7 +42,7 @@ class CaptureReadSafetyTests(unittest.TestCase):
     def test_symlink_to_proc_environ_is_rejected(self):
         link = self.root / "stdout.txt"
         os.symlink("/proc/self/environ", link)
-        with mock.patch.dict(os.environ, {"GOCHU_SECRET_SENTINEL": "do-not-leak"}):
+        with mock.patch.dict(os.environ, {"GOCHUJANG_SECRET_SENTINEL": "do-not-leak"}):
             text, _truncated = sandbox._read_capped(link, 65536)
         self.assertEqual(text, "")
         self.assertNotIn("do-not-leak", text)
@@ -259,7 +259,7 @@ class SandboxTests(unittest.TestCase):
             "except OSError: pass\n"
             "os.symlink('/proc/self/environ', '/lab/captured.txt')\n"
             "print('child-output')\n")
-        with mock.patch.dict(os.environ, {"GOCHU_SECRET_SENTINEL": "do-not-leak"}):
+        with mock.patch.dict(os.environ, {"GOCHUJANG_SECRET_SENTINEL": "do-not-leak"}):
             started = time.monotonic()
             result = sandbox.run(
                 [PY, "-I", "-c", script], lab=self.paths.lab, cfg=self.cfg,
@@ -341,7 +341,7 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(report["aggregate_containment"], expected)
         self.assertIn("cgroup_unit", report)
         if expected == "cgroup":
-            self.assertTrue(result.cgroup_unit.startswith("gochu-sbx-"), result)
+            self.assertTrue(result.cgroup_unit.startswith("gochujang-sbx-"), result)
             self.assertEqual(report["cgroup_unit"], result.cgroup_unit)
         else:
             self.assertIsNone(result.cgroup_unit)
@@ -394,7 +394,7 @@ class SandboxTests(unittest.TestCase):
                              cfg=cfg, timeout_s=20)
         self.assertEqual(result.limit_hit, "memory", result)
         self.assertLess(result.wall_time, 15)
-        self.assertTrue(result.cgroup_unit.startswith("gochu-sbx-"))
+        self.assertTrue(result.cgroup_unit.startswith("gochujang-sbx-"))
 
     def test_numpy_import_succeeds_under_limits(self):
         cfg = dict(self.cfg, memory_mib=384)
@@ -646,11 +646,11 @@ class SandboxTests(unittest.TestCase):
 
     def test_canary_planted_probe_symlink_does_not_touch_host(self):
         # Regression: the canary used to write CANARY_SCRIPT to the fixed lab
-        # path ".gochu_canary.py".  A planted symlink there let sandboxed code
+        # path ".gochujang_canary.py".  A planted symlink there let sandboxed code
         # (or a prior run) redirect a harness-side write onto a host file.
         host = Path(self.tmp.name) / "host-secret.txt"
         host.write_text("HOST-UNCHANGED\n")
-        planted = self.paths.lab / ".gochu_canary.py"
+        planted = self.paths.lab / ".gochujang_canary.py"
         try:
             planted.symlink_to(host)
         except OSError as exc:  # pragma: no cover - platform without symlinks
@@ -820,11 +820,11 @@ class TerminationSafetyTests(unittest.TestCase):
              mock.patch.object(sandbox.subprocess, "run", side_effect=fake_run), \
              mock.patch.object(sandbox.os, "getpgid", side_effect=fake_getpgid), \
              mock.patch.object(sandbox.os, "killpg", side_effect=fake_killpg):
-            sandbox._terminate(self._Proc(), "gochu-sbx-abcdef")
+            sandbox._terminate(self._Proc(), "gochujang-sbx-abcdef")
 
         self.assertEqual(calls[0][0], "systemctl")
         self.assertIn("--kill-whom=all", calls[0][1])
-        self.assertIn("gochu-sbx-abcdef.scope", calls[0][1])
+        self.assertIn("gochujang-sbx-abcdef.scope", calls[0][1])
         self.assertEqual(calls[-1], ("killpg", 5000, signal.SIGKILL))
 
     def test_reaped_child_is_never_group_killed(self):
@@ -841,7 +841,7 @@ class TerminationSafetyTests(unittest.TestCase):
                                return_value="/usr/bin/systemctl"), \
              mock.patch.object(sandbox.subprocess, "run", side_effect=fake_run), \
              mock.patch.object(sandbox.os, "killpg", side_effect=fake_killpg):
-            sandbox._terminate(self._Proc(alive=False), "gochu-sbx-abcdef")
+            sandbox._terminate(self._Proc(alive=False), "gochujang-sbx-abcdef")
         self.assertTrue(calls, "the cgroup is still killed")
         self.assertTrue(all(call[0] == "systemctl" for call in calls))
 
@@ -861,19 +861,19 @@ class TerminationSafetyTests(unittest.TestCase):
                                return_value="/usr/bin/systemctl"), \
              mock.patch.object(sandbox.subprocess, "run",
                                side_effect=lambda argv, **k: calls.append(list(argv))):
-            sandbox._release_scope("gochu-sbx-abcdef")
-            sandbox._release_scope("gochu-sbx-abcdef")
+            sandbox._release_scope("gochujang-sbx-abcdef")
+            sandbox._release_scope("gochujang-sbx-abcdef")
         # kill, stop, reset-failed twice; every target is the exact own unit.
         self.assertEqual(len(calls), 6)
         for argv in calls:
-            self.assertIn("gochu-sbx-abcdef.scope", argv)
+            self.assertIn("gochujang-sbx-abcdef.scope", argv)
 
 
 @unittest.skipUnless(sandbox.available(), "bubblewrap is not installed")
 class DoctorContainmentTests(unittest.TestCase):
     def test_doctor_canary_exposes_containment_mode(self):
-        from gochu import doctor
-        from gochu.config import load as load_config
+        from gochujang import doctor
+        from gochujang.config import load as load_config
 
         with tempfile.TemporaryDirectory() as tmp:
             paths = make_paths(tmp)

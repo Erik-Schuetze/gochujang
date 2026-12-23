@@ -1,13 +1,13 @@
-# Gochu research synchronization protocol
+# Gochujang research synchronization protocol
 
-Status: **draft v1 — canonical bridge contract**. The Gochu implementation owns
+Status: **draft v1 — canonical bridge contract**. The Gochujang implementation owns
 this document and the publisher; the observatory implementation owns the
 cluster-side receiver. Changes that affect the wire format require a protocol
 version bump and a coordinated change on both sides.
 
 This document is the contract between:
 
-- the **publisher** on the Gochu workstation (`../gochujang`, Python), and
+- the **publisher** on the Gochujang workstation (`../gochujang`, Python), and
 - the **ingestion service** in the k3s DMZ (`../gochujang-observatory`, Go).
 
 It also defines the additive API metadata that lets the observatory distinguish
@@ -18,7 +18,7 @@ current, stale and last-known data.
 ```text
 workstation (private LAN)                     k3s cluster (DMZ)
 ┌──────────────────────────┐   HTTPS/443     ┌─────────────────────────────┐
-│ Gochu + SQLite (writer)  │ ──────────────► │ Caddy → ingestion service   │
+│ Gochujang + SQLite (writer)  │ ──────────────► │ Caddy → ingestion service   │
 │ snapshot publisher       │  upload only    │   → durable research volume │
 │ local API (systemd)      │                 │ portable API (read-only)    │
 └──────────────────────────┘                 │   → observatory frontend    │
@@ -27,7 +27,7 @@ workstation (private LAN)                     k3s cluster (DMZ)
 
 - The workstation **initiates** every connection. The cluster never connects
   into the private LAN. There is no SSH and no shared writable filesystem.
-- Gochu's SQLite database remains the only writable database and the canonical
+- Gochujang's SQLite database remains the only writable database and the canonical
   source. The publisher reads it with the SQLite backup API; it never copies
   live `-wal`/`-shm` files independently.
 - The cluster stores immutable, validated generations. The replicated API
@@ -42,7 +42,7 @@ A generation is a self-contained, content-addressed research snapshot:
 ```text
 generation
 ├── manifest.json            canonical JSON, describes and checksums everything
-├── snapshot/gochu.db        sanitized SQLite backup, journal_mode=DELETE
+├── snapshot/gochujang.db        sanitized SQLite backup, journal_mode=DELETE
 └── status/status.json       sanitized status export used by /v1/status
 artifacts/<sha256>           content-addressed blobs, stored once, shared by
                              all generations that reference them
@@ -54,7 +54,7 @@ deduplicated across generations.
 
 ### Identity and ordering
 
-- `source_id`: stable random identifier generated once per Gochu installation,
+- `source_id`: stable random identifier generated once per Gochujang installation,
   `src-` followed by 32 lowercase hex characters. It is not a hostname and must
   not encode host or user information.
 - `sequence`: positive integer, strictly increasing per source, persisted by the
@@ -72,7 +72,7 @@ whitespace, no trailing newline. All timestamps are RFC 3339 UTC
 
 ```json
 {
-  "format": "gochu-research-snapshot",
+  "format": "gochujang-research-snapshot",
   "format_version": 1,
   "protocol_version": 1,
   "generation_id": "g-0000000042-3f9a1c0b77de54aa",
@@ -83,7 +83,7 @@ whitespace, no trailing newline. All timestamps are RFC 3339 UTC
   "schema_version": 2,
   "created_at": "2026-12-03T18:30:00Z",
   "snapshot": {
-    "path": "snapshot/gochu.db",
+    "path": "snapshot/gochujang.db",
     "sha256": "<64 hex>",
     "size": 409600,
     "integrity": "ok",
@@ -222,7 +222,7 @@ receiver repeats both the count and foreign-key checks at commit.
 
 ## 4. Authentication and transport
 
-- Base URL: `https://gochu-ingest.erik-schuetze.dev/v1/ingest`.
+- Base URL: `https://gochujang-ingest.erik-schuetze.dev/v1/ingest`.
 - Every request carries `Authorization: Bearer <ingest-token>`. The token is a
   dedicated, random 32-byte value, distinct from the observatory read token.
 - TLS certificates are verified against the system trust store. Redirects are
@@ -231,21 +231,21 @@ receiver repeats both the count and foreign-key checks at commit.
 - The ingestion endpoint is the only public write surface. It is not linked
   from the observatory and is not useful without the token. Caddy terminates
   TLS and forwards over the cluster network.
-- The token lives on the workstation at `~/.config/gochu/publish.env`
+- The token lives on the workstation at `~/.config/gochujang/publish.env`
   (mode 0600), outside the repository, `state/` and the agent-accessible `lab/`.
   In the cluster it is a Secret, never in Git. Rotation requires a restart of
   the ingestion Deployment and an update to the workstation env file. The
-  Gochu implementation accepts `GOCHU_INGEST_TOKEN` or
-  `GOCHU_PUBLISH_TOKEN` as the token variable name.
-- The read API token (`GOCHU_API_TOKEN`) is separate and used only between the
+  Gochujang implementation accepts `GOCHUJANG_INGEST_TOKEN` or
+  `GOCHUJANG_PUBLISH_TOKEN` as the token variable name.
+- The read API token (`GOCHUJANG_API_TOKEN`) is separate and used only between the
   observatory and the in-cluster API. Neither token is accepted in the other
   role.
 - **Direct ingress address (DMZ topology).** The tested workstation can reach
   the cluster Caddy LoadBalancer at `192.0.2.90:443`, while public-DNS
   hairpin from the private LAN does not complete TLS. The publisher therefore
-  supports an optional `GOCHU_PUBLISH_CONNECT_ADDR=host:port` (or `--connect-addr`):
+  supports an optional `GOCHUJANG_PUBLISH_CONNECT_ADDR=host:port` (or `--connect-addr`):
   the TCP connection goes to that address, while SNI, the HTTP `Host` header and
-  certificate verification still use the hostname in `GOCHU_PUBLISH_URL`. This
+  certificate verification still use the hostname in `GOCHUJANG_PUBLISH_URL`. This
   is not TLS verification bypass; the presented certificate must be valid for
   the configured hostname. If a firewall rule is needed at all, the minimum is
   workstation `192.0.2.76` → Caddy `192.0.2.90:443/TCP`; no DMZ→LAN rule
@@ -306,7 +306,7 @@ a `pending` generation. Response `200`:
 
 `PUT /v1/ingest/artifacts/{sha256}` — body: raw bytes,
 `Content-Type: application/octet-stream`, exact `Content-Length`; optional
-`X-Gochu-Size` must match.
+`X-Gochujang-Size` must match.
 
 - The receiver streams to a staging file, hashes it, and only then moves it into
   the content-addressed store. A hash or size mismatch returns `422` and leaves
@@ -431,9 +431,9 @@ adds:
 Honesty rules:
 
 - In replica mode the platform is never reported as currently running. Health
-  adds `"reachability": "unknown"` and `gochu.state` is `"unknown"` when the
+  adds `"reachability": "unknown"` and `gochujang.state` is `"unknown"` when the
   status export is older than `status_stale_seconds`; the previous value is
-  exposed as `gochu.last_reported_state` with `last_reported_at`.
+  exposed as `gochujang.last_reported_state` with `last_reported_at`.
 - `status_export.stale` keeps its existing meaning (the export itself is old).
   `sync.stale` means the cluster has not received a successful publication for
   longer than `sync_stale_seconds` (default 1800).
@@ -507,14 +507,14 @@ enough that an in-flight request cannot observe a mix.
 
 | Variable / flag | Default | Meaning |
 |---|---|---|
-| `GOCHU_API_MODE` / `--mode` | `live` | `live` reads `state/gochu.db`; `replica` reads `current.json` + generation |
-| `GOCHU_REPLICA_ROOT` / `--replica-root` | `/data` | Replica data root containing `current.json` |
-| `GOCHU_API_HOST`, `GOCHU_API_PORT` | `127.0.0.1`, `8091` | Bind address |
-| `GOCHU_API_TOKEN`, `GOCHU_API_TOKEN_FILE` | — | Read token; required for non-loopback |
-| `GOCHU_SYNC_STALE_SECONDS` | `1800` | Age at which replication is flagged stale |
-| `GOCHU_API_STATUS_STALE_SECONDS` | `900` | Existing status-export stale threshold |
+| `GOCHUJANG_API_MODE` / `--mode` | `live` | `live` reads `state/gochujang.db`; `replica` reads `current.json` + generation |
+| `GOCHUJANG_REPLICA_ROOT` / `--replica-root` | `/data` | Replica data root containing `current.json` |
+| `GOCHUJANG_API_HOST`, `GOCHUJANG_API_PORT` | `127.0.0.1`, `8091` | Bind address |
+| `GOCHUJANG_API_TOKEN`, `GOCHUJANG_API_TOKEN_FILE` | — | Read token; required for non-loopback |
+| `GOCHUJANG_SYNC_STALE_SECONDS` | `1800` | Age at which replication is flagged stale |
+| `GOCHUJANG_API_STATUS_STALE_SECONDS` | `900` | Existing status-export stale threshold |
 
-In replica mode the API opens `generations/<id>/snapshot/gochu.db` with
+In replica mode the API opens `generations/<id>/snapshot/gochujang.db` with
 `mode=ro&immutable=1` and `PRAGMA query_only=ON`; it opens the status file and
 artifacts from the same generation directory. It never writes to the volume and
 requires no inference backend, GPU, model or research daemon.
@@ -526,7 +526,7 @@ metadata only and is never used for filesystem access. Blob names must match
 
 Container: a small Python image (stdlib only), non-root, read-only root
 filesystem, `/data` mounted read-only, `/tmp` an emptyDir, `/v1/health` used for
-readiness/liveness. The image is built and published by Gochu's CI and pinned by
+readiness/liveness. The image is built and published by Gochujang's CI and pinned by
 digest in the cluster manifests. The existing local systemd service continues to
 run in `live` mode with no change to its configuration.
 
@@ -676,7 +676,7 @@ defense in depth.
 ## 10. Versioning and compatibility
 
 - `protocol_version` covers the wire format; `format_version` covers the
-  manifest shape; `schema_version` covers Gochu's SQLite schema.
+  manifest shape; `schema_version` covers Gochujang's SQLite schema.
 - The receiver accepts protocol/format version 1 and schema version ≤ the
   version it was built for. Higher versions are rejected with
   `unsupported_version`; the active generation is untouched.
@@ -686,12 +686,12 @@ defense in depth.
 - The HTTP API contract is versioned at `/v1` independently; additive response
   fields are allowed, removals are not.
 
-## 11. Implementation notes (Gochu publisher, v1)
+## 11. Implementation notes (Gochujang publisher, v1)
 
 These notes describe the shipped implementation; they do not change the wire
 format.
 
-- Launchers: `bin/gochu-publish` and `gochu publish` (same surface). Useful
+- Launchers: `bin/gochujang-publish` and `gochujang publish` (same surface). Useful
   flags: `--status`, `--dry-run`, `--force`, `--url`, `--token-file`,
   `--connect-addr`, `--attempts`, `--timeout`.
 - Local state under `state/publish/` (0700, never published):
@@ -732,8 +732,8 @@ format.
   value, percent-decoded values and bounded base64 decodings. A hit aborts the
   whole publication with a precise location; nothing is uploaded. Row-level
   scanning is not skipped just because a whole-file scan is clean.
-- Triggers: manual, the `gochu-publish.timer` systemd unit (~5 minutes), and a
-  best-effort detached process after a completed or interrupted `gochu run`.
+- Triggers: manual, the `gochujang-publish.timer` systemd unit (~5 minutes), and a
+  best-effort detached process after a completed or interrupted `gochujang run`.
   The research loop never waits for the publisher and makes no network call on
   its hot path.
 - The replicated API is the same code as the live API. Per request it reads
@@ -745,8 +745,8 @@ format.
   handling and an identity test vector are documented in
   `docs/OBSERVATORY_INTEGRATION.md`.
 - Container: `Dockerfile` (python:3.14-slim, non-root, stdlib only, `/data`
-  read-only). CI publishes `ghcr.io/erik-schuetze/gochu-api` for `linux/amd64`
+  read-only). CI publishes `ghcr.io/erik-schuetze/gochujang-api` for `linux/amd64`
   on `main` with a `sha-<short>` tag; the cluster pins the reported digest.
   Current build (commit `6aec80d1e3db`):
-  `ghcr.io/erik-schuetze/gochu-api:sha-6aec80d1e3db`
+  `ghcr.io/erik-schuetze/gochujang-api:sha-6aec80d1e3db`
   digest `sha256:5aa2bbbf10c78940acf29dcdede14292f9c1f8f9b3a4357379680c3e452df725`.

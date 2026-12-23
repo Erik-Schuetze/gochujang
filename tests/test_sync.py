@@ -18,23 +18,23 @@ from unittest import mock
 import _bootstrap  # noqa: F401
 from helpers import REPO, make_paths
 
-from gochu import util
-from gochu.artifact_curation import CurationStore
-from gochu.artifact_store import ArtifactStore
-from gochu.config import load as load_config
-from gochu.db import Store
-from gochu.status import append_feed, write_status
-from gochu.sync import PROTOCOL_VERSION
-from gochu.sync.canonical import (canonical_bytes, canonical_text,
+from gochujang import util
+from gochujang.artifact_curation import CurationStore
+from gochujang.artifact_store import ArtifactStore
+from gochujang.config import load as load_config
+from gochujang.db import Store
+from gochujang.status import append_feed, write_status
+from gochujang.sync import PROTOCOL_VERSION
+from gochujang.sync.canonical import (canonical_bytes, canonical_text,
                                   generation_id, seal, verify)
-from gochu.sync.config import (PublishConfigError, load_publish_settings,
+from gochujang.sync.config import (PublishConfigError, load_publish_settings,
                                parse_env_file)
-from gochu.sync.manifest import build_manifest
-from gochu.sync.publisher import Publisher, local_status
-from gochu.sync.snapshot import (FOREIGN_KEY_TABLES, SanitizationError,
+from gochujang.sync.manifest import build_manifest
+from gochujang.sync.publisher import Publisher, local_status
+from gochujang.sync.snapshot import (FOREIGN_KEY_TABLES, SanitizationError,
                                  SnapshotError, build_snapshot,
                                  resolve_artifact, scan_manifest)
-from gochu.sync.state import (load_pending, load_state, load_uploaded,
+from gochujang.sync.state import (load_pending, load_state, load_uploaded,
                               publish_root)
 from fake_ingest import TOKEN, FakeIngest, make_cert
 
@@ -176,10 +176,10 @@ def _settings(paths, fake, *, attempts: int = 1, timeout_s: float = 5.0,
 class CanonicalTests(unittest.TestCase):
     def test_canonical_and_identity(self) -> None:
         manifest = {"sequence": 42, "source_id": "src-" + "a" * 32,
-                    "format": "gochu-research-snapshot",
+                    "format": "gochujang-research-snapshot",
                     "format_version": 1, "protocol_version": PROTOCOL_VERSION}
         text = canonical_text(manifest)
-        self.assertEqual(text, '{"format":"gochu-research-snapshot",'
+        self.assertEqual(text, '{"format":"gochujang-research-snapshot",'
                                '"format_version":1,"protocol_version":1,'
                                '"sequence":42,"source_id":"src-' + "a" * 32 + '"}')
         sealed = seal(manifest)
@@ -429,9 +429,9 @@ class SnapshotTests(unittest.TestCase):
         # denylist, not just the scrubber.
         paths = ("/etc/passwd", "/usr/local/lib", "/root/.ssh/id_rsa",
                  "/proc/self/cmdline", "/run/secrets/token",
-                 "/tmp/alice-private/run42", "/var/lib/gochu/secret-state",
+                 "/tmp/alice-private/run42", "/var/lib/gochujang/secret-state",
                  "/home/alice/private-notes",
-                 "/opt/private/weights.gguf", "/srv/gochu/state.db",
+                 "/opt/private/weights.gguf", "/srv/gochujang/state.db",
                  "/mnt/scratch/evidence.txt", "/data/private/notes",
                  r"C:\Users\alice\secret.txt",
                  r"D:\Research\private\notes.txt",
@@ -483,7 +483,7 @@ class SnapshotTests(unittest.TestCase):
                     "https://example.com/proc/self/cmdline",
                     "https://example.com/proc/1234/status",
                     "https://example.com/run/secrets/token",
-                    "https://example.com/var/lib/gochu/state.db",
+                    "https://example.com/var/lib/gochujang/state.db",
                     "https://example.com/x?file=/etc/passwd",
                     "https://example.com/x?file=/var/lib/foo",
                     "https://example.com/x?path=/Users/alice",
@@ -756,7 +756,7 @@ class SnapshotTests(unittest.TestCase):
         "/home//alice", "/home/./alice", "/home/x/../alice",
         "/Users//alice", "/Users/./alice", "/Users/x/../alice",
         "/root//.ssh/id_rsa", "/proc//self/cmdline",
-        "/run//secrets/token", "/var/lib//gochu/state.db",
+        "/run//secrets/token", "/var/lib//gochujang/state.db",
         "/var/log//auth.log",
         # Unicode usernames.
         "/home/álice", "/home/日本語", "/Users/álice", "/Users/Üser",
@@ -1493,7 +1493,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(feed.read_text(), "HOST-ONLY-SECRET")
 
     def test_append_feed_caps_oversized_history(self) -> None:
-        from gochu import status as status_mod
+        from gochujang import status as status_mod
 
         feed = self.paths.lab_out / "feed.md"
         feed.write_text("old-line\n" + "A" * 4096 + "\n")
@@ -1590,7 +1590,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(result.excluded_counts["sessions"], 2)
 
     def test_fallback_scope_keeps_null_and_malformed_metadata(self) -> None:
-        from gochu.sync import snapshot as snapshot_mod
+        from gochujang.sync import snapshot as snapshot_mod
 
         self.paths.status_json.unlink()
         (self.paths.lab_out / "status.json").unlink(missing_ok=True)
@@ -1667,7 +1667,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertNotIn(b"SwappedSecret", result.db_path.read_bytes())
 
     def test_artifact_size_caps_are_enforced(self) -> None:
-        from gochu.sync import snapshot as snapshot_mod
+        from gochujang.sync import snapshot as snapshot_mod
 
         with mock.patch.object(snapshot_mod, "MAX_PUBLIC_BYTES", 4):
             result = self._build("artifact-cap")
@@ -1697,7 +1697,7 @@ class SnapshotTests(unittest.TestCase):
                 self._build("artifact-total-cap")
 
     def test_artifact_is_hashed_and_scanned_as_a_stream(self) -> None:
-        from gochu.sync import snapshot as snapshot_mod
+        from gochujang.sync import snapshot as snapshot_mod
 
         artifact_path = self.paths.lab_artifacts / "EXP-test" / "result.json"
         real_read = util.safe_read_bytes
@@ -1719,7 +1719,7 @@ class SnapshotTests(unittest.TestCase):
                              snapshot_mod.MAX_ARTIFACT_BYTES)
 
     def test_artifact_scan_crosses_chunk_boundary(self) -> None:
-        from gochu.sync import snapshot as snapshot_mod
+        from gochujang.sync import snapshot as snapshot_mod
 
         store = Store(self.paths)
         store.migrate()
@@ -1755,16 +1755,16 @@ class SnapshotTests(unittest.TestCase):
         finally:
             conn.close()
 
-    @unittest.skipUnless((REPO / "state" / "gochu.db").exists(),
+    @unittest.skipUnless((REPO / "state" / "gochujang.db").exists(),
                          "canonical real database is not present")
     def test_real_database_snapshot(self) -> None:
-        from gochu.paths import Paths
+        from gochujang.paths import Paths
 
         real = Paths(REPO)
         build = Path(self.tmp.name) / "real"
         # Count before the backup: the live harness may insert a session while
         # the snapshot is being built, which can only increase the snapshot.
-        conn = sqlite3.connect("file:" + str(REPO / "state" / "gochu.db")
+        conn = sqlite3.connect("file:" + str(REPO / "state" / "gochujang.db")
                                + "?mode=ro", uri=True)
         try:
             expected = int(conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
@@ -1822,8 +1822,8 @@ class PublisherTests(unittest.TestCase):
 
     def test_auto_registered_lab_artifact_is_exported_from_config_roots(self) -> None:
         """A file auto-registered by fs_write under lab/artifacts is publishable."""
-        from gochu.tools import SessionTools
-        from gochu.worlds import WorldRegistry
+        from gochujang.tools import SessionTools
+        from gochujang.worlds import WorldRegistry
 
         settings = _settings(self.paths, self.fake)
         # Roots come from [api].artifact_roots in the shipped config.
@@ -1980,17 +1980,17 @@ class PublisherTests(unittest.TestCase):
     def test_connect_addr_plain_http_preserves_host(self) -> None:
         cfg = load_config(self.paths)
         with mock.patch.dict(os.environ,
-                             {"GOCHU_PUBLISH_ALLOW_INSECURE_HTTP": "1"}):
+                             {"GOCHUJANG_PUBLISH_ALLOW_INSECURE_HTTP": "1"}):
             settings = load_publish_settings(
                 self.paths, cfg,
-                url=f"http://gochu-ingest.test:{self.fake.port}/v1/ingest",
+                url=f"http://gochujang-ingest.test:{self.fake.port}/v1/ingest",
                 token=TOKEN, connect_addr=f"127.0.0.1:{self.fake.port}",
                 attempts=1, timeout_s=5,
                 env_file=str(Path(self.tmp.name) / "no-publish.env"))
             outcome = Publisher(self.paths, settings).publish()
         self.assertTrue(outcome.ok, msg=json.dumps(outcome.as_dict()))
         self.assertTrue(self.fake.host_headers)
-        self.assertTrue(self.fake.host_headers[-1].startswith("gochu-ingest.test"))
+        self.assertTrue(self.fake.host_headers[-1].startswith("gochujang-ingest.test"))
 
     def test_connect_addr_tls_sni_and_verification(self) -> None:
         if shutil.which("openssl") is None:
@@ -2004,15 +2004,15 @@ class PublisherTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"SSL_CERT_FILE": cert}):
                 settings = load_publish_settings(
                     self.paths, cfg,
-                    url=f"https://gochu-ingest.test:{fake.port}/v1/ingest",
+                    url=f"https://gochujang-ingest.test:{fake.port}/v1/ingest",
                     token=TOKEN, connect_addr=f"127.0.0.1:{fake.port}",
                     attempts=1, timeout_s=5,
                     env_file=str(Path(self.tmp.name) / "no-publish.env"))
                 outcome = Publisher(self.paths, settings).publish()
             self.assertTrue(outcome.ok, msg=json.dumps(outcome.as_dict()))
-            self.assertIn("gochu-ingest.test", fake.sni_names)
+            self.assertIn("gochujang-ingest.test", fake.sni_names)
             self.assertTrue(fake.host_headers)
-            self.assertTrue(fake.host_headers[-1].startswith("gochu-ingest.test"))
+            self.assertTrue(fake.host_headers[-1].startswith("gochujang-ingest.test"))
         finally:
             fake.stop()
 
@@ -2084,21 +2084,21 @@ class PublishConfigTests(unittest.TestCase):
 
     def test_env_file_requires_0600_and_is_parsed(self) -> None:
         env_file = Path(self.tmp.name) / "publish.env"
-        env_file.write_text(f"GOCHU_PUBLISH_TOKEN={TOKEN}\n"
-                            "GOCHU_PUBLISH_URL=http://127.0.0.1:9/v1/ingest\n")
+        env_file.write_text(f"GOCHUJANG_PUBLISH_TOKEN={TOKEN}\n"
+                            "GOCHUJANG_PUBLISH_URL=http://127.0.0.1:9/v1/ingest\n")
         os.chmod(env_file, 0o644)
         with mock.patch.dict(os.environ,
-                             {"GOCHU_PUBLISH_ENV_FILE": str(env_file)}):
-            for key in ("GOCHU_PUBLISH_TOKEN", "GOCHU_PUBLISH_URL"):
+                             {"GOCHUJANG_PUBLISH_ENV_FILE": str(env_file)}):
+            for key in ("GOCHUJANG_PUBLISH_TOKEN", "GOCHUJANG_PUBLISH_URL"):
                 os.environ.pop(key, None)
             with self.assertRaises(PublishConfigError):
                 load_publish_settings(self.paths, self.cfg)
         parsed = parse_env_file(env_file)
-        self.assertEqual(parsed["GOCHU_PUBLISH_TOKEN"], TOKEN)
+        self.assertEqual(parsed["GOCHUJANG_PUBLISH_TOKEN"], TOKEN)
         os.chmod(env_file, 0o600)
         with mock.patch.dict(os.environ,
-                             {"GOCHU_PUBLISH_ENV_FILE": str(env_file)}):
-            for key in ("GOCHU_PUBLISH_TOKEN", "GOCHU_PUBLISH_URL"):
+                             {"GOCHUJANG_PUBLISH_ENV_FILE": str(env_file)}):
+            for key in ("GOCHUJANG_PUBLISH_TOKEN", "GOCHUJANG_PUBLISH_URL"):
                 os.environ.pop(key, None)
             settings = load_publish_settings(self.paths, self.cfg)
             self.assertEqual(settings.token, TOKEN)
@@ -2121,19 +2121,19 @@ class PublishConfigTests(unittest.TestCase):
 
     def test_plaintext_non_loopback_is_refused(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("GOCHU_PUBLISH_ALLOW_INSECURE_HTTP", None)
+            os.environ.pop("GOCHUJANG_PUBLISH_ALLOW_INSECURE_HTTP", None)
             with self.assertRaises(PublishConfigError):
                 load_publish_settings(
                     self.paths, self.cfg,
-                    url="http://gochu-ingest.invalid/v1/ingest", token=TOKEN)
+                    url="http://gochujang-ingest.invalid/v1/ingest", token=TOKEN)
 
     def test_missing_token_is_refused_for_upload(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=False):
-            for key in ("GOCHU_PUBLISH_TOKEN", "GOCHU_PUBLISH_ENV_FILE"):
+            for key in ("GOCHUJANG_PUBLISH_TOKEN", "GOCHUJANG_PUBLISH_ENV_FILE"):
                 os.environ.pop(key, None)
             env_file = Path(self.tmp.name) / "missing.env"
             with mock.patch.dict(os.environ,
-                                 {"GOCHU_PUBLISH_ENV_FILE": str(env_file)}):
+                                 {"GOCHUJANG_PUBLISH_ENV_FILE": str(env_file)}):
                 with self.assertRaises(PublishConfigError):
                     load_publish_settings(self.paths, self.cfg)
                 status_only = load_publish_settings(

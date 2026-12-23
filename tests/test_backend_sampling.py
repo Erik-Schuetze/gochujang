@@ -9,8 +9,8 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import _bootstrap  # noqa: F401
-from gochu.backend import LlamaBackend
-from gochu.config import DEFAULTS
+from gochujang.backend import LlamaBackend
+from gochujang.config import DEFAULTS
 
 
 class _Handler(BaseHTTPRequestHandler):

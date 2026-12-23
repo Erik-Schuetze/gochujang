@@ -30,7 +30,7 @@ Submitted 2026-11-07; NeurIPS 2026 Position Paper Track (poster 140072).
 
 ## What is our interpretation, not the paper's finding
 
-- The mapping from C1–C5 to Gochu's tables, tools, and budgets is **ours**.
+- The mapping from C1–C5 to Gochujang's tables, tools, and budgets is **ours**.
 - The curiosity score in the proposal (reducible probability × uncertainty
   reduction × discriminating power × explanatory value × connection potential /
   cost) is **our experimental starting point**, not the paper's formula. It is
@@ -45,7 +45,7 @@ Submitted 2026-11-07; NeurIPS 2026 Position Paper Track (poster 140072).
 ## Consequences for implementation
 
 - C1/C2 are measured on a synthetic world with known ground truth and held-out
-  actions. The harness self-test (`gochu eval synthetic`) demonstrates the
+  actions. The harness self-test (`gochujang eval synthetic`) demonstrates the
   scoring machinery with a linear predictor; it does **not** show the 27B agent
   satisfies C1/C2.
 - C3 is not self-reported. The harness records the chosen action and post-hoc

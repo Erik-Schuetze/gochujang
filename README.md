@@ -1,7 +1,8 @@
-# Gochu
+# Gochujang
 
-An open-ended artificial naturalist. It observes, notices, questions, builds
-small things, and keeps an honest trail. There is no assigned topic list.
+**Gochujang** is the harness; **Gochu** is the pet — an open-ended artificial
+naturalist. Gochu observes, notices, questions, builds small things, and keeps
+an honest trail. There is no assigned topic list.
 
 This repository currently implements **M0 (foundations + capability gate)** and
 the **smallest functional M1** (one bounded curiosity loop), plus the read-only
@@ -14,12 +15,12 @@ repository.
 
 | Path | Purpose |
 |---|---|
-| `bin/gochu` | isolated launcher (`python3 -I`) |
-| `bin/gochu-api` | independent read-only Observatory API launcher |
-| `bin/gochu-publish` | snapshot publisher launcher |
-| `src/gochu/` | trusted harness; never mounted into the sandbox |
-| `src/gochu/api/` | read-only HTTP JSON API (no extra dependencies; live or replica) |
-| `src/gochu/sync/` | sanitized snapshot publisher and ingest client |
+| `bin/gochujang` | isolated launcher (`python3 -I`) |
+| `bin/gochujang-api` | independent read-only Observatory API launcher |
+| `bin/gochujang-publish` | snapshot publisher launcher |
+| `src/gochujang/` | trusted harness; never mounted into the sandbox |
+| `src/gochujang/api/` | read-only HTTP JSON API (no extra dependencies; live or replica) |
+| `src/gochujang/sync/` | sanitized snapshot publisher and ingest client |
 | `config/` | TOML, policy, optional mission, system prompt (agent read-only) |
 | `lab/` | agent workspace: notes, theories, experiments, artifacts |
 | `state/` | database, logs, frozen experiments, server record (0700) |
@@ -29,23 +30,24 @@ repository.
 ## Quick start
 
 ```sh
-./bin/gochu init
-./bin/gochu doctor --json
-./bin/gochu probe                  # owns :8083 and measures the real stack
-./bin/gochu eval synthetic         # C1/C2 scoring machinery (no GPU)
-./bin/gochu run --mock             # deterministic plumbing session
-./bin/gochu run --once             # one real open-ended session
-./bin/gochu run --once --mode wander   # independent context from one sampled source
-./bin/gochu run --batch 4          # four sessions, one warm model server
-./bin/gochu run --loop             # sessions until Ctrl+C, STOP, or PAUSE
-./bin/gochu status
-./bin/gochu trail
-./bin/gochu-api --check         # validate the read-only API
-./bin/gochu-api                 # http://127.0.0.1:8091/v1 (loopback, no token)
-./bin/gochu-publish --status    # local publish identity/sequence/pending
-./bin/gochu-publish --dry-run   # build + sanitize + manifest, no upload
-./bin/gochu-publish             # upload a generation when configured
-./bin/gochu-api --mode replica --replica-root /data --check
+./bin/gochujang init
+./bin/gochujang doctor --json
+./bin/gochujang probe                  # owns :8083 and measures the real stack
+./bin/gochujang eval synthetic         # C1/C2 scoring machinery (no GPU)
+./bin/gochujang run --mock             # deterministic plumbing session
+./bin/gochujang run --once             # one real open-ended session
+./bin/gochujang run --once --mode wander   # independent context from one sampled source
+./bin/gochujang run --once --mode free     # minimal prompt, generic tools, no restored brief
+./bin/gochujang run --batch 4          # four sessions, one warm model server
+./bin/gochujang run --loop             # sessions until Ctrl+C, STOP, or PAUSE
+./bin/gochujang status
+./bin/gochujang trail
+./bin/gochujang-api --check         # validate the read-only API
+./bin/gochujang-api                 # http://127.0.0.1:8091/v1 (loopback, no token)
+./bin/gochujang-publish --status    # local publish identity/sequence/pending
+./bin/gochujang-publish --dry-run   # build + sanitize + manifest, no upload
+./bin/gochujang-publish             # upload a generation when configured
+./bin/gochujang-api --mode replica --replica-root /data --check
 ```
 
 API documentation: `docs/API.md`; live OpenAPI: `/v1/openapi.json`.
@@ -53,10 +55,10 @@ Replica layout, `current.json`, and ingestion activation rules:
 `docs/OBSERVATORY_INTEGRATION.md`. The wire contract is `docs/SYNC.md`.
 
 The publisher reads a dedicated ingest token from
-`~/.config/gochu/publish.env` (mode 0600), never from the repository. It uses
+`~/.config/gochujang/publish.env` (mode 0600), never from the repository. It uses
 SQLite's backup API, sanitizes a copy, scans it against a denylist, and uploads
 only immutable, content-addressed generations. Publication never blocks the
-research loop. The API container `ghcr.io/erik-schuetze/gochu-api` is built by
+research loop. The API container `ghcr.io/erik-schuetze/gochujang-api` is built by
 CI for `linux/amd64` and pinned by digest in the cluster.
 For LAN access, generate `state/api.token`, bind an explicit LAN address, and
 configure source restrictions; see `docs/API.md`. The API is read-only, runs
@@ -92,11 +94,20 @@ python3 -I -m unittest discover -s tests -v
   explicit calibration context. Routine host telemetry is likewise not a
   default surface; it is callable deliberately with a reason, and can be listed
   with `[local] diagnostics_in_open = true`.
-- **A tool call is the unit of work.** A text-only turn forces the next call to
-  use a tool; a second text-only turn ends the session. Recent observations are
-  written to `lab/in/observations.json` so analysis does not require transcribing
-  a table into a large tool argument.
-- **The Observatory interface is read-only.** `bin/gochu-api` serves the canonical
+- **A tool call is the unit of work.** In open/wander/synthetic modes, a
+  text-only turn forces the next call to use a tool; a second text-only turn
+  ends the session. Recent observations are written to
+  `lab/in/observations.json` so analysis does not require transcribing a table
+  into a large tool argument. `--mode free` is the deliberate exception: no
+  tool is forced and a reply without a tool call ends the session normally.
+- **Free mode is a separate minimal context.** `--mode free` uses a short
+  neutral prompt (`config/prompts/free.md`), offers only generic tools (files,
+  code, web, discover, finish), restores no initial prompt or brief, and writes
+  no observation export. Files under `/lab` persist; the harness still records
+  every turn and writes a free-session episode. Free sessions are isolated from
+  open/wander continuity briefs and exports, and use no reserved final turn or
+  checkpoint requirement.
+- **The Observatory interface is read-only.** `bin/gochujang-api` serves the canonical
   SQLite record, status exports and registered artifacts on an independent
   lifecycle, or an immutable replicated generation in k3s. The M6 web dashboard
   remains delegated to the observatory repository; `docs/API.md`,

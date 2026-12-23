@@ -1,54 +1,82 @@
 # Runbook
 
 ```sh
-./bin/gochu init
-./bin/gochu doctor --json
-./bin/gochu probe                 # owns :8083, measures the stack, writes docs
-./bin/gochu eval synthetic        # C1/C2 scoring machinery, no GPU
-./bin/gochu run --mock            # deterministic plumbing session
-./bin/gochu run --once            # one real open-ended session on Qwen4
-./bin/gochu run --batch 4 --interval 0   # four sessions, one warm server
-./bin/gochu run --loop --interval 1800   # until Ctrl+C, STOP, or PAUSE
-./bin/gochu status
-./bin/gochu trail --limit 10
-./bin/gochu journal               # model text + truncated reasoning excerpts
-./bin/gochu recover --session ID  # recover a rejected checkpoint from steps
-./bin/gochu research questions
-./bin/gochu research theories
-./bin/gochu research experiments
-./bin/gochu artifacts                 # preservation + publication decisions
-./bin/gochu artifacts verify --recover # verify blobs; recover matching originals
-./bin/gochu artifacts curate          # bounded curation (usually automatic)
-./bin/gochu memory "query"
-./bin/gochu pause | resume | stop
-./bin/gochu watch
+./bin/gochujang init
+./bin/gochujang doctor --json
+./bin/gochujang probe                 # owns :8083, measures the stack, writes docs
+./bin/gochujang eval synthetic        # C1/C2 scoring machinery, no GPU
+./bin/gochujang run --mock            # deterministic plumbing session
+./bin/gochujang run --once            # one real open-ended session on Qwen4
+./bin/gochujang run --once --mode free    # minimal prompt, generic tools, no restored brief
+./bin/gochujang run --batch 4 --interval 0   # four sessions, one warm server
+./bin/gochujang run --loop --interval 1800   # until Ctrl+C, STOP, or PAUSE
+./bin/gochujang status
+./bin/gochujang trail --limit 10
+./bin/gochujang journal               # model text + truncated reasoning excerpts
+./bin/gochujang recover --session ID  # recover a rejected checkpoint from steps
+./bin/gochujang research questions
+./bin/gochujang research theories
+./bin/gochujang research experiments
+./bin/gochujang artifacts                 # preservation + publication decisions
+./bin/gochujang artifacts verify --recover # verify blobs; recover matching originals
+./bin/gochujang artifacts curate          # bounded curation (usually automatic)
+./bin/gochujang memory "query"
+./bin/gochujang pause | resume | stop
+./bin/gochujang watch
 ```
 
 Observatory API (read-only, independent process):
 
 ```sh
-./bin/gochu-api --check                    # config + database availability
-./bin/gochu-api                            # 127.0.0.1:8091, no token
-./bin/gochu-api --init-token               # state/api.token (0600)
-./bin/gochu-api --host 0.0.0.0 --allow-network 192.0.2.0/24
+./bin/gochujang-api --check                    # config + database availability
+./bin/gochujang-api                            # 127.0.0.1:8091, no token
+./bin/gochujang-api --init-token               # state/api.token (0600)
+./bin/gochujang-api --host 0.0.0.0 --allow-network 192.0.2.0/24
 TOKEN=$(cat state/api.token)
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8091/v1/health
 ```
 
 Full contract: `docs/API.md`; OpenAPI: `docs/openapi.json`. The API never
 starts/stops sessions or the model server. On a host service use
-`deploy/gochu-api.service`. If the database is missing or locked the API returns
+`deploy/gochujang-api.service`. If the database is missing or locked the API returns
 503; Gochu itself is unaffected.
 
 Replica mode over a replicated generation (the same binary):
 
 ```sh
-./bin/gochu-api --mode replica --replica-root /data --check
-./bin/gochu-api --mode replica --replica-root /data --host 0.0.0.0 --port 8091
+./bin/gochujang-api --mode replica --replica-root /data --check
+./bin/gochujang-api --mode replica --replica-root /data --host 0.0.0.0 --port 8091
 ```
 
-A non-loopback bind requires `GOCHU_API_TOKEN` (or a 0600 token file). See
+A non-loopback bind requires `GOCHUJANG_API_TOKEN` (or a 0600 token file). See
 `docs/OBSERVATORY_INTEGRATION.md` for the `/data` layout and `current.json`.
+
+## Renaming from gochu to gochujang
+
+The project is **Gochujang**; the agent/pet is **Gochu**. Project identifiers
+use `gochujang` (package, CLI, config, state DB, env prefix, API key, images,
+k8s resources, domains). The SQLite schema did not change.
+
+If you are preserving data created by the old `gochu` name:
+
+```sh
+mv state/gochu.db state/gochujang.db
+mv config/gochu.toml config/gochujang.toml
+mv ~/.config/gochu ~/.config/gochujang
+# edit ~/.config/gochujang/publish.env:
+#   GOCHU_PUBLISH_* / GOCHU_INGEST_TOKEN -> GOCHUJANG_*
+#   GOCHUJANG_PUBLISH_URL=https://gochujang-ingest.erik-schuetze.dev/v1/ingest
+mv state/gochu.db-wal state/gochujang.db-wal 2>/dev/null || true
+mv state/gochu.db-shm state/gochujang.db-shm 2>/dev/null || true
+```
+
+New commands are `./bin/gochujang`, `./bin/gochujang-api` and
+`./bin/gochujang-publish`; the overnight runner is
+`./scripts/gochujang-overnight.sh` and reads `GOCHUJANG_NIGHT_*`. Existing
+`state/publish/` state should be preserved if you keep publishing the same
+source sequence. Rebuild the Gochujang API/publisher and the Observatory images
+before the cluster cutover; the wire key is now `gochujang`, the sync header is
+`X-Gochujang-Size`, and snapshot paths use `snapshot/gochujang.db`.
 
 ## Qwen4 model stack
 
@@ -62,24 +90,24 @@ Before the first run:
 pgrep -af 'Qwen4-35B-A3B'                 # expect nothing: no download in flight
 stat -c '%n %s' ~/scratch/miso-models/qwen4-35b-a3b-ud-q8k-xl/*.gguf
 # 40,530,169,952 and 21,760,487,616 for the two shards; 2,006,805,984 for MTP
-./bin/gochu doctor --json                 # model/shard sizes, b12977, embedded template
+./bin/gochujang doctor --json                 # model/shard sizes, b12977, embedded template
 ```
 
-`doctor` fails on a partial download because `config/gochu.toml` pins
+`doctor` fails on a partial download because `config/gochujang.toml` pins
 `model_size_bytes` per shard. A missing `draft_model` is also fatal when
 configured: Qwen4's MTP head is a separate GGUF (`-md`), unlike Qwen3.8.
 
 Tuning loop:
 
-1. `./bin/gochu probe` starts the owned server, measures tool calls, thinking
+1. `./bin/gochujang probe` starts the owned server, measures tool calls, thinking
    efforts, a ~12K-token retrieval and prefill, and writes `state/probe.json`
    plus `docs/MODEL_CAPABILITIES.md`.
 2. While it runs, compare `vram.after_mib` with `vram.total_mib` (reported in
    `state/probe.json`). Target 1.5-3 GiB headroom.
 3. If llama.cpp exits on allocation failure or headroom is under ~1 GiB, raise
-   `n_cpu_moe` by 2 in `config/gochu.toml` and re-probe. If headroom is over
+   `n_cpu_moe` by 2 in `config/gochujang.toml` and re-probe. If headroom is over
    ~4 GiB, lower it by 2 for speed.
-4. Record the chosen value in `docs/DECISIONS.md` D13. Re-run `gochu probe` after
+4. Record the chosen value in `docs/DECISIONS.md` D13. Re-run `gochujang probe` after
    every change; do not hand-edit `docs/MODEL_CAPABILITIES.md`.
 
 `--n-cpu-moe` moves whole layers of expert weights, so the fit changes in steps.
@@ -90,10 +118,46 @@ the same time: each wants a 50-60 GB model on the same card.
 
 ## Exploration surfaces
 
-Ordinary sessions (`--mode open`, `--mode wander`) do not list the synthetic
-calibration world and do not accept `world_observe(world="synthetic", ...)`.
-Calibration is explicit: `--mode synthetic`, `gochu eval synthetic`, tests and
-`--mock` plumbing.
+Ordinary sessions (`--mode open`, `--mode wander`, `--mode free`) do not list
+the synthetic calibration world and do not accept
+`world_observe(world="synthetic", ...)`. Calibration is explicit:
+`--mode synthetic`, `gochujang eval synthetic`, tests and `--mock` plumbing.
+
+## Free mode
+
+`--mode free` is a deliberately minimal context for observing what the local
+model does when nothing is assigned:
+
+```sh
+./bin/gochujang run --once --mode free
+./bin/gochujang run --batch 8 --mode free
+GOCHUJANG_NIGHT_MODE=free ./scripts/gochujang-overnight.sh start
+```
+
+- **Prompt:** `config/prompts/free.md` plus the enforced `config/PROHIBITED.md`
+  boundaries. It has no Gochu identity, naturalist purpose, `session.initial_prompt`,
+  or restored brief. The user message contains only the model name, time, and
+  limits, and states that a reply without a tool call ends the session.
+- **Tools:** only `fs_read`, `fs_write`, `fs_list`, `python_run`, `shell_run`,
+  `web_search`, `web_fetch`, `discover`, and `finish`. Research, experiment,
+  memory, artifact-registration, checkpoint, and world-inspection tools are not
+  advertised and are rejected by dispatch if called. The sandbox, web policy,
+  quotas, and budgets still apply.
+- **Stopping:** no forced tool call, no reserved final turn, and no checkpoint
+  requirement. A text-only reply or `finish` ends the session with state
+  `finished`; the harness still records every turn in `steps` and writes an
+  episode titled `Free session: ...` (tag `free-session`) with counts, action
+  digest, and recent model text. `gochujang trail` and the Observatory show it like
+  any other real session; there is no schema change.
+- **Continuity:** files under `/lab` persist between sessions. No earlier
+  episode, question, note, observation, or artifact list is injected, and no
+  observation export is written. Free-mode episodes/observations are excluded
+  from open/wander continuity briefs and exports, so the two contexts do not
+  contaminate each other. Their rows remain in the database and API with
+  `mode="free"`.
+
+The older open/wander prompts and forced-tool/finalization behavior are
+unchanged, so `--mode open` remains the comparison baseline.
 
 Routine host telemetry is not listed either.  `local.lab_tree` remains.  If a
 genuine investigation needs a host measurement, call it with a brief reason:
@@ -117,26 +181,26 @@ published.
 Credentials live outside the repository:
 
 ```sh
-install -d -m 700 ~/.config/gochu
+install -d -m 700 ~/.config/gochujang
 umask 077
-cat > ~/.config/gochu/publish.env <<'EOF'
-GOCHU_PUBLISH_URL=https://gochu-ingest.erik-schuetze.dev/v1/ingest
-GOCHU_PUBLISH_CONNECT_ADDR=192.0.2.90:443
-GOCHU_INGEST_TOKEN=<dedicated 32-byte ingest token>
+cat > ~/.config/gochujang/publish.env <<'EOF'
+GOCHUJANG_PUBLISH_URL=https://gochujang-ingest.erik-schuetze.dev/v1/ingest
+GOCHUJANG_PUBLISH_CONNECT_ADDR=192.0.2.90:443
+GOCHUJANG_INGEST_TOKEN=<dedicated 32-byte ingest token>
 EOF
-chmod 600 ~/.config/gochu/publish.env
+chmod 600 ~/.config/gochujang/publish.env
 ```
 
-`GOCHU_PUBLISH_TOKEN` is accepted as an alias for `GOCHU_INGEST_TOKEN`. The
+`GOCHUJANG_PUBLISH_TOKEN` is accepted as an alias for `GOCHUJANG_INGEST_TOKEN`. The
 connect address changes only the TCP destination; SNI, `Host` and TLS
 verification still use the URL host. Do not disable verification.
 
 ```sh
-./bin/gochu-publish --status        # local identity, sequence, pending, config
-./bin/gochu-publish --dry-run       # snapshot + sanitize + manifest, no network
-./bin/gochu-publish                 # create/resume and commit a generation
-./bin/gochu-publish --force         # abandon a pending generation, start fresh
-./bin/gochu publish --dry-run       # same surface through the main CLI
+./bin/gochujang-publish --status        # local identity, sequence, pending, config
+./bin/gochujang-publish --dry-run       # snapshot + sanitize + manifest, no network
+./bin/gochujang-publish                 # create/resume and commit a generation
+./bin/gochujang-publish --force         # abandon a pending generation, start fresh
+./bin/gochujang publish --dry-run       # same surface through the main CLI
 ```
 
 Important local state:
@@ -152,8 +216,8 @@ Important local state:
 | `state/artifact-store/blobs/<sha256>` | immutable registered artifact bytes (0700 tree) |
 | `state/artifact-curation.json` | hash-bound eligibility/exhibition decisions (0600) |
 
-Curation is automatic between sessions in `gochu run`. It uses the existing
-model server, is bounded by `[curation]` in `config/gochu.toml`, and cannot
+Curation is automatic between sessions in `gochujang run`. It uses the existing
+model server, is bounded by `[curation]` in `config/gochujang.toml`, and cannot
 override the deterministic publication policy. If the model is unavailable or a
 decision is uncertain/malformed, the artifact is withheld for that publication
 and its bytes stay in `state/artifact-store/`; no operator action is required.
@@ -168,17 +232,17 @@ Sanitization or denylist failures abort publication and never upload. The
 detached trigger appends the publisher's JSON output to
 `state/logs/publish.log`, and `state.json` records `last_attempt` separately
 from the last successful `last_result`, so a stalled publisher is visible
-without rerunning a dry run. `./bin/gochu-publish --status` prints both.
+without rerunning a dry run. `./bin/gochujang-publish --status` prints both.
 
-Triggers: manual (above), after a completed or interrupted `gochu run` (detached
+Triggers: manual (above), after a completed or interrupted `gochujang run` (detached
 best-effort launch), and the systemd timer. Install the timer template:
 
 ```sh
-sudo cp deploy/gochu-publish.service deploy/gochu-publish.timer /etc/systemd/system/
+sudo cp deploy/gochujang-publish.service deploy/gochujang-publish.timer /etc/systemd/system/
 # replace REPLACE_USER/REPLACE_GROUP and paths, then:
 sudo systemctl daemon-reload
-sudo systemctl enable --now gochu-publish.timer
-systemctl list-timers gochu-publish.timer
+sudo systemctl enable --now gochujang-publish.timer
+systemctl list-timers gochujang-publish.timer
 ```
 
 The service runs every ~5 minutes with a randomized delay; a lock prevents
@@ -215,7 +279,7 @@ every result states which one applied in `RunResult.aggregate_containment`
   kernel RLIMITs apply. These are **not** aggregate: there is no whole-tree
   memory or CPU cap. This is a deliberately documented, weaker mode.
 
-Limits come from `[sandbox]` in `config/gochu.toml`:
+Limits come from `[sandbox]` in `config/gochujang.toml`:
 
 | Setting | `cgroup` mode | `per_process` fallback |
 |---|---|---|
@@ -298,14 +362,14 @@ Classification prefers real signals and systemd state over model-visible text:
 A successful run never has its stdout/stderr markers interpreted, and a real
 signal always wins over a contradictory marker (for example, a deliberately
 printed `MemoryError` cannot disguise `SIGXCPU`). A hit is logged as
-`gochu sandbox: run terminated by ... limit ...` and appended to the run's
+`gochujang sandbox: run terminated by ... limit ...` and appended to the run's
 captured stderr as a supplementary note.
 
 ### Reporting and termination
 
 - `RunResult.limit_hit`, `.limits`, `.aggregate_containment` and
   `.cgroup_unit` (all in `as_dict()`) record what actually happened.
-- `gochu doctor` canary output reports `limits`, `aggregate_containment`,
+- `gochujang doctor` canary output reports `limits`, `aggregate_containment`,
   `cgroup_unit`, and exercises memory exhaustion (directly and from a forked
   child), a process explosion, and an actual CPU burn (a child lowers its own
   CPU limit and must die by `SIGXCPU`). `limits_ok` must be `ok`.
@@ -318,7 +382,7 @@ Termination kills the scope's cgroup (`KillMode=control-group`, all
 descendants) **first**, then sends `SIGKILL` to the direct child's own process
 group only while that child is still alive; it never derives a target from the
 harness process group. `systemctl` is only ever invoked for generated
-`gochu-sbx-*` unit names (`_owned_unit`), and every run -- including a normal
+`gochujang-sbx-*` unit names (`_owned_unit`), and every run -- including a normal
 exit -- stops and resets its unit so no transient scope is orphaned.
 `bwrap --unshare-pid --die-with-parent` guarantees PID-namespace teardown.
 Unrelated processes, including an externally managed model server, are in
@@ -337,7 +401,7 @@ delegation first) when any of the following holds:
   are unbounded in that mode);
 - the workload is untrusted or model-generated and has not been observed to be
   single-process, low-memory, and finite;
-- `gochu doctor` cannot pass the sandbox canary;
+- `gochujang doctor` cannot pass the sandbox canary;
 - disk behavior matters: `dir_mib` only detects overshoot, it does not prevent
   it, so a hostile or runaway writer needs an externally enforced quota.
 

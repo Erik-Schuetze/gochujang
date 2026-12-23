@@ -8,12 +8,12 @@ from pathlib import Path
 import _bootstrap  # noqa: F401
 from helpers import make_paths
 
-from gochu import db as db_module
-from gochu import util
-from gochu.db import (SCHEMA_VERSION, SYNTHETIC_WORLDS, Store,
+from gochujang import db as db_module
+from gochujang import util
+from gochujang.db import (SCHEMA_VERSION, SYNTHETIC_WORLDS, Store,
                       research_session_sql, serialize_observation)
-from gochu.paths import find_root
-from gochu.status import build_status
+from gochujang.paths import find_root
+from gochujang.status import build_status
 
 
 class DbTests(unittest.TestCase):
@@ -969,7 +969,7 @@ class FindRootTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "config").mkdir()
-            (root / "config" / "gochu.toml").write_text("")
+            (root / "config" / "gochujang.toml").write_text("")
             child = root / "a" / "b"
             child.mkdir(parents=True)
             self.assertEqual(find_root(child), root.resolve())

@@ -8,11 +8,11 @@ from types import SimpleNamespace
 import _bootstrap  # noqa: F401
 from helpers import make_paths
 
-from gochu import util
-from gochu.config import load as load_config
-from gochu.db import Store
-from gochu.tools import SessionTools, _lab_rel, tool_schemas
-from gochu.worlds import WorldRegistry, SyntheticWorld
+from gochujang import util
+from gochujang.config import load as load_config
+from gochujang.db import Store
+from gochujang.tools import SessionTools, _lab_rel, tool_schemas
+from gochujang.worlds import WorldRegistry, SyntheticWorld
 
 
 class PathPolicyTests(unittest.TestCase):
@@ -58,7 +58,7 @@ class PathPolicyTests(unittest.TestCase):
         self.assertIn("error", result)
         self.assertIn("not valid JSON", result["error"])
 
-    @unittest.skipUnless(__import__("gochu.sandbox", fromlist=["available"]).available(),
+    @unittest.skipUnless(__import__("gochujang.sandbox", fromlist=["available"]).available(),
                          "bubblewrap is not installed")
     def test_write_chunks_then_run_by_path(self):
         cfg = load_config(self.paths)

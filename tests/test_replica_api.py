@@ -18,18 +18,18 @@ from pathlib import Path
 import _bootstrap  # noqa: F401
 from helpers import REPO, make_paths
 
-from gochu import util
-from gochu.api.config import load_settings
-from gochu.artifact_curation import CurationStore
-from gochu.artifact_store import ArtifactStore
-from gochu.api.server import create_server
-from gochu.config import load as load_config
-from gochu.db import SCHEMA_VERSION, Store
-from gochu.paths import Paths
-from gochu.sync.config import load_publish_settings
-from gochu.sync.manifest import build_manifest
-from gochu.sync.publisher import Publisher
-from gochu.sync.snapshot import build_snapshot
+from gochujang import util
+from gochujang.api.config import load_settings
+from gochujang.artifact_curation import CurationStore
+from gochujang.artifact_store import ArtifactStore
+from gochujang.api.server import create_server
+from gochujang.config import load as load_config
+from gochujang.db import SCHEMA_VERSION, Store
+from gochujang.paths import Paths
+from gochujang.sync.config import load_publish_settings
+from gochujang.sync.manifest import build_manifest
+from gochujang.sync.publisher import Publisher
+from gochujang.sync.snapshot import build_snapshot
 from fake_ingest import TOKEN, FakeIngest
 
 ARTIFACT_BYTES = b'{"mae": 0.01}\n'
@@ -178,8 +178,8 @@ class ReplicaApiTests(unittest.TestCase):
             status, health = _json(base, "/health")
             self.assertEqual(status, 200)
             self.assertEqual(health["mode"], "replica")
-            self.assertEqual(health["gochu"]["reachability"], "unknown")
-            self.assertFalse(health["gochu"]["session"]["current"])
+            self.assertEqual(health["gochujang"]["reachability"], "unknown")
+            self.assertFalse(health["gochujang"]["session"]["current"])
             sync = health["sync"]
             self.assertEqual(sync["mode"], "replica")
             self.assertTrue(sync["available"])
@@ -279,7 +279,7 @@ class ReplicaApiTests(unittest.TestCase):
 
     def test_artifact_resolved_by_hash_not_recorded_path(self) -> None:
         snapshot = (self.root / "generations" / self.outcome.generation_id
-                    / "snapshot" / "gochu.db")
+                    / "snapshot" / "gochujang.db")
         # Test-only mutation of an activated generation: the recorded path must
         # be metadata and must never drive filesystem access.
         conn = sqlite3.connect(snapshot)
@@ -301,7 +301,7 @@ class ReplicaApiTests(unittest.TestCase):
 
     def test_invalid_hash_is_forbidden(self) -> None:
         snapshot = (self.root / "generations" / self.outcome.generation_id
-                    / "snapshot" / "gochu.db")
+                    / "snapshot" / "gochujang.db")
         conn = sqlite3.connect(snapshot)
         try:
             conn.execute("UPDATE artifacts SET hash=? WHERE id=?",
@@ -345,12 +345,12 @@ class ReplicaApiTests(unittest.TestCase):
             with _serve(self._settings()) as base:
                 status, health = _json(base, "/health")
                 self.assertEqual(status, 200)
-                self.assertEqual(health["gochu"]["state"], "unknown")
-                self.assertEqual(health["gochu"]["last_reported_state"],
+                self.assertEqual(health["gochujang"]["state"], "unknown")
+                self.assertEqual(health["gochujang"]["last_reported_state"],
                                  "finished")
-                self.assertEqual(health["gochu"]["last_reported_at"], old)
+                self.assertEqual(health["gochujang"]["last_reported_at"], old)
                 self.assertTrue(health["sync"]["stale"])
-                self.assertFalse(health["gochu"]["session"]["current"])
+                self.assertFalse(health["gochujang"]["session"]["current"])
         finally:
             current_path.write_bytes(current_backup)
             status_path.write_bytes(status_backup)
@@ -363,8 +363,8 @@ class ReplicaApiTests(unittest.TestCase):
             with _serve(settings) as base:
                 status, health = _json(base, "/health")
                 self.assertEqual(status, 503)
-                self.assertEqual(health["gochu"]["state"], "unknown")
-                self.assertEqual(health["gochu"]["reachability"], "unknown")
+                self.assertEqual(health["gochujang"]["state"], "unknown")
+                self.assertEqual(health["gochujang"]["reachability"], "unknown")
                 self.assertFalse(health["sync"]["available"])
                 status, body = _json(base, "/sessions")
                 self.assertEqual(status, 503)
@@ -384,13 +384,13 @@ class ReplicaApiTests(unittest.TestCase):
         after = {path: path.stat().st_mtime_ns
                  for path in generation.rglob("*") if path.is_file()}
         self.assertEqual(before, after)
-        self.assertFalse(Path(str(generation / "snapshot" / "gochu.db")
+        self.assertFalse(Path(str(generation / "snapshot" / "gochujang.db")
                               + "-wal").exists())
-        self.assertFalse(Path(str(generation / "snapshot" / "gochu.db")
+        self.assertFalse(Path(str(generation / "snapshot" / "gochujang.db")
                               + "-shm").exists())
 
     def test_check_cli_in_both_modes(self) -> None:
-        launcher = REPO / "bin" / "gochu-api"
+        launcher = REPO / "bin" / "gochujang-api"
         live = subprocess.run(
             [str(launcher), "--root", str(self.paths.root), "--check"],
             capture_output=True, text=True, timeout=60)
@@ -552,7 +552,7 @@ class ReplicaOfflineArtifactTests(unittest.TestCase):
                 fake.stop()
 
 
-@unittest.skipUnless((REPO / "state" / "gochu.db").exists(),
+@unittest.skipUnless((REPO / "state" / "gochujang.db").exists(),
                      "canonical real database is not present")
 class RealDataReplicaTests(unittest.TestCase):
     def test_real_generation_serves_the_contract(self) -> None:

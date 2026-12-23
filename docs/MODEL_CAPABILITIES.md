@@ -3,7 +3,7 @@
 Generated: 2026-12-05T00:23:15+00:00
 
 This file records what the installed stack actually did, not what the model
-card claims. Re-run `gochu probe` after any binary/model/template change.
+card claims. Re-run `gochujang probe` after any binary/model/template change.
 
 ## Server
 

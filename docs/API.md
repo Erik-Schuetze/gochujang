@@ -1,6 +1,6 @@
-# Gochu Observatory API
+# Gochujang Observatory API
 
-Read-only HTTP JSON interface to the Gochu research harness.
+Read-only HTTP JSON interface to the Gochujang research harness.
 
 This document is the integration contract for the Observatory (a separate
 repository, deployed on the LAN k3s cluster). The API is implemented alongside
@@ -10,12 +10,12 @@ exports and registered artifacts. A live OpenAPI document is served at
 
 ## Scope and boundaries
 
-- **SQLite is the source of truth.** `state/gochu.db` is opened with
+- **SQLite is the source of truth.** `state/gochujang.db` is opened with
   `mode=ro`, `PRAGMA query_only=ON` and a 15 s busy timeout. Because Gochu uses
-  WAL, the API process must also be able to read `gochu.db-wal` and
-  `gochu.db-shm` (same user). It never copies the live database. The API never
+  WAL, the API process must also be able to read `gochujang.db-wal` and
+  `gochujang.db-shm` (same user). It never copies the live database. The API never
   writes, migrates, adds tables, or opens a second writer.
-- **Independent lifecycle.** `bin/gochu-api` is a separate process from a
+- **Independent lifecycle.** `bin/gochujang-api` is a separate process from a
   research session. It stays available while Gochu is idle or stopped. It does
   not start, stop, pause, resume, or signal `llama-server`, and it never calls
   the model.
@@ -46,27 +46,27 @@ recorded foreign keys and cite lists.
 Loopback only, no token (default):
 
 ```sh
-./bin/gochu-api --check          # validate config + read the database
-./bin/gochu-api                  # http://127.0.0.1:8091/v1
+./bin/gochujang-api --check          # validate config + read the database
+./bin/gochujang-api                  # http://127.0.0.1:8091/v1
 ```
 
 Replica mode (read-only replicated generation, e.g. in k3s):
 
 ```sh
-./bin/gochu-api --mode replica --replica-root /data --check
-./bin/gochu-api --mode replica --replica-root /data --host 0.0.0.0 --port 8091
+./bin/gochujang-api --mode replica --replica-root /data --check
+./bin/gochujang-api --mode replica --replica-root /data --host 0.0.0.0 --port 8091
 ```
 
 LAN access with a token:
 
 ```sh
-./bin/gochu-api --init-token     # writes state/api.token (0600), prints it once
-./bin/gochu-api --host 0.0.0.0 --port 8091 \
+./bin/gochujang-api --init-token     # writes state/api.token (0600), prints it once
+./bin/gochujang-api --host 0.0.0.0 --port 8091 \
   --allow-network 192.0.2.0/24
 ```
 
 The API refuses to bind a non-loopback address without a token. The process
-must run as the Gochu user because `state/` is mode `0700` and contains the
+must run as the Gochujang user because `state/` is mode `0700` and contains the
 database and token.
 
 Client:
@@ -79,7 +79,7 @@ curl -H "X-API-Key: $TOKEN" http://127.0.0.1:8091/v1/current
 
 ## Configuration
 
-The `[api]` section of `config/gochu.toml` (defaults in `src/gochu/config.py`):
+The `[api]` section of `config/gochujang.toml` (defaults in `src/gochujang/config.py`):
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -97,18 +97,18 @@ The `[api]` section of `config/gochu.toml` (defaults in `src/gochu/config.py`):
 | `log_requests` | `true` | Per-request access log (path only, no query string). |
 | `artifact_roots` | `lab/artifacts, lab/experiments, lab/theories, lab/notes` | Deprecated. Registered artifact bytes are served from the protected content-addressed store; these roots no longer gate content. Kept for configuration compatibility. |
 
-Precedence: CLI flags > environment > `config/gochu.toml` > code defaults.
+Precedence: CLI flags > environment > `config/gochujang.toml` > code defaults.
 
 Environment variables (secrets stay out of the file):
 
-- `GOCHU_API_HOST`, `GOCHU_API_PORT`
-- `GOCHU_API_TOKEN` (preferred for systemd/containers)
-- `GOCHU_API_TOKEN_FILE`
-- `GOCHU_API_ALLOWED_NETWORKS` (comma-separated CIDRs)
-- `GOCHU_API_MODE` (`live` or `replica`)
-- `GOCHU_REPLICA_ROOT` (default `/data` in replica mode)
-- `GOCHU_SYNC_STALE_SECONDS` (default `1800`)
-- `GOCHU_API_STATUS_STALE_SECONDS` (default `900`)
+- `GOCHUJANG_API_HOST`, `GOCHUJANG_API_PORT`
+- `GOCHUJANG_API_TOKEN` (preferred for systemd/containers)
+- `GOCHUJANG_API_TOKEN_FILE`
+- `GOCHUJANG_API_ALLOWED_NETWORKS` (comma-separated CIDRs)
+- `GOCHUJANG_API_MODE` (`live` or `replica`)
+- `GOCHUJANG_REPLICA_ROOT` (default `/data` in replica mode)
+- `GOCHUJANG_SYNC_STALE_SECONDS` (default `1800`)
+- `GOCHUJANG_API_STATUS_STALE_SECONDS` (default `900`)
 
 Useful flags:
 
@@ -163,19 +163,19 @@ gracefully; the current request is allowed to finish.
 
 ### systemd (host service)
 
-`deploy/gochu-api.service` is a template. Copy it to
+`deploy/gochujang-api.service` is a template. Copy it to
 `/etc/systemd/system/`, replace the placeholders, then:
 
 ```sh
 sudo systemctl daemon-reload
-sudo systemctl enable --now gochu-api
-sudo systemctl status gochu-api
-journalctl -u gochu-api -f
+sudo systemctl enable --now gochujang-api
+sudo systemctl status gochujang-api
+journalctl -u gochujang-api -f
 ```
 
 For LAN access, change `ExecStart` to `--host 0.0.0.0 --port 8091`, provide the
 token through `EnvironmentFile=` (mode `0600`) or `state/api.token`, and set
-`api.allowed_networks`. The service runs as the Gochu user; do not run it as a
+`api.allowed_networks`. The service runs as the Gochujang user; do not run it as a
 different user unless that user can read `state/` (mode `0700`).
 
 ### k3s Observatory access
@@ -205,9 +205,9 @@ read-only root filesystem, `/data` mounted read-only, `/tmp` writable, and
 --mode replica --replica-root /data --host 0.0.0.0 --port 8091
 ```
 
-The read token must come from a Kubernetes `Secret` as `GOCHU_API_TOKEN`
+The read token must come from a Kubernetes `Secret` as `GOCHUJANG_API_TOKEN`
 (a non-loopback bind requires authentication). CI publishes
-`ghcr.io/erik-schuetze/gochu-api` for `linux/amd64` on `main` with a
+`ghcr.io/erik-schuetze/gochujang-api` for `linux/amd64` on `main` with a
 `sha-<short>` tag; the cluster pins the reported digest. Current build:
 `sha-6aec80d1e3db`, digest
 `sha256:5aa2bbbf10c78940acf29dcdede14292f9c1f8f9b3a4357379680c3e452df725`.
@@ -384,12 +384,20 @@ real         model_meta.kind == "llama" (and neither of the above)
 unknown      otherwise
 ```
 
-`gochu run --mock` now records `trigger=mock`. Older scripted sessions whose
+`gochujang run --mock` now records `trigger=mock`. Older scripted sessions whose
 `model_meta.kind` is `mock` are still classified as `mock`. Sessions run with
 `--mode synthetic` are calibration runs even when the backend is the real model.
-`gochu eval synthetic` is a standalone C1/C2 scoring check and creates no
+`gochujang eval synthetic` is a standalone C1/C2 scoring check and creates no
 _session_, so it does not appear as a calibration session. Use
 `?provenance=real` to exclude mock/calibration plumbing and targets.
+
+Sessions run with `--mode free` are ordinary real-provenance sessions when the
+local model backend is used; the harness records `mode="free"` and writes a
+harness-generated episode tagged `free-session` rather than a model checkpoint.
+They are visible through the same endpoints and filters (for example
+`/v1/sessions?mode=free`). No schema or wire change was introduced; free-mode
+rows are simply excluded from the workstation's open/wander continuity briefs
+and observation export.
 
 ## Endpoints
 
@@ -466,14 +474,14 @@ as fabricated data. No model server is polled.
   },
   "database": {
     "available": true,
-    "file": "gochu.db",
+    "file": "gochujang.db",
     "schema_version": 2,
     "api_known_schema_version": 2,
     "journal_mode": "wal",
     "db_bytes": 409600,
     "missing_required_tables": []
   },
-  "gochu": {
+  "gochujang": {
     "state": "token_budget",
     "session": {"id": "S-a298f648b0abef77", "status": "token_budget"},
     "pause_requested": false,
@@ -564,11 +572,11 @@ scope by default; pass `include_mock=true`, `include_synthetic=true` or
 The same API binary serves either mode. Defaults and all existing responses are
 unchanged in `live` mode:
 
-- **live** reads `state/gochu.db` (`mode=ro`, `query_only=ON`) and the local
+- **live** reads `state/gochujang.db` (`mode=ro`, `query_only=ON`) and the local
   status exports. This is the systemd service on the workstation.
 - **replica** reads `<replica_root>/current.json` once per request, pins that
   generation, and serves
-  `generations/<id>/snapshot/gochu.db` with
+  `generations/<id>/snapshot/gochujang.db` with
   `mode=ro&immutable=1` plus `PRAGMA query_only=ON`. The status export and
   artifacts come from the same pinned generation. It never writes the volume
   and needs no model, GPU or research daemon.
@@ -596,11 +604,11 @@ In replica mode, `/v1/health`, `/v1/status`, `/v1/current` and the standalone
 Honesty rules:
 
 - A replica never reports that Gochu is currently running. Health adds
-  `gochu.reachability: "unknown"`; the platform is not polled.
+  `gochujang.reachability: "unknown"`; the platform is not polled.
 - If the status export is older than `api.status_stale_seconds`, or if it
-  reports an active harness state, `gochu.state` is `"unknown"` and the last
-  recorded value is exposed as `gochu.last_reported_state` plus
-  `gochu.last_reported_at`.
+  reports an active harness state, `gochujang.state` is `"unknown"` and the last
+  recorded value is exposed as `gochujang.last_reported_state` plus
+  `gochujang.last_reported_at`.
 - `session.current` is `false` in replica mode. The observatory renders "last
   reported", not "running now".
 - `sync.stale` concerns replication age (`received_at` versus
@@ -1011,7 +1019,7 @@ Always:
   "api_version": "v1",
   "available": false,
   "implemented": false,
-  "reason": "Gochu M1 does not implement a harness-owned operational self-model. The API returns no fabricated summary.",
+  "reason": "Gochujang M1 does not implement a harness-owned operational self-model. The API returns no fabricated summary.",
   "expected_sources": []
 }
 ```
@@ -1027,7 +1035,7 @@ An Observatory should render "not yet measured", not a generated summary.
   `counts` uses research scope (default), `raw_counts` is all-inclusive, and
   `counts_scope` reports the flags. Both include v2 tables
   `observation_sources` and `question_events`.
-- `gochu`: latest session, token usage aggregated from model-step `usage`,
+- `gochujang`: latest session, token usage aggregated from model-step `usage`,
   model-call latency, all-time and latest-session tool-call counts, experiment
   run totals, evidence balance, budgets from the status export, and sessions by
   provenance/status.
@@ -1039,7 +1047,7 @@ Real excerpt:
 
 ```json
 {
-  "gochu": {
+  "gochujang": {
     "state": "token_budget",
     "sessions_by_provenance": {"real": 2},
     "sessions_by_status": {"budget_exhausted": 1, "token_budget": 1},
@@ -1099,7 +1107,7 @@ duration. Credentials are never logged.
 
 `GET /v1/capabilities` is authoritative. At M1:
 
-- No write/control/scheduler endpoints. Use `gochu pause|resume|stop` for
+- No write/control/scheduler endpoints. Use `gochujang pause|resume|stop` for
   operational control.
 - No self-model; no fabricated summary.
 - No independent evaluator; experiment criteria verdicts are harness-run.
@@ -1112,7 +1120,7 @@ duration. Credentials are never logged.
 ## Verification against real research data
 
 Verified on 2026-12-03 against the genuine local-model sessions in
-`state/gochu.db`:
+`state/gochujang.db`:
 
 | Session | Mode | Model | Status | Provenance | Observations |
 |---|---|---|---|---|---|

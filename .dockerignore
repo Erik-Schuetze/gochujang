@@ -7,7 +7,7 @@ tests
 reports
 deploy
 config
-bin/gochu
+bin/gochujang
 *.md
 docs/*
 !docs/openapi.json

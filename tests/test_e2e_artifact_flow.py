@@ -12,17 +12,17 @@ from pathlib import Path
 import _bootstrap  # noqa: F401
 from helpers import make_paths
 
-from gochu import util
-from gochu.api.config import load_settings
-from gochu.api.server import create_server
-from gochu.artifact_curation import curate_pending_artifacts
-from gochu.artifact_store import ArtifactStore
-from gochu.config import load as load_config
-from gochu.db import Store
-from gochu.sync.config import load_publish_settings
-from gochu.sync.publisher import Publisher
-from gochu.tools import SessionTools
-from gochu.worlds import WorldRegistry
+from gochujang import util
+from gochujang.api.config import load_settings
+from gochujang.api.server import create_server
+from gochujang.artifact_curation import curate_pending_artifacts
+from gochujang.artifact_store import ArtifactStore
+from gochujang.config import load as load_config
+from gochujang.db import Store
+from gochujang.sync.config import load_publish_settings
+from gochujang.sync.publisher import Publisher
+from gochujang.tools import SessionTools
+from gochujang.worlds import WorldRegistry
 from fake_ingest import TOKEN, FakeIngest
 
 
@@ -47,8 +47,8 @@ class FakeCurator:
         return type("Result", (), {"content": body})()
 
 
-@unittest.skipUnless((Path(__file__).resolve().parents[1] / "bin" / "gochu").exists(),
-                     "gochu launcher is not present")
+@unittest.skipUnless((Path(__file__).resolve().parents[1] / "bin" / "gochujang").exists(),
+                     "gochujang launcher is not present")
 class EndToEndArtifactFlowTests(unittest.TestCase):
     def test_model_file_to_offline_browser_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

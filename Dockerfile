@@ -1,4 +1,4 @@
-# Portable read-only Gochu Observatory API.
+# Portable read-only Gochujang Observatory API.
 #
 # The same code serves live canonical data or a replicated generation.  This
 # image is built for replica mode in the cluster: non-root, stdlib only,
@@ -7,19 +7,19 @@ FROM python:3.14-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    GOCHU_ROOT=/app
+    GOCHUJANG_ROOT=/app
 
-RUN groupadd --gid 10001 gochu \
-    && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /app gochu
+RUN groupadd --gid 10001 gochujang \
+    && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /app gochujang
 
 WORKDIR /app
 COPY src/ /app/src/
 COPY docs/openapi.json /app/docs/openapi.json
-COPY bin/gochu-api /app/bin/gochu-api
-RUN chmod 0755 /app/bin/gochu-api
+COPY bin/gochujang-api /app/bin/gochujang-api
+RUN chmod 0755 /app/bin/gochujang-api
 
-USER gochu
+USER gochujang
 EXPOSE 8091
 
-ENTRYPOINT ["/app/bin/gochu-api"]
+ENTRYPOINT ["/app/bin/gochujang-api"]
 CMD ["--mode", "replica", "--replica-root", "/data", "--host", "0.0.0.0", "--port", "8091"]

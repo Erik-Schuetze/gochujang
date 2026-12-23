@@ -1,4 +1,0 @@
-#!/bin/sh
-# Isolated launcher: -I ignores PYTHONPATH and the user site; we add only src/.
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
-exec python3 -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); sys.argv[0]="gochu"; from gochu.cli import main; raise SystemExit(main())' "$ROOT/src" "$@"
