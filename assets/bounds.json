@@ -1,0 +1,170 @@
+{
+  "_WEB_INTS": {
+    "max_redirects": [
+      0,
+      20
+    ],
+    "max_raw_bytes": [
+      1024,
+      67108864
+    ],
+    "max_text_bytes": [
+      256,
+      1048576
+    ],
+    "search_results": [
+      1,
+      50
+    ],
+    "safesearch": [
+      0,
+      2
+    ],
+    "max_query_chars": [
+      1,
+      4000
+    ],
+    "cache_ttl_s": [
+      0,
+      86400
+    ],
+    "cache_max_bytes": [
+      0,
+      1073741824
+    ],
+    "max_downloads_per_session": [
+      0,
+      10000
+    ],
+    "max_download_bytes_per_session": [
+      0,
+      2147483648
+    ]
+  },
+  "_WEB_FLOATS": {
+    "timeout_s": [
+      1.0,
+      300.0
+    ],
+    "per_domain_min_interval_s": [
+      0.0,
+      60.0
+    ]
+  },
+  "_BUDGET_INTS": {
+    "session_wall_soft_s": [
+      0,
+      604800
+    ],
+    "session_wall_hard_s": [
+      1,
+      604800
+    ],
+    "model_calls_soft": [
+      0,
+      100000
+    ],
+    "model_calls_hard": [
+      1,
+      100000
+    ],
+    "steps_soft": [
+      0,
+      1000000
+    ],
+    "steps_hard": [
+      1,
+      1000000
+    ],
+    "tool_calls_soft": [
+      0,
+      1000000
+    ],
+    "tool_calls_hard": [
+      1,
+      1000000
+    ],
+    "experiments_soft": [
+      0,
+      10000
+    ],
+    "experiments_hard": [
+      0,
+      10000
+    ],
+    "completion_tokens_soft": [
+      0,
+      100000000
+    ],
+    "completion_tokens_hard": [
+      1,
+      100000000
+    ],
+    "finalization_tokens": [
+      256,
+      100000000
+    ],
+    "prompt_tokens_soft": [
+      0,
+      100000000
+    ],
+    "prompt_tokens_hard": [
+      0,
+      100000000
+    ],
+    "text_only_turns_hard": [
+      1,
+      100
+    ],
+    "text_only_retry_tokens": [
+      64,
+      1000000
+    ],
+    "daily_sessions": [
+      0,
+      100000
+    ],
+    "daily_tokens": [
+      0,
+      10000000000
+    ]
+  },
+  "_SESSION_INTS": {
+    "context_budget_tokens": [
+      256,
+      10000000
+    ],
+    "tool_output_bytes": [
+      1024,
+      100000000
+    ],
+    "max_model_turns": [
+      1,
+      100000
+    ]
+  },
+  "_CURATION_INTS": {
+    "max_artifacts_per_run": [
+      1,
+      32
+    ],
+    "max_titles_per_run": [
+      1,
+      32
+    ],
+    "max_tokens": [
+      64,
+      1024
+    ],
+    "title_max_tokens": [
+      32,
+      256
+    ]
+  },
+  "_CURATION_FLOATS": {
+    "timeout_s": [
+      5.0,
+      300.0
+    ]
+  }
+}

@@ -1,5 +1,2 @@
 #!/bin/sh
-# Isolated launcher for the snapshot publisher.  It shares the Gochujang package
-# but is a separate process from the research loop and from the read-only API.
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
-exec python3 -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); sys.argv[0]="gochujang-publish"; from gochujang.sync.cli import main; raise SystemExit(main())' "$ROOT/src" "$@"
+exec "$(dirname -- "$0")/gochujang" publish "$@"

@@ -1,0 +1,135 @@
+[
+  [
+    {
+      "name": "world_list",
+      "arguments": {}
+    },
+    {
+      "name": "world_observe",
+      "arguments": {
+        "world": "synthetic",
+        "action": "probe",
+        "params": {
+          "x": 0.6,
+          "y": -0.2
+        }
+      }
+    },
+    {
+      "name": "world_observe",
+      "arguments": {
+        "world": "synthetic",
+        "action": "probe",
+        "params": {
+          "x": -0.4,
+          "y": 0.5
+        }
+      }
+    }
+  ],
+  [
+    {
+      "name": "research_question",
+      "arguments": {
+        "text": "How does the synthetic response depend on the probe coordinates?",
+        "kind": "exploratory",
+        "estimated_cost": 1.0
+      }
+    }
+  ],
+  [
+    {
+      "name": "research_theory",
+      "arguments": {
+        "question_id": "$question",
+        "statement": "The synthetic response is approximately linear in (x,y), with a moderate positive coefficient on y1.",
+        "mechanism": "A hidden affine map plus centered noise.",
+        "confidence": 0.4,
+        "predictions": [
+          {
+            "target": {
+              "kind": "observation",
+              "world": "synthetic",
+              "action": "probe",
+              "params": {
+                "x": 0.1,
+                "y": 0.1
+              },
+              "feature": "y1"
+            },
+            "expected": {
+              "kind": "numeric",
+              "value": 0.0
+            },
+            "tolerance": 1.0
+          }
+        ]
+      }
+    }
+  ],
+  [
+    {
+      "name": "world_observe",
+      "arguments": {
+        "world": "synthetic",
+        "action": "probe",
+        "params": {
+          "x": 0.1,
+          "y": 0.1
+        }
+      }
+    }
+  ],
+  [
+    {
+      "name": "experiment_propose",
+      "arguments": {
+        "title": "Deterministic plumbing check",
+        "mode": "exploratory",
+        "question_id": "$question",
+        "protocol": "Compute a bounded numeric summary and write result.json.",
+        "criteria": [
+          {
+            "name": "has_values",
+            "metric": "n",
+            "op": ">=",
+            "value": 3
+          }
+        ],
+        "code": "\nimport json\npoints = [(-0.8, -0.8), (0.8, 0.8), (-0.8, 0.8), (0.8, -0.8), (0.0, 0.0)]\nvalues = [round(x * 1.1 - y * 0.6, 4) for x, y in points]\nspread = max(values) - min(values)\nresult = {\"mae\": 0.0, \"n\": len(points), \"spread\": round(spread, 4),\n          \"values\": values}\nwith open(\"result.json\", \"w\") as fh:\n    json.dump(result, fh)\nwith open(\"summary.json\", \"w\") as fh:\n    json.dump({\"note\": \"deterministic plumbing check; not a substantive finding\",\n               \"result\": result}, fh, indent=2)\nprint(json.dumps(result))\n"
+      }
+    }
+  ],
+  [
+    {
+      "name": "experiment_run",
+      "arguments": {
+        "experiment_id": "$experiment"
+      }
+    }
+  ],
+  [
+    {
+      "name": "checkpoint",
+      "arguments": {
+        "title": "Mock loop: synthetic probe and plumbing check",
+        "summary": "Observed the synthetic world, recorded an exploratory question, pre-registered and resolved one prediction, and ran a frozen deterministic experiment. This run tests the harness, not curiosity.",
+        "outcome": "plumbing-validated",
+        "tags": [
+          "mock",
+          "harness-test"
+        ],
+        "next_steps": "Inspect the experiment result and decide whether the linear hypothesis deserves a real fit.",
+        "artifact_ids": []
+      }
+    }
+  ],
+  [
+    {
+      "name": "finish",
+      "arguments": {
+        "reason": "mock session complete"
+      }
+    }
+  ]
+]

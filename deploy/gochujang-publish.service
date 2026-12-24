@@ -21,10 +21,8 @@ User=REPLACE_USER
 Group=REPLACE_GROUP
 WorkingDirectory=/home/REPLACE_USER/workspace/gochujang
 Environment=GOCHUJANG_ROOT=/home/REPLACE_USER/workspace/gochujang
-Environment=PYTHONDONTWRITEBYTECODE=1
-Environment=PYTHONUNBUFFERED=1
 #EnvironmentFile=/home/REPLACE_USER/.config/gochujang/publish.env
-ExecStart=/home/REPLACE_USER/workspace/gochujang/bin/gochujang-publish --trigger timer
+ExecStart=/home/REPLACE_USER/workspace/gochujang/build/gochujang publish --trigger timer
 TimeoutStartSec=300
 Nice=10
 IOSchedulingClass=best-effort

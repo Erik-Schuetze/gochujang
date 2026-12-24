@@ -67,7 +67,7 @@ token, and is the intended remote path for the k3s Observatory.
 **The observatory must not:**
 
 - write the database, add tables, or open a second writer;
-- modify `src/gochujang/`, `config/`, `governance/`, `eval/`, `state/`, or the
+- modify the Go sources, `assets/`, `config/`, `governance/`, `eval/`, `state/`, or the
   harness-owned fields of `lab/`;
 - start, stop, or signal `llama-server`;
 - create a scheduler, daemon, or anything that changes research behavior;

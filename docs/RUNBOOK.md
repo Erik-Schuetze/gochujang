@@ -1,5 +1,41 @@
 # Runbook
 
+## Build and verify the Go executable
+
+Use Linux with Go 1.26 or later. Rebuild after a checkout or configuration
+asset change. The systemd units under `deploy/` call the compiled executable
+directly. The launchers in `bin/` run the build for you.
+
+```sh
+go build -mod=readonly -o build/gochujang .
+(
+  export GOCHUJANG_ROOT="$(mktemp -d)"
+  export GOCHUJANG_PUBLISH_DISABLE_TRIGGER=1
+  build/gochujang init
+  build/gochujang eval synthetic
+  build/gochujang run --mock
+  build/gochujang api --check
+  build/gochujang publish --dry-run
+)
+```
+
+This creates an isolated project with embedded defaults. The mock session
+uses a fixed experiment fixture. It does not exercise a live model or prove
+that the sandbox works on your host. Before a live session, install the
+configured llama-server and model, Bubblewrap, util-linux (prlimit), and
+the systemd user services used for resource limits. The guest tools still
+use Python 3 and a shell inside Bubblewrap. Run `doctor` and `probe` on the
+target workstation. The API and publisher need no Python installation.
+
+For an existing installation, stop writers and retain a consistent backup
+of `state/`, `lab/` and local configuration before switching implementations.
+Keep the publisher identity and sequence. Test against a copy with automatic
+publication disabled first. The harness uses the existing SQLite schema and
+upgrades earlier records on initialization. Historical run reports and
+measurements in this repository describe the original workstation.
+
+## Operator commands
+
 ```sh
 ./bin/gochujang init
 ./bin/gochujang doctor --json
@@ -282,10 +318,11 @@ The service runs every ~5 minutes with a randomized delay; a lock prevents
 concurrent publishers. Publication failure never delays or invalidates research
 and makes no network call on the research hot path.
 
-Tests (stdlib only):
+Run the test suite with Go and a C compiler for the race detector.
 
 ```sh
-PYTHONPATH=src python3 -I -m unittest discover -s tests -v
+go vet ./...
+go test -race ./...
 ```
 
 Notes:
@@ -298,7 +335,7 @@ Notes:
 
 ## Sandbox containment guarantees
 
-Every command executed through `sandbox.run` (Python, shell, and frozen
+Every command executed through the sandbox in `workspace.go` (Python, shell, and frozen
 experiments) is constrained. There are two possible containment modes, and
 every result states which one applied in `RunResult.aggregate_containment`
 (also in `as_dict()`, the doctor canary output, and any persisted result):
@@ -334,7 +371,7 @@ process count. If the RLIMITs cannot be installed the run fails with
 ### Aggregate containment is mandatory when configured
 
 `[sandbox] require_cgroup = true` (default `false`) fails closed: if cgroup
-delegation is not available, `sandbox.run` raises `SandboxError` and **no
+delegation is not available, the sandbox in `workspace.go` raises `SandboxError` and **no
 command runs**. With the default `false`, the run proceeds in `per_process`
 mode and the weaker bounds above are recorded honestly. `systemd-run` must be
 able to reach the user bus (`DBUS_SESSION_BUS_ADDRESS` / `XDG_RUNTIME_DIR`).
