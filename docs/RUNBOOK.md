@@ -109,7 +109,11 @@ mv state/gochu.db-shm state/gochujang.db-shm 2>/dev/null || true
 
 New commands are `./bin/gochujang`, `./bin/gochujang-api` and
 `./bin/gochujang-publish`; the overnight runner is
-`./scripts/gochujang-overnight.sh` and reads `GOCHUJANG_NIGHT_*`. Existing
+`./bin/gochujang overnight` and reads `GOCHUJANG_NIGHT_*`. The original
+`./scripts/gochujang-overnight.sh` path forwards to this command. Run
+`./bin/gochujang overnight help` for limits and controls. Stop any previous
+Bash runner before switching versions so the Go worker can verify its own PID.
+ Existing
 `state/publish/` state should be preserved if you keep publishing the same
 source sequence. Rebuild the Gochujang API/publisher and the Observatory images
 before the cluster cutover; the wire key is now `gochujang`, the sync header is

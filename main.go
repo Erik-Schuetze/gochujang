@@ -19,7 +19,7 @@ const usage = `Usage: gochujang [--root DIR] COMMAND [OPTIONS]
   run [--mock] [--once | --batch N | --loop] [--mode open|free|wander|synthetic]
   status  watch  trail  journal  recover  memory QUERY  research TABLE
   artifacts [list|show ID|verify|curate]  titles  free-report  free-pilot
-  api  publish
+  api  publish  overnight
 
 Run a command with --help for its options.`
 
@@ -137,6 +137,8 @@ func command(ctx context.Context, args []string) int {
 		a.setup()
 		defer a.close()
 		return a.run(ctx, o)
+	case "overnight":
+		return a.overnight(ctx, args)
 	case "free-pilot":
 		return a.pilot(ctx, args)
 	case "free-report":

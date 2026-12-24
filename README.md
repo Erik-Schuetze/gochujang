@@ -13,7 +13,7 @@ repository.
 
 ## Build on Linux
 
-The trusted harness, Observatory API, publisher and pilot runner share one Go
+The trusted harness, Observatory API, publisher, pilot runner and overnight runner share one Go
 executable. Use Go 1.26 or later. The SQLite driver is pure Go and includes FTS5.
 
 ```sh
@@ -52,7 +52,7 @@ checks for repeated surveys and offers to help an absent user.
 | `bin/gochujang` | build and launch the CLI |
 | `bin/gochujang-api` | independent read-only Observatory API launcher |
 | `bin/gochujang-publish` | snapshot publisher launcher |
-| `main.go`, `session.go`, `model.go` | CLI, session loop and llama-server |
+| `main.go`, `session.go`, `model.go`, `overnight.go` | CLI, session loop, llama-server and overnight control |
 | `research.go`, `worlds.go`, `study.go`, `workspace.go` | tools, environments and sandbox |
 | `store.go`, `status.go`, `calibration.go` | SQLite record, exports and synthetic evaluation |
 | `api.go`, `resources.go` | read-only Observatory HTTP API (live or replica) |
