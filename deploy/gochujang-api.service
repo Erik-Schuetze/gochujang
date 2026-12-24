@@ -27,7 +27,7 @@ WorkingDirectory=/home/REPLACE_USER/workspace/gochujang
 Environment=GOCHUJANG_ROOT=/home/REPLACE_USER/workspace/gochujang
 # Prefer a 0600 environment file over Environment= for secrets:
 #EnvironmentFile=/home/REPLACE_USER/.config/gochujang-api.env
-ExecStart=/home/REPLACE_USER/workspace/gochujang/build/gochujang api --host 127.0.0.1 --port 8091
+ExecStart=/home/REPLACE_USER/workspace/gochujang/bin/gochujang-api --host 127.0.0.1 --port 8091
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=true

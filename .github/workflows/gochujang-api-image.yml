@@ -15,11 +15,12 @@ on:
       - "Dockerfile"
       - ".dockerignore"
       - ".github/workflows/gochujang-api-image.yml"
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   test:
@@ -32,7 +33,7 @@ jobs:
       - run: go mod verify
       - run: go vet ./...
       - run: go test -race ./...
-      - run: go build -mod=readonly -o build/gochujang .
+      - run: CGO_ENABLED=0 go build -trimpath -mod=readonly -o build/gochujang .
       - name: Smoke test all three entry points
         run: |
           export GOCHUJANG_ROOT="$(mktemp -d)"
@@ -41,8 +42,20 @@ jobs:
           build/gochujang run --mock
           build/gochujang api --check
           build/gochujang publish --dry-run
+          ./bin/gochujang overnight status
+          ./bin/gochujang-api --check
+          ./bin/gochujang-publish --status
+      - run: tar -C build -czf "$PWD/gochujang-linux-amd64.tar.gz" gochujang
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gochujang-linux-amd64
+          path: gochujang-linux-amd64.tar.gz
 
   build:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: write
     needs: test
     runs-on: ubuntu-latest
     steps:

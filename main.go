@@ -162,7 +162,11 @@ func command(ctx context.Context, args []string) int {
 		seed := f.Int("seed", 20261203, "calibration seed")
 		check(f.Parse(args))
 		require(f.Arg(0) == "synthetic", "expected eval synthetic")
-		printJSON(calibration(*seed))
+		result := calibration(*seed)
+		printJSON(result)
+		if !yes(result["c1_heldout_improvement"]) || !yes(result["c2_beats_shuffled_control"]) {
+			return 1
+		}
 		return 0
 	case "promote":
 		fmt.Fprintln(os.Stderr, "Strategy promotion is unavailable before M3")
@@ -202,7 +206,18 @@ func command(ctx context.Context, args []string) int {
 		}
 	case "doctor":
 		report := a.doctor(!*noNet, !*noSandbox)
-		printJSON(report)
+		if *jsonOut {
+			printJSON(report)
+		} else {
+			fmt.Println("gochujang doctor —", map[bool]string{true: "OK", false: "FAILED"}[yes(report["ok"])])
+			for _, c := range report["checks"].([]Object) {
+				mark := "ok"
+				if !yes(c["ok"]) {
+					mark = map[bool]string{true: "FAIL", false: "warn"}[yes(c["required"])]
+				}
+				fmt.Printf("  [%-4s] %s: %v\n", mark, c["name"], c["detail"])
+			}
+		}
 		if !yes(report["ok"]) {
 			return 1
 		}
@@ -211,45 +226,53 @@ func command(ctx context.Context, args []string) int {
 		if name == "stop" {
 			flag = "STOP"
 		}
-		atomic(a.state(flag), []byte(now()))
+		atomic(a.state(flag), []byte(now()+"\n"))
 		if name == "stop" {
 			defer lock(a.state("locks/server.lock"))()
-			a.stopServer(*force)
+			printJSON(Object{"stop_flag": "set", "server": a.stopServer(*force)})
+		} else {
+			fmt.Println("paused (takes effect between steps; remove with `gochujang resume`)")
 		}
-		fmt.Println(flag)
 	case "resume":
 		for _, flag := range []string{"PAUSE", "STOP"} {
 			if exists(a.state(flag)) {
 				check(os.Remove(a.state(flag)))
 			}
 		}
-		fmt.Println("Resumed")
+		fmt.Println("resumed")
 	case "probe", "serve":
 		started := a.startServer(ctx, *attach)
 		if name == "serve" {
-			printJSON(Object{"started": started, "url": a.endpoint()})
+			rec := a.serverRecord()
+			if *attach || yes(a.section("server")["attach"]) {
+				printJSON(rec)
+			} else {
+				result := Object{"started": started, "meta": rec}
+				if !started {
+					result["reason"] = "already running"
+				}
+				printJSON(result)
+			}
 			return 0
 		}
 		if started && !*keep {
 			defer a.stopServer(false)
 		}
 		result := a.probe(ctx)
-		printJSON(result)
-		for _, test := range result["tests"].(map[string]Object) {
-			if !yes(test["ok"]) {
-				return 2
-			}
-		}
+		tests := result["tests"].(map[string]Object)
+		called := func(label, key string) bool { calls, _ := tests[label][key].([]Object); return len(calls) > 0 }
+		printJSON(Object{"ok": true, "native_tool_calls": called("native_tool", "tool_calls"), "forced_tool_calls": called("forced_tool", "tool_calls"), "xml_fallback": called("xml_fallback", "fallback_parsed"), "docs": "docs/MODEL_CAPABILITIES.md", "state": "state/probe.json"})
 	case "status", "watch":
 		for {
-			if *file {
+			if *file && exists(a.state("status.json")) {
 				fmt.Println(string(safeRead(a.state("status.json"), 4<<20)))
 			} else {
-				doc := view{a.store, false, false}.status(nil, a.stopped())
+				doc := view{a.store, false, false}.status(nil, "idle")
+				doc["model"] = a.modelStatus()
 				if *jsonOut {
 					printJSON(doc)
 				} else {
-					fmt.Printf("%s  %s  %s\n", doc["state"], str(obj(doc["session"])["id"]), encode(doc["counts"]))
+					fmt.Print(statusMarkdown(doc))
 				}
 			}
 			if name != "watch" {
@@ -272,7 +295,7 @@ func command(ctx context.Context, args []string) int {
 		}
 		printJSON(a.all("SELECT * FROM "+table+" ORDER BY rowid DESC LIMIT ?", *limit))
 	case "journal":
-		if *file {
+		if *file && exists(a.state("status.json")) {
 			fmt.Print(string(safeRead(a.state("journal.md"), 16<<20)))
 		} else {
 			fmt.Print(a.journal(*sessionID, false))
@@ -287,9 +310,6 @@ func command(ctx context.Context, args []string) int {
 		a.recoverCheckpoint(*sessionID)
 	case "titles", "artifacts":
 		if name == "titles" || position[0] == "curate" {
-			if a.startServer(ctx, *attach) {
-				defer a.stopServer(false)
-			}
 			printJSON(a.curate(ctx, name == "titles", *limit))
 		} else {
 			return a.artifacts(first(position[0], "list"), position[1], *status, *limit, *cap, *recoverFiles)
@@ -385,10 +405,22 @@ func (a *app) run(ctx context.Context, o options) int {
 			if i == 1 {
 				return 2
 			}
+			fmt.Fprintln(os.Stderr, "run: stop or pause flag present; no further sessions")
 			break
 		}
 		if !o.mock {
-			started = a.startServer(ctx, o.attach) || started
+			attached := o.attach || yes(a.section("server")["attach"])
+			if i == 1 || !a.healthy() {
+				require(i == 1 || !attached, "attached model server is no longer healthy")
+				started = a.startServer(ctx, attached) || started
+			} else if !attached {
+				require(a.owned(a.serverRecord()), "model server identity changed")
+			}
+		}
+		if o.loop {
+			fmt.Fprintln(os.Stderr, "run: session", i)
+		} else if o.batch > 1 {
+			fmt.Fprintf(os.Stderr, "run: session %d/%d\n", i, o.batch)
 		}
 		o.index = i
 		result := a.runOne(ctx, o)

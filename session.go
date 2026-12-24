@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type options struct {
@@ -62,6 +63,7 @@ type session struct {
 	sid, lab, reason, ending                                                             string
 	checkpoint, finished, blocked                                                        bool
 	written, entries, experiments, steps, turns, toolCalls, completion, prompt, textOnly int
+	lastTool                                                                             Object
 	stepID                                                                               int64
 	schemas                                                                              []Object
 	allowed                                                                              map[string]Object
@@ -77,6 +79,7 @@ func (s *session) continuity() string {
 	return scopeSQL("notes", false, s.opt.mode == "synthetic") + " AND (session_id IS NULL OR session_id NOT IN (SELECT id FROM sessions WHERE mode='free'))"
 }
 func (s *session) tools() {
+	s.schemas = nil
 	s.allowed = map[string]Object{}
 	const local = "fs_read fs_write fs_list python_run shell_run finish"
 	const memory = "remember list_memories edit_memory forget_memory wonder"
@@ -102,7 +105,7 @@ func (s *session) tools() {
 				case "fs_list":
 					delete(obj(params["properties"]), "include_mock")
 				case "list_memories":
-					obj(params["properties"])["kind"] = Object{"type": "string", "enum": []string{"notes", "questions"}}
+					obj(params["properties"])["kind"] = Object{"type": "string", "enum": []string{"notes", "questions"}, "description": "Defaults to notes."}
 					f["description"] = "Read saved notes, or questions saved with wonder."
 				case "finish":
 					f["description"] = "End the session."
@@ -114,6 +117,12 @@ func (s *session) tools() {
 		}
 		s.schemas = append(s.schemas, obj(schema))
 		s.allowed[name] = params
+	}
+	if s.opt.mode == "free" {
+		// Tool order is part of the template and its recorded SHA-256.
+		order := stringsOf(asset("free-tools"))
+		rank := func(sch Object) int { return slices.Index(order, str(obj(sch["function"])["name"])) }
+		slices.SortStableFunc(s.schemas, func(a, b Object) int { return rank(a) - rank(b) })
 	}
 }
 func (s *session) dispatch(name string, a Object) (out Object) {
@@ -309,7 +318,8 @@ func (s *session) loop(system string, record Object) (state, problem string) {
 	}
 	msgs := s.messages(system, maxTurns)
 	free := s.opt.mode == "free"
-	force, nudged := false, false
+	force, nudged, finalize := false, false, false
+	repairs := 0
 	maxTools, maxSteps := integer(b["tool_calls_hard"]), integer(b["steps_hard"])
 	for s.turns < maxTurns && s.toolCalls < maxTools && s.steps < maxSteps {
 		if stop := s.checkStop(); stop != "" {
@@ -326,11 +336,11 @@ func (s *session) loop(system string, record Object) (state, problem string) {
 		}
 		schemas := s.schemas
 		reserve := integer(b["finalization_tokens"])
-		final := !free && !s.opt.mock && (s.turns+1 == maxTurns || remaining <= reserve || s.toolCalls >= maxTools-1 || s.steps+3 >= maxSteps)
+		final := !free && !s.opt.mock && (finalize || s.turns+1 == maxTurns || remaining <= reserve || s.toolCalls >= maxTools-1 || s.steps+3 >= maxSteps)
 		if final {
 			schemas = nil
 			for _, schema := range s.schemas {
-				if contains(str(obj(schema["function"])["name"]), "finish checkpoint") {
+				if obj(schema["function"])["name"] == map[bool]string{true: "finish", false: "checkpoint"}[s.checkpoint] {
 					schemas = append(schemas, schema)
 				}
 			}
@@ -359,7 +369,10 @@ func (s *session) loop(system string, record Object) (state, problem string) {
 		}
 		s.export("thinking")
 		start := time.Now()
-		pending := s.pending()
+		var pending any
+		if s.pending() {
+			pending = s.job.handle
+		}
 		var r response
 		err := attempt(func() {
 			if s.opt.mock {
@@ -368,10 +381,24 @@ func (s *session) loop(system string, record Object) (state, problem string) {
 				r = s.chat(s.ctx, msgs, schemas, str(s.section("server")["reasoning_effort"]), limit, !force, force)
 			}
 		})
-		if stop := s.checkStop(); stop != "" {
-			return stop, ""
+		// A pause during the final reply takes effect at the next action
+		// boundary. Preserve the completed turn, even when it ends a session.
+		if s.ctx.Err() != nil {
+			return s.checkStop(), ""
 		}
 		if err != nil {
+			s.step("model", "chat_error", "failed", Object{"error": clip(err.Error(), 3000), "repair_attempt": repairs + 1})
+			s.feed("model error: " + clip(err.Error(), 160))
+			if repairs < 2 && repairable(err.Error()) {
+				repairs++
+				key := "REPAIR_PROMPT"
+				if free {
+					key = "FREE_REPAIR"
+				}
+				msgs = append(msgs, Object{"role": "user", "content": obj(asset("prompts"))[key]})
+				s.export("repairing")
+				continue
+			}
 			return "model_error", err.Error()
 		}
 		latency := time.Since(start).Seconds()
@@ -389,20 +416,14 @@ func (s *session) loop(system string, record Object) (state, problem string) {
 		for _, tc := range r.calls {
 			names = append(names, tc.Name)
 		}
-		if s.job != nil {
-			if pending {
-				add(s.jobs, "turns_pending", 1)
-				if s.pending() {
-					add(s.jobs, "pending_after_turn", 1)
-					add(s.jobs, "decisions_pending", 1)
-				} else {
-					add(s.jobs, "ready_during_turn", 1)
-				}
-			} else {
-				add(s.jobs, "ready_before_turn", 1)
-			}
+		detail := Object{"backend_finish_reason": r.finish, "turn": s.turns, "tool_calls": names, "content": clip(r.content, 8000), "reasoning_excerpt": clip(r.reasoning, 2000), "usage": r.usage, "latency": round(latency, 1000), "request_max_tokens": limit, "content_chars": utf8.RuneCountInString(r.content), "reasoning_chars": utf8.RuneCountInString(r.reasoning)}
+		if free {
+			detail["response_kind"] = kind
 		}
-		s.step("model", "chat", "completed", Object{"backend_finish_reason": r.finish, "response_kind": kind, "turn": s.turns, "tool_calls": names, "content": clip(r.content, 8000), "reasoning_excerpt": clip(r.reasoning, 2000), "usage": r.usage, "latency": latency, "request_max_tokens": limit, "job_pending_at_start": pending, "job_pending_at_return": s.pending(), "content_chars": len(r.content), "reasoning_chars": len(r.reasoning)})
+		if s.jobs != nil {
+			s.observeJob(detail, pending)
+		}
+		s.step("model", "chat", "completed", detail)
 		switch kind {
 		case "truncated":
 			s.ending = kind
@@ -423,6 +444,10 @@ func (s *session) loop(system string, record Object) (state, problem string) {
 			}
 			s.textOnly++
 			if s.textOnly >= integer(b["text_only_turns_hard"]) {
+				if !final && !s.checkpoint && s.turns < maxTurns && !s.opt.mock {
+					finalize = true
+					continue
+				}
 				return "text_only", ""
 			}
 			force = true
@@ -439,12 +464,16 @@ func (s *session) loop(system string, record Object) (state, problem string) {
 				break
 			}
 			s.toolCalls++
-			if s.pending() && s.job.turn < s.turns && !strings.HasPrefix(tc.Name, "job_") && tc.Name != "finish" {
+			if pending != nil && s.pending() && pending == s.job.handle && s.allowed[tc.Name] != nil && !strings.HasPrefix(tc.Name, "job_") && tc.Name != "finish" {
 				add(s.jobs, "other_calls", 1)
 			}
 			args := obj(decode(tc.Args))
 			var result Object
-			if final && !contains(tc.Name, "checkpoint finish") {
+			if args == nil {
+				result = Object{"error": obj(asset("prompts"))[map[bool]string{true: "FREE_REPAIR", false: "REPAIR_PROMPT"}[free]]}
+			} else if final && tc.Name == "finish" && !s.checkpoint {
+				result = Object{"error": "record the checkpoint before finish"}
+			} else if final && !contains(tc.Name, "checkpoint finish") {
 				result = Object{"error": "only checkpoint or finish allowed"}
 			} else {
 				result = s.dispatch(tc.Name, args)
@@ -464,7 +493,10 @@ func (s *session) loop(system string, record Object) (state, problem string) {
 					s.track(name, result)
 				}
 			}
-			msgs = append(msgs, Object{"role": "tool", "tool_call_id": tc.ID, "name": tc.Name, "content": clip(data, integer(limits["tool_output_bytes"]))})
+			s.lastTool = Object{"name": tc.Name, "ok": !failed}
+			s.feed(fmt.Sprintf("step %d %s %s", s.steps, tc.Name, map[bool]string{true: "ERROR", false: "ok"}[failed]))
+			s.export("acting")
+			msgs = append(msgs, Object{"role": "tool", "tool_call_id": tc.ID, "content": clip(data, 12000)})
 			if failed && s.opt.mock {
 				return "failed", data
 			}
@@ -509,7 +541,7 @@ func (a *app) runOne(ctx context.Context, o options) Object {
 	a.exec("UPDATE sessions SET status='interrupted',ended_at=? WHERE status='running'", now())
 	s.tools()
 	system := s.system()
-	meta := Object{"kind": "llama", "model": a.section("server")["alias"]}
+	meta := plus(fields(a.section("server"), "host port"), Object{"kind": "llama", "model": a.section("server")["alias"], "stream": true})
 	trigger := "cli"
 	if o.mock {
 		trigger = "mock"
@@ -518,12 +550,18 @@ func (a *app) runOne(ctx context.Context, o options) Object {
 	desc := Object{"kind": map[string]string{"free": "free_bare", "open": "restored_brief", "wander": "wander_fresh", "synthetic": "synthetic_calibration"}[o.mode], "synthetic_visible": s.synthetic(), "host_diagnostics_visible": o.mode != "free" && yes(s.section("local")["diagnostics_in_open"]), "observation_export": contains(o.mode, "open synthetic"), "retrieval_tools": o.mode != "free", "prior_agenda": contains(o.mode, "open synthetic")}
 	record := Object{"version": 1, "actions": Object{}, "tool_errors": 0, "model_seconds": 0, "completion_estimated": false}
 	if o.mode == "free" {
-		maps.Copy(desc, Object{"framing": o.framing, "header": o.header, "tool_profile": o.profile, "initial_prompt": false, "opening": "automatic", "opening_sha256": hash([]byte(s.opening())), "schema_sha256": digest(s.schemas), "effort": a.section("server")["reasoning_effort"], "window_id": o.window, "window_index": o.index, "scaffold": o.habitat == "" && a.section("workspace")["scaffold"] != false, "history": o.history, "background": o.background, "habitat": o.habitat})
+		maps.Copy(desc, Object{"framing": o.framing, "header": o.header, "tool_profile": o.profile, "initial_prompt": false, "opening": map[bool]string{true: "previous", false: "unattended"}[o.opening != ""], "opening_sha256": hash([]byte(s.opening())), "schema_sha256": digest(s.schemas), "effort": a.section("server")["reasoning_effort"], "window_id": o.window, "window_index": o.index, "scaffold": o.habitat == "" && a.section("workspace")["scaffold"] != false, "history": o.history, "background": o.background, "habitat": o.habitat})
 		s.prepare(desc, record)
 	}
 	config := Object{"mode": o.mode, "context": desc, "budgets": b}
-	a.record("sessions", "S", "", Object{"id": s.sid, "started_at": now(), "mode": o.mode, "trigger": trigger, "config_json": encode(config), "model_meta_json": encode(meta), "budget_json": encode(b), "server_json": encode(meta), "pid": os.Getpid(), "git_commit": revision(), "config_sha256": digest(a.config), "prompt_sha256": hash([]byte(system)), "overrides_json": encode(a.overrides)})
+	server := plus(meta, nil)
+	if rec := a.serverRecord(); len(rec) > 0 {
+		server["record"] = rec
+	}
+	a.record("sessions", "S", "", Object{"id": s.sid, "started_at": now(), "mode": o.mode, "trigger": trigger, "config_json": encode(config), "model_meta_json": encode(meta), "budget_json": encode(b), "server_json": encode(public(server)), "pid": os.Getpid(), "git_commit": revision(), "config_sha256": digest(a.config), "prompt_sha256": hash([]byte(system)), "overrides_json": encode(a.overrides)})
 	started := time.Now()
+	s.export("restoring")
+	s.feed("session started mode=" + o.mode + " trigger=" + trigger)
 	state, problem := "failed", ""
 	defer s.closeJob()
 	if err := attempt(func() { state, problem = s.loop(system, record) }); err != nil {
@@ -555,10 +593,6 @@ func (a *app) runOne(ctx context.Context, o options) Object {
 		tx.exec("UPDATE sessions SET ended_at=?,status=?,summary=?,config_json=? WHERE id=?", now(), state, summary, encode(config), s.sid)
 	})
 	s.export(state)
-	a.journal(s.sid, true)
-	path := a.state("feed.md")
-	var old []byte
-	_ = attempt(func() { old = safeRead(path, 8<<20) })
-	atomic(path, append(old, []byte("- "+now()+" "+s.sid+" "+summary+"\n")...))
+	s.feed("ended: " + summary)
 	return Object{"session_id": s.sid, "state": state, "model_calls": s.turns, "tool_calls": s.toolCalls, "completion_tokens": s.completion, "prompt_tokens": s.prompt, "wall_time": round(time.Since(started).Seconds(), 100), "counts": a.counts(s.sid, true, true), "text_only_turns": s.textOnly, "finish_reason": s.reason, "web": Object{"downloads": s.net.downloads, "bytes": s.net.bytes}, "error": problem}
 }

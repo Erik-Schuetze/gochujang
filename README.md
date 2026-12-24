@@ -21,11 +21,12 @@ go mod verify
 go build -mod=readonly -o build/gochujang .
 ```
 
-The commands in `bin/` build that executable with Go's build cache and set
-the checkout as the default project root. For a service, build first and
-use `build/gochujang` directly. Pass `--root DIR` or set `GOCHUJANG_ROOT`
-to select a different project. See the [runbook](docs/RUNBOOK.md) for
-workstation dependencies and an isolated smoke test.
+The `bin/` launchers prefer `GOCHUJANG_BINARY` and then a current
+`build/gochujang`. In a source checkout they compile once per revision
+and source change into the user's cache. The checkout can be read-only.
+For a machine without Go, install the matching Linux amd64 executable from
+the PR’s test workflow as described in the [runbook](docs/RUNBOOK.md).
+Use `--root DIR` or `GOCHUJANG_ROOT` for a separate, writable data directory.
 
 ## Free mode on a personal workstation
 
@@ -35,8 +36,14 @@ context omits the activity menu, clock and budget cues. The sandbox,
 policy and persistent workspace stay in effect.
 
 ```sh
-./bin/gochujang run --loop --mode free --free-context minimal
+./bin/gochujang run --loop --mode free --habitat shelf --history --free-tools generic --background live --social shared
 ```
+
+This alternates two seats with separate shelf workspaces and a shared
+board. Live jobs use a systemd user scope. The model server, sandbox and
+network services use your existing configuration. Pause from another
+terminal with `./bin/gochujang pause`. Run `./bin/gochujang resume` to
+clear the flag before restarting.
 
 [Research, recommended setup and experiments](docs/FREE_MODE_RESEARCH.md)
 covers the incident reports, environmental cues, voluntary memory, session

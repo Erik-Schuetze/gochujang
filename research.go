@@ -355,7 +355,7 @@ func (s *session) experiment(name string, a Object) Object {
 		save(filepath.Join(work, "summary.json"), Object{"result": metrics, "note": "deterministic plumbing check; not a substantive finding"})
 		result = Object{"exit_code": 0, "stdout": encode(metrics), "stderr": "", "wall_time": 0}
 	} else {
-		result = s.sandbox(s.ctx, work, []string{str(s.section("sandbox")["python"]), "-I", "-B", "/" + entry}, number(a["timeout_s"]), false, before, maxB, maxF)
+		result = s.sandbox(s.ctx, work, []string{str(s.section("sandbox")["python"]), "-I", "-B", "/" + entry}, timeoutFor(a, 120), false, before, maxB, maxF)
 	}
 	n, count, changed := delta(before, inspect(work))
 	s.charge(n, count)

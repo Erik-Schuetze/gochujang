@@ -2,7 +2,57 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 export GOCHUJANG_ROOT="${GOCHUJANG_ROOT:-$root}"
-# Services use the installed binary directly. In a checkout, Go's build cache
-# keeps subsequent invocations current after an edit or a branch switch.
-go build -C "$root" -o build/gochujang .
-exec "$root/build/gochujang" "$@"
+
+# Installed services and read-only checkouts never need a compiler.
+if [ -n "${GOCHUJANG_BINARY:-}" ]; then
+    exec "$GOCHUJANG_BINARY" "$@"
+fi
+# Earlier launchers left a build/gochujang in the checkout. Never let
+# that copy mask changes after pulling an updated branch.
+installed="$root/build/gochujang"
+current_build() (
+    cd "$root"
+    for input in bin/gochujang ./*.go go.mod go.sum assets/* docs/openapi.json config/PROHIBITED.md config/prompts/*; do
+        if [ "$input" -nt "$installed" ]; then
+            exit 1
+        fi
+    done
+    exit 0
+)
+if [ -x "$installed" ] && current_build; then
+    exec "$installed" "$@"
+fi
+
+# Source-only checkouts build once per revision and input set. Keep the
+# checkout read-only and never share an executable between users.
+umask 077
+cache="${XDG_CACHE_HOME:-${HOME:?}/.cache}/gochujang"
+mkdir -p "$cache"
+export GIT_OPTIONAL_LOCKS=0
+revision=$(git -C "$root" rev-parse --verify HEAD 2>/dev/null || :)
+stamp=false
+if [ -n "$revision" ]; then
+    stamp=auto
+fi
+key=$(
+    cd "$root"
+    {
+        printf '%s\n' "$revision"
+        uname -m
+        sha256sum bin/gochujang ./*.go go.mod go.sum assets/* docs/openapi.json config/PROHIBITED.md config/prompts/*
+    } | sha256sum
+)
+exe="$cache/${key%% *}"
+if [ ! -x "$exe" ]; then
+    if ! command -v go >/dev/null 2>&1; then
+        echo 'gochujang needs a prebuilt build/gochujang, GOCHUJANG_BINARY, or Go 1.26+ for the first build.' >&2
+        exit 127
+    fi
+    tmp=$(mktemp -d "$cache/.build.XXXXXXXX")
+    trap 'rm -f "$tmp/gochujang"; rmdir "$tmp"' EXIT
+    CGO_ENABLED=0 go build -C "$root" -buildvcs="$stamp" -mod=readonly -trimpath -o "$tmp/gochujang" .
+    mv -f "$tmp/gochujang" "$exe"
+    rmdir "$tmp"
+    trap - EXIT
+fi
+exec "$exe" "$@"

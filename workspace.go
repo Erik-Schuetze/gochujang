@@ -83,8 +83,14 @@ func writeLab(root *os.Root, rel string, data []byte) {
 	check(f.Close())
 	check(root.Rename(temp, rel))
 }
+func (s *session) writeBudget() int {
+	if v := s.section("session")["written_bytes_hard"]; v != nil {
+		return max(0, integer(v))
+	}
+	return 32 << 20
+}
 func (s *session) charge(n, entries int) {
-	require(n >= 0 && entries >= 0 && s.written+n <= 32<<20 && s.entries+entries <= integer(s.section("session")["max_files_hard"]), "workspace write budget exhausted")
+	require(n >= 0 && entries >= 0 && s.written+n <= s.writeBudget() && s.entries+entries <= integer(s.section("session")["max_files_hard"]), "workspace write budget exhausted")
 	s.written += n
 	s.entries += entries
 }
@@ -182,24 +188,25 @@ func (s *session) filesystem(name string, args Object) Object {
 		entries := must(d.ReadDir(-1))
 		slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
 		hidden := s.hidden(args)
-		for _, e := range entries {
+		for _, e := range entries[:min(len(entries), 200)] {
 			p := filepath.Join(rel, e.Name())
 			if contains(top(p), reserved) || hidden[p] || e.Type()&os.ModeSymlink != 0 {
 				continue
 			}
 			info := must(e.Info())
-			kind := "file"
-			if e.IsDir() {
-				kind = "dir"
-			} else if !info.Mode().IsRegular() {
+			var size any
+			if info.Mode().IsRegular() {
+				size = info.Size()
+			} else if !e.IsDir() {
 				continue
 			}
-			items = append(items, Object{"name": e.Name(), "path": "/" + p, "type": kind, "is_dir": e.IsDir(), "size": info.Size()})
-			if len(items) == 500 {
-				break
-			}
+			items = append(items, Object{"name": e.Name(), "dir": e.IsDir(), "size": size})
 		}
-		return Object{"path": path, "entries": items, "truncated": len(items) == 500}
+		result := Object{"path": path, "entries": items}
+		if s.opt.mode != "free" || (s.opt.framing != "minimal" && s.opt.profile == "generic") {
+			result["include_mock"] = yes(args["include_mock"])
+		}
+		return result
 	case "fs_read":
 		limit := 100000
 		if args["max_bytes"] != nil {
@@ -217,7 +224,8 @@ func (s *session) filesystem(name string, args Object) Object {
 		require(len(data) <= 5<<20, "file exceeds 5 MiB")
 		s.charge(n+max(0, newCount-1)*4096, newCount)
 		writeLab(root, rel, data)
-		result := Object{"path": path, "bytes": n, "total_bytes": len(data), "append": yes(args["append"]), "artifact_id": nil}
+		result := Object{"path": path, "bytes": n, "total_bytes": len(data), "append": yes(args["append"]), "artifact_id": nil, "artifact_auto_registered": contains(top(rel), durable),
+			"session_written_bytes": s.written, "session_written_bytes_budget": s.writeBudget(), "session_written_files": s.entries, "session_written_files_budget": integer(s.section("session")["max_files_hard"])}
 		if contains(top(rel), durable) {
 			result["artifact_id"] = s.register(s.lab, rel, rel, name, nil)["artifact_id"]
 		}
@@ -299,32 +307,42 @@ func (a *app) sandbox(ctx context.Context, lab string, argv []string, timeout fl
 			cmdline = append(cmdline, "--ro-bind", must(filepath.EvalSymlinks(p)), p)
 		}
 	}
-	cmdline = append(cmdline, strings.Fields("--tmpfs /etc --proc /proc --dev /dev --tmpfs /tmp --tmpfs /home --tmpfs /run --tmpfs /root --setenv PATH /usr/bin:/bin --setenv HOME /tmp --setenv TMPDIR /tmp --setenv MPLCONFIGDIR /tmp/mpl --setenv PYTHONHASHSEED 0 --chdir /")...)
-	for _, p := range strings.Fields("/etc/ld.so.cache /etc/fonts /etc/localtime /etc/nsswitch.conf /etc/ssl/certs") {
+	cmdline = append(cmdline, strings.Fields("--tmpfs /etc --proc /proc --dev /dev --tmpfs /tmp --tmpfs /home --tmpfs /run --tmpfs /root --setenv PATH /usr/bin:/bin --setenv HOME /tmp --setenv TMPDIR /tmp --setenv XDG_CACHE_HOME /tmp/cache --setenv MPLCONFIGDIR /tmp/mpl --setenv PYTHONHASHSEED 0 --chdir /")...)
+	for _, p := range strings.Fields("/etc/ld.so.cache /etc/fonts /etc/localtime /etc/nsswitch.conf /etc/hosts /etc/ssl/certs") {
 		if exists(p) {
 			cmdline = append(cmdline, "--ro-bind", p, p)
 		}
 	}
-	mem := integer(cfg["memory_mib"]) << 20
-	tasks := integer(cfg["tasks"])
-	secondsLimit := min(number(cfg["wall_hard_s"]), number(cfg["wall_s"]))
-	if timeout > 0 {
-		secondsLimit = min(timeout, secondsLimit)
+	limits := effectiveLimits(cfg, timeout)
+	secondsLimit := number(limits["wall_s"])
+	for _, k := range strings.Fields("OPENBLAS_NUM_THREADS OMP_NUM_THREADS MKL_NUM_THREADS NUMEXPR_NUM_THREADS") {
+		cmdline = append(cmdline, "--setenv", k, fmt.Sprintf("%.0f", max(1, number(limits["cpus"]))))
 	}
-	cmdline = append(cmdline, "/usr/bin/prlimit", "--fsize="+str(integer(cfg["fsize_mib"])<<20), "--as="+str(mem), "--nproc="+str(tasks), "--core=0", "--cpu="+str(int(secondsLimit)+1), "--")
-	cmdline = append(cmdline, argv...)
+	cmdline = append(cmdline, limitedArgv(limits, argv)...)
+	if before == nil {
+		before = inspect(lab)
+	}
 	outputCap := min(10<<20, integer(cfg["output_bytes"]))
 	if readonly {
 		outputCap = min(outputCap, 8192)
 	}
-	if readonly || yes(cfg["require_cgroup"]) {
-		cmdline = append([]string{must(exec.LookPath("systemd-run")), "--user", "--scope", "--quiet", "--collect", "-p", "MemoryMax=" + str(mem), "-p", "MemorySwapMax=0", "-p", "TasksMax=" + str(tasks), "-p", fmt.Sprintf("CPUQuota=%d%%", integer(cfg["cpus"])*100)}, cmdline...)
+	unit, containment := "", "per_process"
+	if scopeAvailable() {
+		unit = id("gochujang")
+		containment = "cgroup"
+		cmdline = scopeArgs(unit, limits, cmdline)
+		defer scopeControl(unit, "reset-failed")
+	} else {
+		require(!readonly && !yes(cfg["require_cgroup"]), "sandbox requires a working systemd user scope")
 	}
 	ctx, cancel := context.WithTimeout(ctx, seconds(secondsLimit))
 	defer cancel()
 	cmd := exec.CommandContext(ctx, cmdline[0], cmdline[1:]...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.Cancel = func() error {
+		scopeControl(unit, "kill", "--signal=KILL", "--kill-whom=all")
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	cmd.WaitDelay = time.Second
 	out, errout := &limitedOutput{cap: outputCap}, &limitedOutput{cap: outputCap}
 	cmd.Stdout = out
@@ -333,9 +351,22 @@ func (a *app) sandbox(ctx context.Context, lab string, argv []string, timeout fl
 	check(cmd.Start())
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	ticker := time.NewTicker(150 * time.Millisecond)
+	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	exceeded := false
+	var auditFailure any
+	audit := func() {
+		if exceeded {
+			return
+		}
+		var n, k int
+		if err := attempt(func() { n, k, _ = delta(before, inspect(lab)) }); err != nil {
+			auditFailure = "workspace accounting failed"
+			exceeded = true
+		} else {
+			exceeded = n > maxBytes || k > maxFiles
+		}
+	}
 	for {
 		select {
 		case err := <-done:
@@ -343,21 +374,36 @@ func (a *app) sandbox(ctx context.Context, lab string, argv []string, timeout fl
 			if err != nil && !errors.As(err, &exit) {
 				check(err)
 			}
-			require(!exceeded, "sandbox write limit exceeded")
-			return Object{"exit_code": cmd.ProcessState.ExitCode(), "stdout": string(out.buf), "stderr": strings.ReplaceAll(string(errout.buf), lab, "/"), "timed_out": errors.Is(ctx.Err(), context.DeadlineExceeded), "wall_time": time.Since(start).Seconds(), "truncated": out.truncated || errout.truncated}
+			audit()
+			timeout := errors.Is(ctx.Err(), context.DeadlineExceeded)
+			code := cmd.ProcessState.ExitCode()
+			if wait, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && wait.Signaled() {
+				code = -int(wait.Signal())
+			}
+			text := strings.ReplaceAll(string(errout.buf), lab, "/")
+			hit := limitHit(code, timeout, exceeded, scopeControl(unit, "show", "--property=Result", "--value"), text+"\n"+string(out.buf))
+			var scope any
+			if unit != "" {
+				scope = unit
+			}
+			result := Object{"exit_code": code, "stdout": string(out.buf), "stderr": text, "timed_out": timeout, "wall_time": round(time.Since(start).Seconds(), 1000), "truncated": out.truncated || errout.truncated, "limits": limits, "limit_hit": hit, "aggregate_containment": containment, "cgroup_unit": scope, "audit_failure": auditFailure}
+			if exceeded {
+				result["error"] = "sandbox write limit exceeded"
+			}
+			if auditFailure != nil {
+				result["error"] = auditFailure
+			}
+			if code != 0 && (strings.HasPrefix(text, "prlimit:") || strings.HasPrefix(text, "bwrap:")) {
+				result["error"] = "sandbox setup failed"
+			}
+			return result
 		case <-ticker.C:
 			if a.stopped() != "" {
 				cancel()
 			}
-			if before != nil && !exceeded {
-				err := attempt(func() {
-					n, k, _ := delta(before, inspect(lab))
-					require(n <= maxBytes && k <= maxFiles, "excess writes")
-				})
-				if err != nil {
-					exceeded = true
-					cancel()
-				}
+			audit()
+			if exceeded {
+				cancel()
 			}
 		}
 	}
@@ -368,12 +414,16 @@ func (s *session) limits() (int, int) {
 	if cap := integer(cfg["max_files"]); cap > 0 {
 		n = min(n, cap)
 	}
-	return min(32<<20-s.written, integer(cfg["dir_mib"])<<20), n
+	remaining := s.writeBudget() - s.written
+	if cap := integer(cfg["dir_mib"]); cap > 0 {
+		remaining = min(remaining, cap<<20)
+	}
+	return remaining, n
 }
 func (s *session) execute(name string, args Object) Object {
 	require(!s.jobRunning() && !s.blocked, "workspace execution unavailable")
 	code, path := str(args["code"]), str(args["path"])
-	require((code == "") != (path == "") && len(code) <= 128<<10, "supply code or path")
+	require((code == "") != (path == "") && (path != "" || strings.TrimSpace(code) != "") && len(code) <= 128<<10, "supply code or path")
 	argv := []string{"/bin/sh"}
 	if name == "python_run" {
 		argv = []string{str(s.section("sandbox")["python"]), "-I", "-B"}
@@ -390,7 +440,10 @@ func (s *session) execute(name string, args Object) Object {
 	maxB, maxF := s.limits()
 	s.blocked = true
 	var r Object
-	err := attempt(func() { r = s.sandbox(s.ctx, s.lab, argv, number(args["timeout_s"]), false, before, maxB, maxF) })
+	err := attempt(func() { r = s.sandbox(s.ctx, s.lab, argv, timeoutFor(args, 120), false, before, maxB, maxF) })
+	if r["audit_failure"] != nil || r["limit_hit"] == "disk" {
+		return r
+	}
 	n, k, changed := delta(before, inspect(s.lab))
 	s.charge(n, k)
 	require(n <= maxB && k <= maxF, "sandbox quota exceeded")
@@ -403,7 +456,13 @@ func (s *session) execute(name string, args Object) Object {
 		}
 	}
 	r["artifacts"] = artifacts
-	r["path"] = path
+	if path != "" {
+		r["path"] = path
+	}
+	r["timeout_s"] = obj(r["limits"])["wall_s"]
+	r["session_written_bytes"] = s.written
+	r["stdout"] = truncate(str(r["stdout"]), 8000)
+	r["stderr"] = truncate(str(r["stderr"]), 3000)
 	r["written_bytes"] = n
 	r["new_files"] = k
 	return r

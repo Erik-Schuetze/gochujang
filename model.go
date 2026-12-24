@@ -59,11 +59,20 @@ func (r response) message() Object {
 	}
 	return m
 }
+func repairable(msg string) bool {
+	for _, part := range []string{"tool call arguments", "parse error", "invalid string", "malformed", "json"} {
+		if strings.Contains(strings.ToLower(msg), part) {
+			return true
+		}
+	}
+	return false
+}
 func parseStream(src io.Reader, tick func()) response {
 	r := response{}
 	scanner := bufio.NewScanner(io.LimitReader(src, 32<<20))
 	scanner.Buffer(nil, 4<<20)
 	partial := map[int]call{}
+	valid := false
 	for scanner.Scan() {
 		tick()
 		s := strings.TrimSpace(scanner.Text())
@@ -78,7 +87,13 @@ func parseStream(src io.Reader, tick func()) response {
 			break
 		}
 		doc := obj(decode(s))
-		require(doc != nil && doc["error"] == nil, "invalid model response")
+		if doc == nil {
+			continue
+		}
+		valid = true
+		if doc["error"] != nil {
+			require(false, "model stream error: %s", clip(str(doc["error"]), 1000))
+		}
 		if u := obj(doc["usage"]); u != nil {
 			r.usage = u
 		}
@@ -116,14 +131,17 @@ func parseStream(src io.Reader, tick func()) response {
 		}
 	}
 	check(scanner.Err())
-	for i := 0; i < len(partial); i++ {
+	require(valid, "malformed model JSON stream")
+	for i := 0; i < 128; i++ {
 		c, ok := partial[i]
-		require(ok && c.Name != "", "incomplete tool call")
-		c.ID = first(c.ID, id("call"))
+		if !ok || c.Name == "" {
+			continue
+		}
+		c.ID = first(c.ID, "native-"+str(i))
 		c.Args = first(c.Args, "{}")
 		r.calls = append(r.calls, c)
 	}
-	if len(r.calls) == 0 && r.finish == "stop" {
+	if len(r.calls) == 0 && contains(r.finish, "stop tool_calls") {
 		r.calls = textCalls(r.content)
 	}
 	return r
@@ -171,7 +189,10 @@ func (a *app) chat(ctx context.Context, msgs, schemas []Object, effort string, l
 	client := http.Client{CheckRedirect: noRedirect}
 	resp := must(client.Do(req))
 	defer resp.Body.Close()
-	require(resp.StatusCode == 200, "model HTTP %d", resp.StatusCode)
+	if resp.StatusCode != 200 {
+		detail, _ := io.ReadAll(io.LimitReader(resp.Body, 4000))
+		require(false, "model HTTP %d: %s", resp.StatusCode, strings.ToValidUTF8(string(detail), "�"))
+	}
 	return parseStream(resp.Body, func() { timer.Reset(stall) })
 }
 func (a *app) healthy() bool {
@@ -261,30 +282,121 @@ func procInfo(pid int) (int, []string) {
 	args, _ := os.ReadFile(p + "/cmdline")
 	return integer(fields[19]), strings.Split(strings.TrimRight(string(args), "\x00"), "\x00")
 }
+func (a *app) modelInfo(ctx context.Context, path string) any {
+	client := http.Client{Timeout: 2 * time.Second, CheckRedirect: noRedirect}
+	req := must(http.NewRequestWithContext(ctx, "GET", a.endpoint()+path, nil))
+	r := must(client.Do(req))
+	defer r.Body.Close()
+	require(r.StatusCode == 200, "model endpoint %s unavailable", path)
+	return decode(string(readLimit(r.Body, 1<<20)))
+}
+func fingerprint(path string) Object {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	return Object{"path": path, "size": info.Size(), "mtime_ns": info.ModTime().UnixNano(), "inode": info.Sys().(*syscall.Stat_t).Ino}
+}
+func (a *app) provenance(argv []string) Object {
+	cfg := a.section("server")
+	p := fields(cfg, "alias context n_cpu_moe load_mode lazy_mode speculative spec_draft_n_max reasoning_effort")
+	p["binary"] = argv[0]
+	p["binary_size"] = fingerprint(argv[0])["size"]
+	p["kv_cache"] = cfg["cache_type"]
+	p["argv_hash"] = digest(argv)
+	for _, key := range strings.Fields("model template draft_model mmproj") {
+		p[key] = fingerprint(expand(str(cfg[key])))
+	}
+	p["template_sha256"] = nil
+	if path := expand(str(cfg["template"])); path != "" {
+		p["template_sha256"] = fileHash(path)
+	}
+	n := max(1, len(list(cfg["model_size_bytes"])))
+	shards := []Object{}
+	for i := 1; i <= n; i++ {
+		path := strings.Replace(expand(str(cfg["model"])), fmt.Sprintf("-00001-of-%05d", n), fmt.Sprintf("-%05d-of-%05d", i, n), 1)
+		shards = append(shards, fingerprint(path))
+	}
+	p["model_shards"] = shards
+	return p
+}
+
+// Python and Go both record the launch argv. Compare the actual process,
+// its creation tick and its own session before allowing group signalling.
 func (a *app) owned(meta Object) bool {
 	pid := integer(meta["pid"])
-	if pid <= 1 || !yes(meta["owned"]) {
+	if pid <= 1 || !yes(meta["owned"]) || integer(meta["port"]) != integer(a.section("server")["port"]) {
 		return false
 	}
 	ticks, args := procInfo(pid)
-	return ticks != 0 && ticks == integer(meta["start_ticks"]) && len(args) > 0 && strings.Contains(filepath.Base(args[0]), "llama-server") && slices.Contains(args, str(a.section("server")["port"])) && digest(args) == digest(meta["argv"])
+	if ticks == 0 || ticks != integer(meta["start_ticks"]) || len(args) == 0 || !strings.Contains(filepath.Base(args[0]), "llama-server") {
+		return false
+	}
+	if group, err := unix.Getpgid(pid); err != nil || group != pid {
+		return false
+	}
+	if sid, err := unix.Getsid(pid); err != nil || sid != pid {
+		return false
+	}
+	port := slices.Index(args, "--port")
+	if port < 0 || port+1 >= len(args) || args[port+1] != str(meta["port"]) {
+		return false
+	}
+	expected := stringsOf(meta["argv"])
+	if len(expected) == 0 {
+		return obj(meta["provenance"])["argv_hash"] == digest(args)
+	}
+	// A PATH-resolved executable can have a different argv[0].
+	if !slices.Equal(args[1:], expected[1:]) {
+		return false
+	}
+	if args[0] == expected[0] {
+		return true
+	}
+	actual, e1 := os.Stat("/proc/" + str(pid) + "/exe")
+	recorded, e2 := os.Stat(expected[0])
+	return e1 == nil && e2 == nil && os.SameFile(actual, recorded)
 }
-func (a *app) stopServer(force bool) {
+func (a *app) stopServer(force bool) Object {
 	p := a.state("server/server.json")
 	meta := readObject(p)
+	if !yes(meta["owned"]) {
+		return Object{"stopped": false, "reason": map[bool]string{true: "attached server is not owned; refusing to stop", false: "no owned server recorded"}[len(meta) > 0]}
+	}
 	if !a.owned(meta) {
-		return
+		return Object{"stopped": false, "reason": "recorded process is gone or identity changed"}
 	}
-	fd := must(unix.PidfdOpen(integer(meta["pid"]), 0))
+	pid := integer(meta["pid"])
+	fd := must(unix.PidfdOpen(pid, 0))
 	defer unix.Close(fd)
-	require(a.owned(meta), "server identity changed")
-	check(unix.PidfdSendSignal(fd, syscall.SIGTERM, nil, 0))
 	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-	if must(unix.Poll(poll, 10000)) == 0 {
-		require(force, "owned server still running")
-		check(unix.PidfdSendSignal(fd, syscall.SIGKILL, nil, 0))
+	signalGroup := func(sig syscall.Signal) {
+		require(a.owned(meta) && must(unix.Poll(poll, 0)) == 0, "server identity changed")
+		check(unix.Kill(-pid, sig))
 	}
-	check(os.Remove(p))
+	signalGroup(syscall.SIGTERM)
+	wait := func(ms int) bool {
+		deadline := time.Now().Add(time.Duration(ms) * time.Millisecond)
+		for time.Now().Before(deadline) {
+			n, err := unix.Poll(poll, 200)
+			if err == syscall.EINTR {
+				continue
+			}
+			check(err)
+			if n != 0 {
+				return true
+			}
+		}
+		return false
+	}
+	if !wait(map[bool]int{true: 5000, false: 20000}[force]) {
+		signalGroup(syscall.SIGKILL)
+		require(wait(3000), "owned server still running")
+	}
+	if integer(a.serverRecord()["pid"]) == pid {
+		check(os.Remove(p))
+	}
+	return Object{"stopped": true, "pid": pid}
 }
 func (a *app) startServer(ctx context.Context, attach bool) bool {
 	defer lock(a.state("locks/server.lock"))()
@@ -292,11 +404,22 @@ func (a *app) startServer(ctx context.Context, attach bool) bool {
 	p := a.state("server/server.json")
 	if attach || yes(cfg["attach"]) {
 		require(a.healthy(), "attached model server unavailable")
+		// Keep existing ownership evidence intact when attaching to an owned process.
+		if !a.owned(a.serverRecord()) {
+			rec := plus(fields(cfg, "host port"), Object{"owned": false, "attached_at": now(), "provenance": fields(cfg, "alias context cache_type n_cpu_moe load_mode lazy_mode speculative spec_draft_n_max reasoning_effort")})
+			for key, path := range map[string]string{"props": "/props", "models": "/v1/models"} {
+				_ = attempt(func() { rec[key] = a.modelInfo(ctx, path) })
+			}
+			save(p, rec)
+		}
 		return false
 	}
 	if a.healthy() {
 		require(a.owned(readObject(p)), "port already in use, attach explicitly")
 		return false
+	}
+	if a.owned(a.serverRecord()) {
+		a.stopServer(true)
 	}
 	address := strings.TrimPrefix(a.endpoint(), "http://")
 	probe := must(net.Listen("tcp", address))
@@ -315,7 +438,14 @@ func (a *app) startServer(ctx context.Context, attach bool) bool {
 	ok := false
 	defer func() {
 		if !ok {
-			cmd.Process.Kill()
+			// Only signal the session we just launched while it is still alive.
+			if rec := a.serverRecord(); integer(rec["pid"]) == cmd.Process.Pid && a.owned(rec) {
+				_ = attempt(func() { a.stopServer(true) })
+			}
+			_ = cmd.Process.Kill()
+			if integer(a.serverRecord()["pid"]) == cmd.Process.Pid {
+				_ = os.Remove(p)
+			}
 		}
 	}()
 	done := make(chan error, 1)
@@ -323,7 +453,7 @@ func (a *app) startServer(ctx context.Context, attach bool) bool {
 	pid := cmd.Process.Pid
 	ticks, _ := procInfo(pid)
 	require(ticks > 0, "server process unavailable")
-	save(p, Object{"pid": pid, "owned": true, "start_ticks": ticks, "argv": argv, "started_at": now(), "port": cfg["port"]})
+	save(p, Object{"provenance": a.provenance(argv), "host": cfg["host"], "pid": pid, "owned": true, "start_ticks": ticks, "argv": argv, "started_at": now(), "port": cfg["port"]})
 	deadline := time.After(seconds(cfg["start_timeout_s"]))
 	for {
 		select {
@@ -335,6 +465,9 @@ func (a *app) startServer(ctx context.Context, attach bool) bool {
 			check(fmt.Errorf("server exited: %v", err))
 		case <-time.After(time.Second):
 			if a.healthy() && a.owned(readObject(p)) {
+				record := readObject(p)
+				record["health"] = a.modelInfo(ctx, "/health")
+				save(p, record)
 				ok = true
 				return true
 			}

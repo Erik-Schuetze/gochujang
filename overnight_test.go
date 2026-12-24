@@ -38,7 +38,7 @@ func TestOvernightControls(t *testing.T) {
 	release()
 	var calls syncatomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/health" {
+		if r.URL.Path == "/health" || r.URL.Path == "/props" || r.URL.Path == "/v1/models" {
 			fmt.Fprint(w, "{}")
 			return
 		}

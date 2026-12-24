@@ -215,7 +215,7 @@ func (s *session) track(name string, r Object) {
 	if name == "fs_list" {
 		entries, _ := r["entries"].([]Object)
 		for _, e := range entries {
-			k := hash([]byte(strings.TrimPrefix(str(e["path"]), "/")))
+			k := hash([]byte(filepath.Join(rel, str(e["name"]))))
 			if s.before[k] != "" {
 				s.listed[k] = true
 			}
@@ -273,7 +273,7 @@ func (s *session) finishStudy(record Object) {
 		old := obj(readObject(s.index)["versions"])
 		versions := Object{}
 		prior := Object{}
-		h := Object{"complete": true, "starting": len(s.before), "listed": len(s.listed), "created": 0, "changed": 0, "removed": 0, "encountered": 0, "revised": 0, "rerun": 0, "indirect": s.indirect}
+		h := Object{"complete": true, "starting": len(s.before), "listed": len(s.listed), "created": 0, "changed": 0, "removed": 0, "encountered": 0, "revised": 0, "rerun": 0, "inline": s.indirect}
 		for k, v := range s.before {
 			if version := list(old[k]); len(version) == 2 && version[0] == v {
 				prior[k] = version[1]
@@ -329,6 +329,31 @@ type background struct {
 	release      time.Time
 }
 
+// Count readiness only on the first successful turn after submission.
+func (s *session) observeJob(detail Object, pending any) {
+	detail["job_pending_at_start"] = pending
+	detail["job_pending_at_return"] = nil
+	if s.job == nil {
+		return
+	}
+	if pending != nil {
+		add(s.jobs, "turns_pending", 1)
+		if s.pending() {
+			detail["job_pending_at_return"] = pending
+			add(s.jobs, "decisions_pending", 1)
+		}
+	}
+	if s.turns == s.job.turn+1 {
+		switch {
+		case pending == nil:
+			add(s.jobs, "ready_before_turn", 1)
+		case detail["job_pending_at_return"] == nil:
+			add(s.jobs, "ready_during_turn", 1)
+		default:
+			add(s.jobs, "pending_after_turn", 1)
+		}
+	}
+}
 func (s *session) jobRunning() bool {
 	if s.job == nil {
 		return false
@@ -352,18 +377,22 @@ func (s *session) closeJob() {
 		}
 		s.job.cancel()
 		<-s.job.done
+		if s.job.turn == s.turns {
+			add(s.jobs, "no_later_turn", 1)
+		}
 		s.job = nil
 	}
 }
 func (s *session) jobTool(name string, a Object) Object {
 	if name == "job_start" {
 		code := str(a["code"])
-		require(len(code) > 0 && len(code) <= 16<<10 && s.job == nil && integer(s.jobs["started"]) < 2, "invalid job or job limit reached")
+		require(len(strings.TrimSpace(code)) > 0 && len(code) <= 16<<10 && s.job == nil && integer(s.jobs["started"]) < 2, "invalid job or job limit reached")
 		var input []byte
 		if a["input_path"] != nil {
 			input = readLab(s.lab, relative(str(a["input_path"])), 1<<20, false)
 		}
-		timeout := max(1., min(60., number(first(str(a["timeout_s"]), "60"))))
+		require(!s.blocked && s.checkStop() == "", "session ending or workspace unavailable")
+		timeout := min(60., timeoutFor(a, 60))
 		ctx, cancel := context.WithCancel(s.ctx)
 		add(s.jobs, "started", 1)
 		j := &background{handle: integer(s.jobs["started"]), turn: s.turns, cancel: cancel, done: make(chan struct{})}
@@ -377,7 +406,15 @@ func (s *session) jobTool(name string, a Object) Object {
 				if input != nil {
 					atomic(filepath.Join(root, "input"), input)
 				}
-				j.result = s.sandbox(ctx, root, []string{str(s.section("sandbox")["python"]), "-I", "-B", "/job.py"}, timeout, true, nil, 0, 0)
+				mounts(root)
+				before := inspect(root)
+				j.result = s.sandbox(ctx, root, []string{str(s.section("sandbox")["python"]), "-I", "-B", "/job.py"}, timeout, true, before, 0, 0)
+				for k, n := range map[string]int{"stdout": 7000, "stderr": 2000} {
+					if len(str(j.result[k])) > n {
+						j.result[k] = clip(str(j.result[k]), n)
+						j.result["truncated"] = true
+					}
+				}
 			})
 			if err != nil {
 				j.result = Object{"error": "isolated computation unavailable"}
@@ -397,6 +434,9 @@ func (s *session) jobTool(name string, a Object) Object {
 	if name == "job_cancel" {
 		j.cancel()
 		<-j.done
+		if s.job.turn == s.turns {
+			add(s.jobs, "no_later_turn", 1)
+		}
 		s.job = nil
 		add(s.jobs, "cancelled", 1)
 		result["state"] = "cancelled"
@@ -413,15 +453,18 @@ func (s *session) jobTool(name string, a Object) Object {
 		result["state"] = "pending"
 	} else if name == "job_collect" {
 		j.cancel()
+		if s.job.turn == s.turns {
+			add(s.jobs, "no_later_turn", 1)
+		}
 		s.job = nil
 		add(s.jobs, "collected", 1)
-		if j.result["error"] != nil || integer(j.result["exit_code"]) != 0 {
+		if j.result["error"] != nil || integer(j.result["exit_code"]) != 0 || yes(j.result["timed_out"]) {
 			add(s.jobs, "failed", 1)
 		}
 		result["state"] = "collected"
 		return plus(result, j.result)
 	}
-	if name != "job_start" {
+	if name == "job_status" || name == "job_collect" && result["state"] == "pending" {
 		add(s.jobs, "polls", 1)
 	}
 	return result

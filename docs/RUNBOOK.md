@@ -2,12 +2,32 @@
 
 ## Build and verify the Go executable
 
-Use Linux with Go 1.26 or later. Rebuild after a checkout or configuration
-asset change. The systemd units under `deploy/` call the compiled executable
-directly. The launchers in `bin/` run the build for you.
+For a source checkout, use Linux with Go 1.26 or later. The launchers
+in `bin/` cache a static executable under `$XDG_CACHE_HOME/gochujang`
+(default `~/.cache/gochujang`) when the installed build is missing or
+older than its inputs. The systemd units use these same launchers.
+
+For a service or a host without Go, preinstall the executable before
+making the checkout read-only. Download the `gochujang-linux-amd64`
+artifact for this revision from the test workflow and extract its ZIP.
+On Linux amd64, run the following from the repository root with the
+tar archive in the current directory.
 
 ```sh
-go build -mod=readonly -o build/gochujang .
+mkdir -p build
+tar -xzf gochujang-linux-amd64.tar.gz -C build --touch gochujang
+./bin/gochujang --version
+```
+
+An explicit `GOCHUJANG_BINARY=/absolute/path/to/gochujang` takes
+precedence. Update that executable when switching branches. Use a
+writable `GOCHUJANG_ROOT` for live research and a separate read-only
+API service account where appropriate.
+
+To build and test from source, run
+
+```sh
+CGO_ENABLED=0 go build -mod=readonly -trimpath -o build/gochujang .
 (
   export GOCHUJANG_ROOT="$(mktemp -d)"
   export GOCHUJANG_PUBLISH_DISABLE_TRIGGER=1
@@ -365,7 +385,7 @@ Limits come from `[sandbox]` in `config/gochujang.toml`:
 | `max_files` | new-file count detection only (below; `0` disables the static bound) | new-file count detection only (below) |
 | wall clock | `timeout_s`/`wall_s` kill | `timeout_s`/`wall_s` kill |
 
-The in-sandbox trampoline applies `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`,
+Inside Bubblewrap, `/usr/bin/prlimit` applies `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`,
 `RLIMIT_FSIZE` and disables core dumps before exec'ing the command, so every
 descendant inherits them. `RLIMIT_NPROC` is set *after* bubblewrap creates the
 user namespace; it is counted against that namespace rather than the host UID's

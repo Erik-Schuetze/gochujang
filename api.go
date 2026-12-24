@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"crypto/subtle"
+
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -116,6 +116,7 @@ func (h *api) serve(ctx context.Context) {
 		return
 	}
 	ln := must(net.Listen("tcp", net.JoinHostPort(h.host, str(h.port))))
+	h.port = ln.Addr().(*net.TCPAddr).Port
 	server := http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 32768}
 	fmt.Fprintln(os.Stderr, "Observatory listening on", ln.Addr())
 	done := make(chan struct{})
@@ -187,7 +188,7 @@ func (e apiErr) Error() string            { return e.msg }
 func reject(status int, code, msg string) { check(apiErr{status, code, msg}) }
 func bad(ok bool, msg string) {
 	if !ok {
-		reject(400, "bad_request", msg)
+		reject(400, "invalid_query", msg)
 	}
 }
 func found(ok bool) {
@@ -199,7 +200,10 @@ func boolParam(q url.Values, k string, d bool) bool {
 	if !q.Has(k) {
 		return d
 	}
-	v := strings.ToLower(q.Get(k))
+	v := strings.ToLower(strings.TrimSpace(q.Get(k)))
+	if k == "pretty" && v == "" {
+		return true
+	}
 	bad(contains(v, "1 0 true false yes no on off"), "invalid boolean")
 	return contains(v, "1 true yes on")
 }
@@ -213,7 +217,12 @@ func intParam(q url.Values, k string, d, lo, hi int) int {
 }
 func only(q url.Values, keys string) {
 	for k, v := range q {
-		bad(len(v) == 1 && (k == "pretty" || contains(k, keys)), "unknown or duplicate query parameter")
+		if len(v) != 1 {
+			reject(400, "duplicate_query_parameter", "query parameter supplied more than once")
+		}
+		if k != "pretty" && !contains(k, keys) {
+			reject(400, "unknown_query_parameter", "unknown query parameter(s): "+k)
+		}
 	}
 }
 func (h *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -243,10 +252,13 @@ func (h *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			head.Set("Access-Control-Expose-Headers", "X-Request-Id, ETag, Content-Disposition")
 		}
 		if r.Method == "OPTIONS" {
-			if origin != "" && head.Get("Access-Control-Allow-Origin") == "" {
-				reject(403, "cors_forbidden", "origin forbidden")
+			if origin == "" || head.Get("Access-Control-Allow-Origin") == "" {
+				head.Set("Allow", "GET, HEAD, OPTIONS")
+				reject(405, "method_not_allowed", "use GET, HEAD or an allowed CORS origin")
 			}
-			head.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, If-None-Match")
+			head.Set("Access-Control-Allow-Headers", "Authorization, X-API-Key, Content-Type")
+			head.Set("Access-Control-Max-Age", "600")
+			head.Set("Content-Length", "0")
 			head.Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
 			status = 204
 			return
@@ -255,17 +267,25 @@ func (h *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			head.Set("Allow", "GET, HEAD, OPTIONS")
 			reject(405, "method_not_allowed", "read-only service")
 		}
-		if h.token != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+h.token)) != 1 && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-API-Key")), []byte(h.token)) != 1 {
+		if !h.authorized(r.Header) {
 			head["WWW-Authenticate"] = []string{`Bearer realm="gochujang-observatory"`}
 			reject(401, "unauthorized", "a valid bearer token is required")
 		}
 		q, e := url.ParseQuery(r.URL.RawQuery)
-		bad(e == nil, "invalid query")
+		bad(e == nil && strings.Count(r.URL.RawQuery, "&") < 100, "invalid query")
+		for _, values := range q {
+			if len(values) != 1 {
+				reject(400, "duplicate_query_parameter", "query parameter supplied more than once")
+			}
+		}
 		pretty := boolParam(q, "pretty", false)
 		path := strings.Trim(r.URL.Path, "/")
 		found(path == "" || path == "v1" || strings.HasPrefix(path, "v1/"))
 		parts := strings.Split(strings.TrimPrefix(strings.TrimPrefix(path, "v1"), "/"), "/")
 		resource := parts[0]
+		if contains(resource, "sync health") && len(parts) == 1 {
+			only(q, "")
+		}
 		if resource == "openapi.json" && len(parts) == 1 {
 			only(q, "")
 			body = must(files.ReadFile("docs/openapi.json"))
@@ -282,7 +302,7 @@ func (h *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if problem := attempt(func() { v = h.pin() }); problem != nil {
 				if resource == "health" {
 					status = 503
-					doc = Object{"object": "health", "status": "unavailable", "mode": h.mode, "database": Object{"ok": false, "available": false}, "gochujang": Object{"state": "unknown", "reachability": "unknown"}, "sync": Object{"available": false}}
+					doc = h.health(nil, Object{"available": false, "reason": "no readable status export"}, "unknown", nil)
 				} else if h.mode == "replica" {
 					reject(503, "replica_unavailable", "no readable generation")
 				} else {
@@ -331,7 +351,7 @@ func (h *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 func (h *api) about(resource string) Object {
-	paths := obj(obj(decode(string(must(files.ReadFile("docs/openapi.json")))))["paths"])
+
 	switch resource {
 	case "skills":
 		list := []Object{}
@@ -348,9 +368,9 @@ func (h *api) about(resource string) Object {
 	case "self-model":
 		return Object{"object": "self_model", "available": false, "implemented": false, "reason": "Self-model is not implemented in M1."}
 	case "capabilities":
-		return Object{"object": "capabilities", "mode": h.mode, "release": "0.1.0", "read_only": true, "auth_required": h.token != "", "endpoints": paths, "capabilities": Object{"self_model": Object{"available": false}, "controls": Object{"available": false}, "sessions": Object{"available": exists(h.state("gochujang.db"))}, "research_graph": Object{"available": true, "derived": true}, "threads": Object{"available": true, "derived": true}, "skills": Object{"available": h.mode == "live"}, "artifact_content": Object{"available": true}}}
+		return h.capabilities()
 	}
-	return Object{"object": "index", "name": "Gochujang Observatory API", "read_only": true, "mode": h.mode, "openapi": "/v1/openapi.json", "endpoints": paths}
+	return obj(asset("index"))
 }
 func (v *requestView) artifact(r Object) (string, string, bool) {
 	sum := str(r["hash"])

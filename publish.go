@@ -159,14 +159,17 @@ func sanitizeCopy(tx *store, w *withheldData) {
 		}
 		for _, row := range tx.all("SELECT * FROM " + table) {
 			for column, value := range row {
+				_, binary := value.([]byte)
+				require(!binary, "unexpected blob at %s.%s", table, column)
 				raw, ok := value.(string)
 				if !ok {
 					continue
 				}
 				clean := raw
 				switch {
-				case table == "sessions" && strings.HasSuffix(column, "_json") || column == "provenance_json" || column == "context_json" || column == "evidence_json":
+				case table == "sessions" && strings.HasSuffix(column, "_json") || contains(column, "provenance_json context_json evidence_json detail_json result_json metrics_json artifacts_json manifest_json"):
 					if raw != "" {
+						require(json.Valid([]byte(raw)), "invalid JSON at %s.%s", table, column)
 						clean = encode(scrub(decode(raw)))
 					}
 				case contains(column, "frozen_dir entrypoint path model_path stdout_path stderr_path"):
@@ -257,7 +260,7 @@ func (a *app) buildSnapshot(root, source string, sequence int) Object {
 	scanFile(path)
 	snapshot := plus(fileEntry(root, "snapshot/gochujang.db"), Object{"integrity": "ok", "journal_mode": "delete"})
 	ts := timestamp(status["generated_at"]).UTC().Format(time.RFC3339)
-	stat := plus(fileEntry(root, "status/status.json"), Object{"state": first(str(status["state"]), "unknown"), "generated_at": ts, "stale_after_seconds": 900})
+	stat := plus(fileEntry(root, "status/status.json"), Object{"state": first(str(status["state"]), "unknown"), "generated_at": ts, "stale_after_seconds": integer(first(str(a.section("api")["status_stale_seconds"]), "900"))})
 	manifest := seal(Object{"source_id": source, "sequence": sequence, "source_version": "0.1.0", "format": "gochujang-research-snapshot", "format_version": 1, "protocol_version": 1, "schema_version": 2, "created_at": time.Now().UTC().Format(time.RFC3339), "snapshot": snapshot, "status": stat, "artifacts": entries, "counts": raw,
 		"counts_scope": Object{"research": research, "excluded": exclusions(raw, research), "withheld_artifacts": hidden, "excludes": []string{"sessions.trigger=mock", "sessions.model_meta.kind=mock", "sessions.mode=synthetic", "observations.world=synthetic"}},
 		"validation":   Object{"integrity": "ok", "foreign_keys": "ok", "foreign_key_tables": []string{"observation_sources", "question_events"}},
@@ -545,6 +548,7 @@ func (a *app) triggerPublish() {
 	cmd := exec.Command(exe, "--root", a.root, "publish", "--trigger", "session")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if cmd.Start() == nil {
-		cmd.Process.Release()
+		// Reap each detached child while an unattended loop stays alive.
+		go func() { _ = cmd.Wait() }()
 	}
 }

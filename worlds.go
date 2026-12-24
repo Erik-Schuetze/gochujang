@@ -134,6 +134,13 @@ func (s *session) observe(world, action string, p Object) Object {
 	}
 	row["features_json"] = encode(features)
 	row["content_hash"] = hash([]byte(str(row["content"])))
+	if row["trust"] == "external" {
+		prov := plus(obj(decode(str(row["provenance_json"]))), fields(row, "world action source trust requested_url final_url retrieved_at http_status content_type raw_sha256"))
+		if len(sources) > 0 {
+			prov["sources"] = sources
+		}
+		row["provenance_json"] = encode(prov)
+	}
 	var key string
 	s.transaction(func(tx *store) {
 		key = tx.indexed("observations", "OBS", s.sid, row)
@@ -141,6 +148,13 @@ func (s *session) observe(world, action string, p Object) Object {
 			tx.insert("observation_sources", plus(fields(src, "url title snippet engine"), Object{"observation_id": key, "rank": i + 1, "created_at": now(), "retrieved_at": row["retrieved_at"]}))
 		}
 	})
+	if row["trust"] == "external" {
+		result := Object{"observation_id": key, "features": features, "content": truncate(str(row["content"]), 12000), "content_is_untrusted_data": true, "content_sha256": row["content_hash"], "provenance": decode(str(row["provenance_json"])), "sources": sources}
+		for _, k := range strings.Fields("world action source trust requested_url final_url http_status retrieved_at raw_sha256 content_type") {
+			result[k] = row[k]
+		}
+		return result
+	}
 	result := plus(fields(row, "id world action source trust content content_hash noise_estimate requested_url final_url http_status retrieved_at raw_sha256 content_type"), Object{"observation_id": key, "features": features, "params": p, "sources": sources, "predictions_resolved": s.autoResolve("observation", key)})
 	if row["provenance_json"] != nil {
 		result["provenance"] = decode(str(row["provenance_json"]))
@@ -163,19 +177,50 @@ func publicAddr(ip netip.Addr) bool {
 	return true
 }
 
-var localPath = regexp.MustCompile(`(?i)(?:^|[\s/?=&])(lab|state|\.ssh|\.config|home|root|tmp|etc|proc|mnt|var|users|dev)/|(?:^|[\s/])\.\./`)
+var (
+	localPath  = regexp.MustCompile(`(?i)(?:^|[\s/?=&"'(;,|])(?:lab|state|\.ssh|\.config|home|root|tmp|etc|proc|mnt|var|users|dev|opt|private)/|/(?:private|home|users|etc|root|var|opt|tmp)(?:[?#]|$)|(?:^|[\s/])\.\./`)
+	badControl = regexp.MustCompile(`[\x00-\x1f\x7f\\]`)
+)
 
 func screen(v string) {
 	require(!sensitive(v), "sensitive outbound input")
-	for i := 0; i < 4; i++ {
-		require(!localPath.MatchString(v) && !strings.ContainsAny(v, "\x00\r\n\\"), "local or invalid input")
-		next, e := url.QueryUnescape(v)
-		if e != nil || next == v {
+	for i := 0; i <= 16; i++ {
+		require(!localPath.MatchString(v) && !badControl.MatchString(v) && utf8.ValidString(v), "local or invalid input")
+		// Decode valid escapes even if another percent sign is literal.
+		next := unescapeText(strings.ReplaceAll(v, "+", " "))
+		if next == v {
 			return
 		}
 		v = next
 	}
 	require(false, "excessive encoding")
+}
+
+// Filter links before presenting them. DNS is resolved and checked again
+// only at fetch time, then pinned for the individual request.
+func publicLink(u *url.URL) bool {
+	if !contains(u.Scheme, "http https") || u.User != nil || u.Hostname() == "" || len(u.String()) > 8192 {
+		return false
+	}
+	if p := u.Port(); p != "" && !(u.Scheme == "http" && p == "80" || u.Scheme == "https" && p == "443") {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil && !publicAddr(ip) {
+		return false
+	}
+	return attempt(func() { screen(u.String()) }) == nil
+}
+
+func webOrigin(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
+	}
+	return u.Scheme + "://" + net.JoinHostPort(strings.TrimSuffix(strings.ToLower(u.Hostname()), "."), port)
 }
 
 type page struct {
@@ -184,9 +229,9 @@ type page struct {
 	at   time.Time
 }
 type network struct {
-	last             map[string]time.Time
-	cache            map[string]page
-	downloads, bytes int
+	last                    map[string]time.Time
+	cache                   map[string]page
+	calls, downloads, bytes int
 }
 
 func (s *session) download(raw string, search, discovery bool) page {
@@ -204,21 +249,27 @@ func (s *session) download(raw string, search, discovery bool) page {
 		n.last = map[string]time.Time{}
 		n.cache = map[string]page{}
 	}
-	if cached, ok := n.cache[raw]; ok && !discovery && time.Since(cached.at) < seconds(cfg["cache_ttl_s"]) {
+	key := "fetch:" + raw
+	if search {
+		key = "search:" + raw
+	}
+	if cached, ok := n.cache[key]; ok && !discovery && time.Since(cached.at) < seconds(cfg["cache_ttl_s"]) {
 		cached.meta = plus(cached.meta, Object{"cache_hit": true})
 		return cached
 	}
+	origin := must(url.Parse(str(cfg["searxng"])))
 	current := raw
 	chain := []string{}
 	for hops := 0; ; hops++ {
 		require(hops <= integer(cfg["max_redirects"]), "too many redirects")
 		trusted := search && hops == 0
 		u := must(url.Parse(current))
-		host := u.Hostname()
+		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 		require(u.User == nil && host != "" && contains(u.Scheme, "https http") && len(current) <= 8192, "invalid URL")
-		if !trusted {
-			screen(current)
-			require(u.Port() == "" || u.Port() == "80" && u.Scheme == "http" || u.Port() == "443" && u.Scheme == "https", "blocked port")
+		if trusted {
+			require(webOrigin(u) == webOrigin(origin) && u.Path == "/search", "invalid search endpoint")
+		} else {
+			require(webOrigin(u) != webOrigin(origin) && publicLink(u), "blocked URL")
 		}
 		ips := must(net.DefaultResolver.LookupNetIP(ctx, "ip", host))
 		require(len(ips) > 0, "no address")
@@ -262,6 +313,9 @@ func (s *session) download(raw string, search, discovery bool) page {
 			continue
 		}
 		require(resp.StatusCode == 200, "HTTP %d", resp.StatusCode)
+		encoding := strings.TrimSpace(resp.Header.Get("Content-Encoding"))
+		require(encoding == "" || strings.EqualFold(encoding, "identity"), "unsupported content encoding")
+		require(resp.ContentLength <= int64(cap), "response too large")
 		ct := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
 		require(contains(ct, "application/pdf text/html text/plain text/markdown text/csv text/xml application/xml application/json application/xhtml+xml"), "unsupported content type")
 		body := must(io.ReadAll(io.LimitReader(resp.Body, int64(cap)+1)))
@@ -273,7 +327,7 @@ func (s *session) download(raw string, search, discovery bool) page {
 			size += len(v.body)
 		}
 		if !discovery && size <= integer(cfg["cache_max_bytes"]) {
-			n.cache[raw] = page{body, plus(result.meta, nil), result.at}
+			n.cache[key] = page{body, plus(result.meta, nil), result.at}
 		}
 		return result
 	}
@@ -307,7 +361,7 @@ func article(data, location string, maxLinks int) (string, string, []string) {
 						continue
 					}
 					u, err := base.Parse(attr.Val)
-					if err != nil || !contains(u.Scheme, "https http") || u.Hostname() == "" || u.User != nil {
+					if err != nil || !publicLink(u) {
 						continue
 					}
 					u.Fragment = ""
@@ -403,7 +457,8 @@ func sample(source string, data Object) Object {
 }
 func (s *session) external(row Object, world, action string, p Object) (Object, []Object) {
 	cfg := s.section("web")
-	row["trust"] = "external_untrusted"
+	s.net.calls++
+	row["trust"] = "external"
 	var pageData page
 	var f Object
 	sources := []Object{}
@@ -414,42 +469,30 @@ func (s *session) external(row Object, world, action string, p Object) (Object, 
 		require(yes(cfg["search_enabled"]) && query != "" && len([]rune(query)) <= integer(cfg["max_query_chars"]), "search disabled or invalid query")
 		screen(query)
 		u := must(url.Parse(str(cfg["searxng"])))
-		u.Path = strings.TrimSuffix(u.Path, "/") + "/search"
+		require(u.Path == "" || u.Path == "/", "invalid search origin")
+		u.Path = "/search"
 		u.RawQuery = url.Values{"q": {query}, "format": {"json"}, "safesearch": {str(cfg["safesearch"])}}.Encode()
 		pageData = s.download(u.String(), true, false)
 		data := obj(decode(string(pageData.body)))
 		require(data != nil, "invalid search response")
-		for _, raw := range list(data["results"]) {
-			item := obj(raw)
-			link, e := url.Parse(str(item["url"]))
-			if e != nil || !contains(link.Scheme, "http https") || link.User != nil {
-				continue
-			}
-			sources = append(sources, Object{"url": link.String(), "title": clip(str(item["title"]), 500), "snippet": clip(str(item["content"]), 1500), "engine": item["engine"]})
-			if len(sources) >= integer(cfg["search_results"]) {
-				break
-			}
-		}
-		f = Object{"query": query, "results": sources, "count": len(sources)}
-		row["content"] = untrusted + clip(encode(f), cap)
-		row["source"] = "searxng"
-		// The configured search service may be private.
-		delete(pageData.meta, "requested_url")
-		delete(pageData.meta, "final_url")
+		f, sources = searchObservation(row, query, data, integer(cfg["search_results"]))
+		// Never expose the private search endpoint as a public source.
+		pageData.meta = Object{"retrieved_at": row["retrieved_at"]}
 	case "web.fetch":
 		require(yes(cfg["fetch_enabled"]), "fetch disabled")
 		pageData = s.download(str(p["url"]), false, false)
 		title, text := "", strings.ToValidUTF8(string(pageData.body), "�")
 		final, ct := str(pageData.meta["final_url"]), str(pageData.meta["content_type"])
 		links := []string{}
-		kind, extractor := "ok", "text"
+		kind := "ok"
+		extractor := first(map[string]string{"text/xml": "xml", "application/xml": "xml", "text/csv": "csv", "application/json": "json"}[ct], "text")
 		if strings.Contains(ct, "html") {
 			title, text, links = article(text, final, min(1000, max(0, integer(first(str(cfg["max_links"]), "200")))))
 			extractor = "html"
 		} else if ct == "application/pdf" {
 			var ok bool
 			text, ok = pdfText(s.ctx, pageData.body, cfg)
-			extractor = "pdftotext"
+			extractor = "pdf"
 			if !ok {
 				kind, extractor = "pdf_unavailable", "pdf_unavailable"
 			}
@@ -460,22 +503,38 @@ func (s *session) external(row Object, world, action string, p Object) (Object, 
 		}
 		linkCount := len(links)
 		links = links[:min(len(links), max(0, integer(first(str(cfg["max_links_in_output"]), "20"))))]
-		truncated := len(text) > cap
 		text = clip(text, cap)
 		lines := 0
 		if text != "" {
 			lines = 1 + strings.Count(text, "\n")
 		}
 		hit := yes(pageData.meta["cache_hit"])
-		f = Object{"title": title, "url": final, "truncated": truncated, "bytes": len(pageData.body),
+		f = Object{
 			"word_count": len(strings.Fields(text)), "line_count": lines, "text_chars": utf8.RuneCountInString(text),
 			"http_scheme": must(url.Parse(final)).Scheme, "link_count": linkCount, "link_domains": len(domains),
 			"links": links, "kind": kind, "pdf_available": kind != "pdf_unavailable", "cache_hit": hit}
 		prov := obj(decode(str(pageData.meta["provenance_json"])))
 		pageData.meta["provenance_json"] = encode(Object{"redirect_chain": prov["redirects"], "cache_hit": hit, "extractor": extractor, "title": title, "links": links, "raw_bytes": len(pageData.body)})
 		row["source"] = final
-		row["content"] = untrusted + "url: " + final + "\ntitle: " + title + "\n--- text ---\n" + first(text, "(no extracted text)")
-		sources = append(sources, fields(f, "url title"))
+		linesOut := []string{untrusted + "url: " + final}
+		if requested := str(pageData.meta["requested_url"]); requested != final {
+			linesOut = append(linesOut, "requested: "+requested)
+		}
+		if title != "" {
+			linesOut = append(linesOut, "title: "+title)
+		}
+		linesOut = append(linesOut, fmt.Sprintf("content-type: %s; status: %v; bytes: %d; sha256: %s", ct, pageData.meta["http_status"], len(pageData.body), pageData.meta["raw_sha256"]))
+		if kind == "pdf_unavailable" {
+			linesOut = append(linesOut, "note: PDF text extraction unavailable. The document was retrieved but could not be converted.")
+		}
+		linesOut = append(linesOut, "--- text ---", first(text, "(no extracted text)"))
+		if len(links) > 0 {
+			linesOut = append(linesOut, "--- links ---")
+		}
+		for i, link := range links {
+			linesOut = append(linesOut, fmt.Sprintf("%d. %s", i+1, link))
+		}
+		row["content"] = strings.Join(linesOut, "\n")
 	case "discover.random":
 		d := s.section("discovery")
 		allowed := stringsOf(d["sources"])
@@ -514,4 +573,80 @@ func (s *session) external(row Object, world, action string, p Object) (Object, 
 		row[k] = v
 	}
 	return f, sources
+}
+
+func truncate(text string, limit int) string {
+	const end = "\n...[truncated]"
+	if utf8.RuneCountInString(text) <= limit {
+		return text
+	}
+	return string([]rune(text)[:max(0, limit-len(end))]) + end
+}
+func searchObservation(row Object, query string, data Object, limit int) (Object, []Object) {
+	stamp := now()
+	row["retrieved_at"] = stamp
+	row["source"] = "searxng:q=" + clip(strings.ReplaceAll(url.QueryEscape(query), "+", "%20"), 120)
+	sources := []Object{}
+	domains := map[string]bool{}
+	lines := []string{untrusted + "search: " + query}
+	engines := []string{}
+	topDomain := ""
+	chars := 0
+	clean := func(s string) string { return strings.Join(strings.Fields(s), " ") }
+	for _, raw := range list(data["results"]) {
+		item := obj(raw)
+		link, e := url.Parse(first(str(item["url"]), str(item["link"])))
+		if e != nil || !publicLink(link) {
+			continue
+		}
+		names := stringsOf(item["engines"])
+		if name := str(item["engine"]); len(names) == 0 && name != "" {
+			names = []string{name}
+		}
+		for _, name := range names {
+			if !slices.Contains(engines, name) {
+				engines = append(engines, name)
+			}
+		}
+		title := clip(clean(str(item["title"])), 500)
+		snippet := clip(clean(first(str(item["content"]), str(item["snippet"]))), 1500)
+		rank := len(sources) + 1
+		sources = append(sources, Object{"rank": rank, "url": link.String(), "title": title, "snippet": snippet, "engine": strings.Join(names, ","), "retrieved_at": stamp})
+		if rank == 1 {
+			topDomain = link.Hostname()
+		}
+		domains[link.Hostname()] = true
+		line := fmt.Sprintf("%d. %s\n   %s\n   %s", rank, title, link, truncate(snippet, 400))
+		chars += utf8.RuneCountInString(line)
+		lines = append(lines, line)
+		if rank >= limit {
+			break
+		}
+	}
+	answers := []string{}
+	for _, ans := range list(data["answers"]) {
+		if text, ok := ans.(string); ok && text != "" {
+			answers = append(answers, truncate(text, 400))
+		}
+	}
+	if len(answers) > 0 {
+		lines = append(lines, "answers: "+strings.Join(answers[:min(5, len(answers))], " | "))
+	}
+	failed := []Object{}
+	errors := []string{}
+	for _, v := range list(data["unresponsive_engines"]) {
+		if pair := list(v); len(pair) >= 2 {
+			name, detail := clip(str(pair[0]), 80), clip(str(pair[1]), 160)
+			failed = append(failed, Object{"engine": name, "error": detail})
+			if len(errors) < 10 {
+				errors = append(errors, name+" ("+detail+")")
+			}
+		}
+	}
+	if len(errors) > 0 {
+		lines = append(lines, "unresponsive engines: "+strings.Join(errors, ", "))
+	}
+	row["content"] = strings.Join(lines, "\n")
+	row["provenance_json"] = encode(Object{"query": query, "engines": engines, "answers": answers[:min(5, len(answers))], "unresponsive_engines": failed[:min(10, len(failed))]})
+	return Object{"result_count": len(sources), "distinct_domains": len(domains), "top_domain": topDomain, "answer_count": len(answers), "unresponsive_count": len(failed), "excerpt_chars": chars}, sources
 }

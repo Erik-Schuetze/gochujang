@@ -546,21 +546,7 @@ func (v *requestView) summary(name string) Object {
 		out["operational"] = Object{"pause_requested": live && exists(h.state("PAUSE")), "stop_requested": live && exists(h.state("STOP"))}
 		return out
 	case "health":
-		g := Object{"state": state, "session": plus(fields(session, "id status mode"), Object{"current": live}), "reachability": "local", "status_export": export}
-		if !live {
-			g["reachability"] = "unknown"
-			g["last_reported_state"] = state
-			g["last_reported_at"] = doc["generated_at"]
-			if stale || yes(v.sync["stale"]) {
-				g["state"] = "unknown"
-			}
-		}
-		newer := integer(v.scalar("PRAGMA user_version")) > 2
-		health := "ok"
-		if newer {
-			health = "degraded"
-		}
-		return plus(out, Object{"status": health, "release": "0.1.0", "uptime_seconds": time.Since(h.started).Seconds(), "database": Object{"available": true, "schema_newer_than_api": newer, "schema_version": v.scalar("PRAGMA user_version"), "read_only": true}, "api": Object{"started_at": h.started, "read_only": true, "auth_required": h.token != ""}, "gochujang": g, "checks": Object{"database": true}, "warnings": []string{}})
+		return h.health(v, export, state, session)
 	}
 	counts, raw := v.counts("", v.mock, v.synth), v.counts("", true, true)
 	excluded := exclusions(raw, counts)
