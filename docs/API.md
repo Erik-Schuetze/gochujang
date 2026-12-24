@@ -79,7 +79,7 @@ curl -H "X-API-Key: $TOKEN" http://127.0.0.1:8091/v1/current
 
 ## Configuration
 
-The `[api]` section of `config/gochujang.toml` (defaults in `src/gochujang/config.py`):
+The `[api]` section of `config/gochujang.toml` (defaults in `assets/defaults.json`):
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -197,9 +197,9 @@ http://192.0.2.20:8091/v1
 
 ### Container (replica mode)
 
-`Dockerfile` builds a small stdlib-only image: `python:3.14-slim`, non-root,
-read-only root filesystem, `/data` mounted read-only, `/tmp` writable, and
-`PYTHONDONTWRITEBYTECODE=1`. The default command is:
+The multi-stage `Dockerfile` builds a static Go executable and runs it as
+UID 10001 in a scratch image. Mount `/data` read-only. The entry point is
+`/app/gochujang api` with the following default arguments.
 
 ```text
 --mode replica --replica-root /data --host 0.0.0.0 --port 8091
@@ -208,9 +208,7 @@ read-only root filesystem, `/data` mounted read-only, `/tmp` writable, and
 The read token must come from a Kubernetes `Secret` as `GOCHUJANG_API_TOKEN`
 (a non-loopback bind requires authentication). CI publishes
 `ghcr.io/erik-schuetze/gochujang-api` for `linux/amd64` on `main` with a
-`sha-<short>` tag; the cluster pins the reported digest. Current build:
-`sha-6aec80d1e3db`, digest
-`sha256:5aa2bbbf10c78940acf29dcdede14292f9c1f8f9b3a4357379680c3e452df725`.
+`sha-<short>` tag; the cluster pins the reported digest.
 Use `/v1/health` for readiness and liveness (with the bearer token).
 
 ### Shutdown behavior
@@ -1134,7 +1132,7 @@ Checked against actual rows:
   theories/predictions/experiments (the honest record).
 - `provenance=real` returns both genuine sessions. The canonical database
   contained no mock or calibration sessions at verification time; those labels
-  are exercised by `tests/test_api.py` with a temporary fixture database, never
+  were exercised by the original API suite with a temporary fixture database, never
   by inserting fake runs into the canonical record.
 - `/v1/artifacts` returned an empty list because neither genuine session produced
   an artifact. Artifact confinement, traversal, symlink, missing-file, ETag and
@@ -1154,9 +1152,8 @@ then the committed row.
 ## Tests and specification
 
 ```sh
-python3 -I -m unittest discover -s tests -p 'test_api.py' -v
-python3 -I -m unittest discover -s tests -v        # full suite
-python3 -m json.tool docs/openapi.json > /dev/null # validate OpenAPI JSON
+go test -run 'TestAPI|TestVerifiedContent' ./...
+go test -race ./...
 ```
 
 The API tests cover authentication, allowlists, pagination/filters, all

@@ -8,12 +8,7 @@ lab/theories/
 lab/notes/
 lab/in/
 lab/skills/
-__pycache__/
-*.pyc
-.venv/
 *.log
-*.egg-info/
-.pytest_cache/
 build/
 dist/
 lab/.compute_probe.*
@@ -28,3 +23,5 @@ lab/
 
 # Workstation-specific configuration (LAN endpoints, allowlists).
 config/local.toml
+
+/gochujang

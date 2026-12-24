@@ -1,0 +1,162 @@
+{
+  "capabilities": {
+    "health": {
+      "available": true
+    },
+    "status_exports": {
+      "available": true,
+      "sources": [
+        "state/status.json"
+      ]
+    },
+    "current": {
+      "available": true
+    },
+    "sessions": {
+      "available": true,
+      "provenance": true
+    },
+    "activity": {
+      "available": true
+    },
+    "observations": {
+      "available": true,
+      "sources": true,
+      "provenance": true,
+      "source_fields": [
+        "source",
+        "requested_url",
+        "final_url",
+        "retrieved_at",
+        "http_status",
+        "content_type",
+        "raw_sha256",
+        "provenance_json"
+      ]
+    },
+    "observation_sources": {
+      "available": true,
+      "derived": false,
+      "source": "observation_sources table"
+    },
+    "questions": {
+      "available": true,
+      "lifecycle": true
+    },
+    "question_events": {
+      "available": true,
+      "derived": false,
+      "source": "question_events table"
+    },
+    "threads": {
+      "available": true,
+      "derived": true,
+      "source": "questions.parent_id, origin_json"
+    },
+    "theories": {
+      "available": true
+    },
+    "predictions": {
+      "available": true
+    },
+    "revisions": {
+      "available": true
+    },
+    "actions": {
+      "available": true
+    },
+    "experiments": {
+      "available": true
+    },
+    "experiment_runs": {
+      "available": true
+    },
+    "surprises": {
+      "available": true
+    },
+    "episodes": {
+      "available": true
+    },
+    "notes": {
+      "available": true
+    },
+    "artifacts": {
+      "available": true,
+      "mode": "content-addressed protected store",
+      "roots": [
+        "state/artifact-store/blobs"
+      ]
+    },
+    "sources": {
+      "available": true,
+      "derived": true,
+      "source": "observations.source, requested_url, final_url and provenance_json",
+      "filters": [
+        "include_mock",
+        "include_synthetic",
+        "raw"
+      ]
+    },
+    "research_graph": {
+      "available": true,
+      "derived": true,
+      "source": "recorded foreign keys and cited ids",
+      "provenance": true,
+      "filters": [
+        "include_mock",
+        "include_synthetic",
+        "raw"
+      ]
+    },
+    "memory_search": {
+      "available": true,
+      "engine": "SQLite FTS5",
+      "filters": [
+        "include_mock",
+        "include_synthetic",
+        "raw"
+      ]
+    },
+    "skills": {
+      "available": true,
+      "mode": "directory listing",
+      "execution": false,
+      "count": 0
+    },
+    "self_model": {
+      "available": false,
+      "reason": "Gochujang M1 does not implement a harness-owned self-model; the API does not fabricate one"
+    },
+    "runtime_metrics": {
+      "available": true
+    },
+    "controls": {
+      "available": false,
+      "reason": "read-only API; use the gochujang CLI for pause/resume/stop"
+    },
+    "dashboard": {
+      "available": false,
+      "reason": "the web dashboard is delegated to the observatory repository"
+    }
+  },
+  "provenance": {
+    "values": [
+      "real",
+      "mock",
+      "calibration",
+      "unknown"
+    ],
+    "rule": "trigger/mode/model metadata recorded by the harness; no inference from research prose"
+  },
+  "limitations": [
+    "Read-only. No write, control, scheduler, or model endpoints.",
+    "Threads and the research graph are derived views; no thread or graph tables exist in the M1 schema.",
+    "The self-model is not implemented in M1.",
+    "Independent evaluation is not implemented in M1; experiment criteria verdicts are harness-run.",
+    "Skills are listed as files; there is no skill executor.",
+    "Offset pagination can shift while Gochu writes; use since/until for polling.",
+    "Artifact hashes are the values recorded at registration; the API does not re-hash file content.",
+    "Lists and aggregates default to research scope: mock sessions and synthetic-world observations are omitted unless include_mock, include_synthetic or raw=true is supplied. Detail endpoints remain archival and always return a row by id.",
+    "Source and activity aggregates describe fetch volume, not editorial importance; the observatory must not rank research questions by how often a source or tool appears."
+  ]
+}

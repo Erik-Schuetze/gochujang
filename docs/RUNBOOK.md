@@ -1,5 +1,61 @@
 # Runbook
 
+## Build and verify the Go executable
+
+For a source checkout, use Linux with Go 1.26 or later. The launchers
+in `bin/` cache a static executable under `$XDG_CACHE_HOME/gochujang`
+(default `~/.cache/gochujang`) when the installed build is missing or
+older than its inputs. The systemd units use these same launchers.
+
+For a service or a host without Go, preinstall the executable before
+making the checkout read-only. Download the `gochujang-linux-amd64`
+artifact for this revision from the test workflow and extract its ZIP.
+On Linux amd64, run the following from the repository root with the
+tar archive in the current directory.
+
+```sh
+mkdir -p build
+tar -xzf gochujang-linux-amd64.tar.gz -C build --touch gochujang
+./bin/gochujang --version
+```
+
+An explicit `GOCHUJANG_BINARY=/absolute/path/to/gochujang` takes
+precedence. Update that executable when switching branches. Use a
+writable `GOCHUJANG_ROOT` for live research and a separate read-only
+API service account where appropriate.
+
+To build and test from source, run
+
+```sh
+CGO_ENABLED=0 go build -mod=readonly -trimpath -o build/gochujang .
+(
+  export GOCHUJANG_ROOT="$(mktemp -d)"
+  export GOCHUJANG_PUBLISH_DISABLE_TRIGGER=1
+  build/gochujang init
+  build/gochujang eval synthetic
+  build/gochujang run --mock
+  build/gochujang api --check
+  build/gochujang publish --dry-run
+)
+```
+
+This creates an isolated project with embedded defaults. The mock session
+uses a fixed experiment fixture. It does not exercise a live model or prove
+that the sandbox works on your host. Before a live session, install the
+configured llama-server and model, Bubblewrap, util-linux (prlimit), and
+the systemd user services used for resource limits. The guest tools still
+use Python 3 and a shell inside Bubblewrap. Run `doctor` and `probe` on the
+target workstation. The API and publisher need no Python installation.
+
+For an existing installation, stop writers and retain a consistent backup
+of `state/`, `lab/` and local configuration before switching implementations.
+Keep the publisher identity and sequence. Test against a copy with automatic
+publication disabled first. The harness uses the existing SQLite schema and
+upgrades earlier records on initialization. Historical run reports and
+measurements in this repository describe the original workstation.
+
+## Operator commands
+
 ```sh
 ./bin/gochujang init
 ./bin/gochujang doctor --json
@@ -73,7 +129,11 @@ mv state/gochu.db-shm state/gochujang.db-shm 2>/dev/null || true
 
 New commands are `./bin/gochujang`, `./bin/gochujang-api` and
 `./bin/gochujang-publish`; the overnight runner is
-`./scripts/gochujang-overnight.sh` and reads `GOCHUJANG_NIGHT_*`. Existing
+`./bin/gochujang overnight` and reads `GOCHUJANG_NIGHT_*`. The original
+`./scripts/gochujang-overnight.sh` path forwards to this command. Run
+`./bin/gochujang overnight help` for limits and controls. Stop any previous
+Bash runner before switching versions so the Go worker can verify its own PID.
+ Existing
 `state/publish/` state should be preserved if you keep publishing the same
 source sequence. Rebuild the Gochujang API/publisher and the Observatory images
 before the cluster cutover; the wire key is now `gochujang`, the sync header is
@@ -282,10 +342,11 @@ The service runs every ~5 minutes with a randomized delay; a lock prevents
 concurrent publishers. Publication failure never delays or invalidates research
 and makes no network call on the research hot path.
 
-Tests (stdlib only):
+Run the test suite with Go and a C compiler for the race detector.
 
 ```sh
-PYTHONPATH=src python3 -I -m unittest discover -s tests -v
+go vet ./...
+go test -race ./...
 ```
 
 Notes:
@@ -298,7 +359,7 @@ Notes:
 
 ## Sandbox containment guarantees
 
-Every command executed through `sandbox.run` (Python, shell, and frozen
+Every command executed through the sandbox in `workspace.go` (Python, shell, and frozen
 experiments) is constrained. There are two possible containment modes, and
 every result states which one applied in `RunResult.aggregate_containment`
 (also in `as_dict()`, the doctor canary output, and any persisted result):
@@ -324,7 +385,7 @@ Limits come from `[sandbox]` in `config/gochujang.toml`:
 | `max_files` | new-file count detection only (below; `0` disables the static bound) | new-file count detection only (below) |
 | wall clock | `timeout_s`/`wall_s` kill | `timeout_s`/`wall_s` kill |
 
-The in-sandbox trampoline applies `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`,
+Inside Bubblewrap, `/usr/bin/prlimit` applies `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`,
 `RLIMIT_FSIZE` and disables core dumps before exec'ing the command, so every
 descendant inherits them. `RLIMIT_NPROC` is set *after* bubblewrap creates the
 user namespace; it is counted against that namespace rather than the host UID's
@@ -334,7 +395,7 @@ process count. If the RLIMITs cannot be installed the run fails with
 ### Aggregate containment is mandatory when configured
 
 `[sandbox] require_cgroup = true` (default `false`) fails closed: if cgroup
-delegation is not available, `sandbox.run` raises `SandboxError` and **no
+delegation is not available, the sandbox in `workspace.go` raises `SandboxError` and **no
 command runs**. With the default `false`, the run proceeds in `per_process`
 mode and the weaker bounds above are recorded honestly. `systemd-run` must be
 able to reach the user bus (`DBUS_SESSION_BUS_ADDRESS` / `XDG_RUNTIME_DIR`).

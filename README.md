@@ -11,6 +11,23 @@ threads/graph tables, skill execution, independent evaluation, the scheduler,
 and the web dashboard are later milestones. The Observatory itself is a separate
 repository.
 
+## Build on Linux
+
+The trusted harness, Observatory API, publisher, pilot runner and overnight runner share one Go
+executable. Use Go 1.26 or later. The SQLite driver is pure Go and includes FTS5.
+
+```sh
+go mod verify
+go build -mod=readonly -o build/gochujang .
+```
+
+The `bin/` launchers prefer `GOCHUJANG_BINARY` and then a current
+`build/gochujang`. In a source checkout they compile once per revision
+and source change into the user's cache. The checkout can be read-only.
+For a machine without Go, install the matching Linux amd64 executable from
+the PR’s test workflow as described in the [runbook](docs/RUNBOOK.md).
+Use `--root DIR` or `GOCHUJANG_ROOT` for a separate, writable data directory.
+
 ## Free mode on a personal workstation
 
 Free sessions start automatically. The model gets its own free time and
@@ -19,8 +36,14 @@ context omits the activity menu, clock and budget cues. The sandbox,
 policy and persistent workspace stay in effect.
 
 ```sh
-./bin/gochujang run --loop --mode free --free-context minimal
+./bin/gochujang run --loop --mode free --habitat shelf --history --free-tools generic --background live --social shared
 ```
+
+This alternates two seats with separate shelf workspaces and a shared
+board. Live jobs use a systemd user scope. The model server, sandbox and
+network services use your existing configuration. Pause from another
+terminal with `./bin/gochujang pause`. Run `./bin/gochujang resume` to
+clear the flag before restarting.
 
 [Research, recommended setup and experiments](docs/FREE_MODE_RESEARCH.md)
 covers the incident reports, environmental cues, voluntary memory, session
@@ -33,16 +56,19 @@ checks for repeated surveys and offers to help an absent user.
 
 | Path | Purpose |
 |---|---|
-| `bin/gochujang` | isolated launcher (`python3 -I`) |
+| `bin/gochujang` | build and launch the CLI |
 | `bin/gochujang-api` | independent read-only Observatory API launcher |
 | `bin/gochujang-publish` | snapshot publisher launcher |
-| `src/gochujang/` | trusted harness; never mounted into the sandbox |
-| `src/gochujang/api/` | read-only HTTP JSON API (no extra dependencies; live or replica) |
-| `src/gochujang/sync/` | sanitized snapshot publisher and ingest client |
+| `main.go`, `session.go`, `model.go`, `overnight.go` | CLI, session loop, llama-server and overnight control |
+| `research.go`, `worlds.go`, `study.go`, `workspace.go` | tools, environments and sandbox |
+| `store.go`, `status.go`, `calibration.go` | SQLite record, exports and synthetic evaluation |
+| `api.go`, `resources.go` | read-only Observatory HTTP API (live or replica) |
+| `policy.go`, `publish.go` | curation, sanitized snapshots and ingest client |
+| `assets/` | embedded schemas, prompts, study materials and fixtures |
 | `config/` | TOML, policy, optional mission, system prompt (agent read-only) |
 | `lab/` | host workspace mounted as `/` for Gochu: notes, theories, experiments, artifacts |
 | `state/` | database, logs, frozen experiments, server record (0700) |
-| `tests/` | stdlib `unittest`; no pytest dependency |
+| `*_test.go` | Go tests using temporary workspaces and local receivers |
 | `docs/` | environment, architecture, paper review, runbook, observatory handoff |
 
 ## Quick start
@@ -83,10 +109,11 @@ For LAN access, generate `state/api.token`, bind an explicit LAN address, and
 configure source restrictions; see `docs/API.md`. The API is read-only, runs
 independently of sessions, and stays up while Gochu is idle or stopped.
 
-Tests:
+## Tests
 
 ```sh
-python3 -I -m unittest discover -s tests -v
+go vet ./...
+go test -race ./...
 ```
 
 ## Design commitments

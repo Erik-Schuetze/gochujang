@@ -4,44 +4,58 @@ on:
   push:
     branches: [main]
     paths:
-      - "src/**"
+      - "*.go"
+      - "go.mod"
+      - "go.sum"
+      - "config/prompts/**"
+      - "config/PROHIBITED.md"
+      - "assets/**"
       - "bin/**"
       - "docs/openapi.json"
-      - "tests/**"
       - "Dockerfile"
       - ".dockerignore"
       - ".github/workflows/gochujang-api-image.yml"
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-go@v5
         with:
-          python-version: "3.14"
-      - name: Install pre-existing calibration test dependency
-        # calibration.py (not the API/publisher image) uses numpy.  The
-        # sandbox tests also run /usr/bin/python3 inside bwrap, which binds
-        # /usr but not /etc/alternatives, so the distro numpy cannot resolve
-        # its libblas alternatives symlink.  Install the self-contained
-        # manylinux wheel for the system interpreter too; the container itself
-        # remains stdlib-only.
+          go-version-file: go.mod
+      - run: go mod verify
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: CGO_ENABLED=0 go build -trimpath -mod=readonly -o build/gochujang .
+      - name: Smoke test all three entry points
         run: |
-          python3 -m pip install --disable-pip-version-check numpy
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq python3-pip
-          sudo /usr/bin/python3 -m pip install --break-system-packages \
-            --disable-pip-version-check numpy
-      - name: Unit tests
-        run: python3 -I -m unittest discover -s tests -v
+          export GOCHUJANG_ROOT="$(mktemp -d)"
+          export GOCHUJANG_PUBLISH_DISABLE_TRIGGER=1
+          build/gochujang init
+          build/gochujang run --mock
+          build/gochujang api --check
+          build/gochujang publish --dry-run
+          ./bin/gochujang overnight status
+          ./bin/gochujang-api --check
+          ./bin/gochujang-publish --status
+      - run: tar -C build -czf "$PWD/gochujang-linux-amd64.tar.gz" gochujang
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gochujang-linux-amd64
+          path: gochujang-linux-amd64.tar.gz
 
   build:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: write
     needs: test
     runs-on: ubuntu-latest
     steps:

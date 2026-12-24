@@ -1,0 +1,17 @@
+{
+  "sessions": "id status mode trigger pid provenance",
+  "steps": "session_id phase kind status n",
+  "observations": "session_id world action trust source final_url requested_url is_heldout heldout domain provenance include_synthetic q",
+  "questions": "session_id kind status parent_id mission_link q",
+  "theories": "session_id question_id kind model_kind supersedes q",
+  "predictions": "session_id theory_id question_id error_kind resolved is_heldout heldout",
+  "revisions": "session_id theory_id",
+  "actions": "session_id question_id chosen",
+  "surprises": "session_id prediction_id classification",
+  "experiments": "session_id question_id theory_id prediction_id mode status",
+  "experiment_runs": "experiment_id status exit_code seed intent_key",
+  "episodes": "session_id outcome tag q",
+  "artifacts": "session_id kind name",
+  "notes": "session_id q",
+  "retrieval_log": "session_id query used helped"
+}

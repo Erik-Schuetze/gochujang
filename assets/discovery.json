@@ -1,0 +1,38 @@
+{
+  "wikipedia": {
+    "kind": "mediawiki_random",
+    "domain": "en.wikipedia.org",
+    "label": "Wikipedia",
+    "api": "https://en.wikipedia.org/w/api.php",
+    "query": {
+      "action": "query",
+      "generator": "random",
+      "grnnamespace": "0",
+      "grnlimit": "1",
+      "grnfilterredir": "nonredirects",
+      "prop": "extracts|info|categories|pageprops",
+      "exintro": "1",
+      "explaintext": "1",
+      "exlimit": "1",
+      "inprop": "url",
+      "cllimit": "8",
+      "clshow": "!hidden",
+      "format": "json",
+      "formatversion": "2"
+    },
+    "min_extract_chars": 120,
+    "license": "Wikipedia text is available under CC BY-SA; follow the source URL for the current revision and license."
+  },
+  "openalex": {
+    "kind": "openalex_sample",
+    "domain": "api.openalex.org",
+    "label": "OpenAlex",
+    "api": "https://api.openalex.org/works",
+    "query": {
+      "sample": "10",
+      "select": "id,doi,title,display_name,abstract_inverted_index,primary_location,topics,publication_year"
+    },
+    "min_abstract_words": 25,
+    "license": "OpenAlex metadata is available under CC0; each work retains its own license. Follow the source URL for the work and its terms."
+  }
+}

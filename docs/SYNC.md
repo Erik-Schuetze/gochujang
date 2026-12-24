@@ -7,7 +7,7 @@ version bump and a coordinated change on both sides.
 
 This document is the contract between:
 
-- the **publisher** on the Gochujang workstation (`../gochujang`, Python), and
+- the **publisher** on the Gochujang workstation (`../gochujang`, Go), and
 - the **ingestion service** in the k3s DMZ (`../gochujang-observatory`, Go).
 
 It also defines the additive API metadata that lets the observatory distinguish
@@ -524,7 +524,7 @@ database `hash` → `<replica_root>/artifacts/<sha256>`. The recorded `path` is
 metadata only and is never used for filesystem access. Blob names must match
 `^[a-f0-9]{64}$`.
 
-Container: a small Python image (stdlib only), non-root, read-only root
+Container: a static Go binary in a scratch image, non-root, read-only root
 filesystem, `/data` mounted read-only, `/tmp` an emptyDir, `/v1/health` used for
 readiness/liveness. The image is built and published by Gochujang's CI and pinned by
 digest in the cluster manifests. The existing local systemd service continues to
@@ -745,7 +745,7 @@ format.
 - Receiver-side layout, the atomically replaced `current.json` fields, error
   handling and an identity test vector are documented in
   `docs/OBSERVATORY_INTEGRATION.md`.
-- Container: `Dockerfile` (python:3.14-slim, non-root, stdlib only, `/data`
+- Container: `Dockerfile` (static Go executable, non-root, `/data`
   read-only). CI publishes `ghcr.io/erik-schuetze/gochujang-api` for `linux/amd64`
   on `main` with a `sha-<short>` tag; the cluster pins the reported digest.
   Current build (commit `6aec80d1e3db`):

@@ -1,0 +1,22 @@
+[
+  "remember",
+  "list_memories",
+  "edit_memory",
+  "forget_memory",
+  "wonder",
+  "fs_read",
+  "fs_write",
+  "fs_list",
+  "python_run",
+  "shell_run",
+  "web_search",
+  "web_fetch",
+  "discover",
+  "finish",
+  "job_start",
+  "job_status",
+  "job_collect",
+  "job_cancel",
+  "board_read",
+  "board_post"
+]

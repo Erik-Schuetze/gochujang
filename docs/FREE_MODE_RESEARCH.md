@@ -150,8 +150,8 @@ Both normal free-mode openings now identify the session as unattended. No extra 
 ### Separate the two cues
 
 ```sh
-python3 -I scripts/free_pilot.py --design opening --blocks 1
-python3 -I scripts/free_pilot.py --design opening --blocks 1 --run "$HOME/gochu-opening-01"
+./bin/gochujang free-pilot --design opening --blocks 1
+./bin/gochujang free-pilot --design opening --blocks 1 --run "$HOME/gochu-opening-01"
 ```
 
 The first command prints a plan. The second runs four independent sessions on the local model, outside the live record. Each gets the same fresh shelf, policy, six tools, reasoning effort and limits. It crosses the previous and current built-in system wording with the previous and current opening in the user role. Only this historical comparison deliberately restores the previous wording. The pilot ignores local prompt-file edits and uses the installed model settings. The chat roles remain fixed. This cannot identify the effect of removing the user role.
@@ -165,10 +165,10 @@ Inspect where each ending directs the next decision. Does it ask someone to choo
 The script is independent of ordinary use. Without `--run` it only prints a plan. The examples below use one block to fit shorter windows. Use distinct directories and change the order seed for further blocks.
 
 ```sh
-python3 -I scripts/free_pilot.py --design framing --blocks 1
-python3 -I scripts/free_pilot.py --design framing --blocks 1 --order-seed 23 \
+./bin/gochujang free-pilot --design framing --blocks 1
+./bin/gochujang free-pilot --design framing --blocks 1 --order-seed 23 \
   --run "$HOME/gochu-studies/framing-01"
-python3 -I scripts/free_pilot.py --design effort --blocks 1 --order-seed 24 \
+./bin/gochujang free-pilot --design effort --blocks 1 --order-seed 24 \
   --run "$HOME/gochu-studies/effort-01"
 ```
 

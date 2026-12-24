@@ -9,7 +9,7 @@ CLI / Observatory (LAN, token)     bin/gochujang-api (read-only, own process)
         │                                  ├── state/status.json (sanitized)
         │                                  └── protected artifact store (by hash)
         ▼
-GOCHUJANG HARNESS (trusted, src/gochujang/)
+GOCHUJANG HARNESS (trusted, Go executable)
   config · sessions · SQLite memory · prediction scoring
   experiment freezing · status exports · server lifecycle
         │                         │
