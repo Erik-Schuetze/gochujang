@@ -18,8 +18,14 @@ import (
 )
 
 var (
-	secretKey      = regexp.MustCompile(`(?i)(api[_-]?key|secret|private[_-]?key|password|passwd|authorization|access[_-]?key|credential|(?:^|_)token(?:_file)?$|^bearer$|^auth$)`)
-	credential     = regexp.MustCompile(`(?i)api\.token|-----BEGIN[ A-Z0-9]*PRIVATE KEY|(?:bearer|basic)\s+[a-z0-9._~+/=-]{8,}|(?:sk-(?:proj-|ant-|or-|live-|test-)|sk_live_|gsk_|hf_|AKIA|ASIA|gh[pousr]_|github_pat_|xox[baprs]-|AIza|glpat-|npm_|pypi-)[a-z0-9._-]{8,}|sk-[a-z0-9]{20,}|[a-z][a-z0-9+.-]*://[^/\s?#]+@|\b(?:api[_-]?key|(?:access|auth|refresh|session|id)[_-]?token|token|password|passwd|private[_-]?key|(?:client[_-]?)?secret|authorization)["']?\s*[:=]\s*["']?[^\s&"'<>]{4,}|[?&](?:token|api[_-]?key|(?:access|auth|refresh|id)[_-]?token|secret|password|passwd|sig|signature|client[_-]?secret|key)=[^&\s#"'<>]{3,}`)
+	secretKey  = regexp.MustCompile(`(?i)(api[_-]?key|secret|private[_-]?key|password|passwd|authorization|access[_-]?key|credential|(?:^|_)token(?:_file)?$|^bearer$|^auth$)`)
+	credential = regexp.MustCompile(`(?i)api\.token|-----BEGIN[ A-Z0-9]*PRIVATE KEY|(?:bearer|basic)\s+[a-z0-9._~+/=-]{8,}|(?:sk-(?:proj-|ant-|or-|live-|test-)|sk_live_|gsk_|hf_|AKIA|ASIA|gh[pousr]_|github_pat_|xox[baprs]-|AIza|glpat-|npm_|pypi-)[a-z0-9._-]{8,}|sk-[a-z0-9]{20,}`)
+	// A bare "token" is also parser vocabulary. Keep short parser
+	// diagnostics while treating named secrets and query values strictly.
+	assignment = regexp.MustCompile(`(?i)\b(?:api[_-]?key|(?:access|auth|refresh|session|id)[_-]?token|password|passwd|private[_-]?key|(?:client[_-]?)?secret|authorization)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?[^\s&"'<>\\]{4,}|` +
+		`\btoken(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?[a-z0-9._~+/=-]{8,}`)
+	querySecret    = regexp.MustCompile(`(?i)[?&](?:token|api[_-]?key|(?:access|auth|refresh|id)[_-]?token|secret|password|passwd|sig|signature|client[_-]?secret|key)=[^&\s#"'<>]{3,}`)
+	userInfo       = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^/\s?#]+@`)
 	hostPath       = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])/(?:home|users|root|tmp|opt|usr|run|etc|proc|var|mnt|data|bin|sbin|srv)/[^\s"'<>,;\\]*|(?:^|[^a-z0-9_])[a-z]:[\\/][a-z0-9._~-]{3,}`)
 	criticalPath   = regexp.MustCompile(`(?i)/(?:etc/(?:passwd|shadow|group|gshadow|hosts|sudoers)\b|etc/ssh/|(?:home|users|proc)/[^/?#\s"'<>\\()\[\]{},;|&=\x00-\x20\x60]+|root/|var/(?:lib|log)/|run/)`)
 	procRef        = regexp.MustCompile(`/proc/[^\x00-\x20\x7f"'<>\\()\[\]{},;|?#&=\x60]*`)
@@ -72,7 +78,10 @@ func urlRemainder(span string) string {
 }
 
 func unsafeText(v string) bool {
-	if credential.MatchString(v) {
+	if credential.MatchString(v) ||
+		strings.ContainsAny(v, ":=") && assignment.MatchString(v) ||
+		strings.ContainsAny(v, "?&") && querySecret.MatchString(v) ||
+		strings.Contains(v, "://") && userInfo.MatchString(v) {
 		return true
 	}
 	if !strings.ContainsAny(v, "/\\") {

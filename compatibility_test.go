@@ -343,3 +343,19 @@ func TestSearchProvenanceAndCacheIsolation(t *testing.T) {
 		t.Fatalf("search made %d network calls", hits.Load())
 	}
 }
+
+// Regression from 0c00116. In JSON, the escaped newline after D2F
+// must not be interpreted as a fourth character of a credential.
+func TestParserTokenDiagnostic(t *testing.T) {
+	for v, want := range map[string]bool{
+		"?? token: D2F\nbar 1: MISMATCH\n": false,
+		"token=AbCd1234":                   true,
+		"access_token=AbCd":                true,
+		"https://example.org/?token=abc":   true,
+		`{"token":"AbCd1234"}`:             true,
+	} {
+		if got := sensitive(encode(Object{"value": v})); got != want {
+			t.Errorf("%q: got %t, want %t", v, got, want)
+		}
+	}
+}
