@@ -169,11 +169,18 @@ _DENY_PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
         rb"(?i)\bbearer\s+(?=[A-Za-z0-9._~+/=\-]*\d)[A-Za-z0-9._~+/=\-]{12,}")),
     ("url-userinfo", re.compile(
         rb"(?i)\b[a-z][a-z0-9+.\-]*://[^/\s:@]{1,64}:[^/\s@]{1,128}@")),
+    # ``token`` is a common ordinary noun in parser/tool output (for example
+    # ABC notation "?? token: D2F").  Require a credential-shaped value for
+    # bare token assignments while keeping the broader secret-name forms.
     ("secret-assignment", re.compile(
-        rb"(?i)\b(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|"
-        rb"refresh[_-]?token|id[_-]?token|session[_-]?token|token|secret|"
+        rb"(?i)\b(?:"
+        rb"(?:(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|"
+        rb"refresh[_-]?token|id[_-]?token|session[_-]?token|secret|"
         rb"password|passwd|private[_-]?key|client[_-]?secret)"
-        rb"(?:\\?[\"'])?\s*[=:]\s*(?:\\?[\"'])?[^\s&\"'<>]{4,}")),
+        rb"(?:\\?[\"'])?\s*[=:]\s*(?:\\?[\"'])?[^\s&\"'<>\\]{4,})"
+        rb"|(?:(?:token)(?:\\?[\"'])?\s*[=:]\s*(?:\\?[\"'])?"
+        rb"[A-Za-z0-9._~+/=\-]{8,})"
+        rb")")),
     ("query-string-token", re.compile(
         rb"(?i)[?&](?:token|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|"
         rb"refresh[_-]?token|id[_-]?token|secret|password|passwd|sig|signature|"

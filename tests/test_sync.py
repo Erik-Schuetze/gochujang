@@ -380,6 +380,10 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(any("notes.text" in hit["location"] for hit in hits),
                         msg=json.dumps(hits))
 
+    def test_plain_token_word_in_parser_output_is_not_a_secret(self) -> None:
+        self.assertFalse(scan_manifest({"value": "?? token: D2F\nbar 1: MISMATCH\n"}))
+        self.assertTrue(scan_manifest({"value": "token=AbCd1234"}))
+
     def test_credential_forms_are_detected(self) -> None:
         forms = (
             "sk-proj-AbCdEf1234567890",
